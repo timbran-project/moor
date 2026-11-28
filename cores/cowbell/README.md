@@ -1,7 +1,7 @@
 # Cowbell
 
 <p align="center">
-  <img src="padishah.png" alt="I need... more cowbell" width="400">
+  <img src="cowbell.png" alt="Cowbell" width="400">
 </p>
 
 Cowbell is a starting world and a library of objects for communities that want to build a shared,
@@ -154,3 +154,7 @@ Developer references cover specific parts of the project:
 - [Audit matrix](AUDIT.md): review coverage and remaining work.
 
 Contributions and questions are welcome on [Discord](https://discord.gg/Ec94y5983z).
+
+<p align="center">
+  <img src="padishah.png" alt="I need... more cowbell" width="400">
+</p>
