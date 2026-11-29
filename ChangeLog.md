@@ -14,6 +14,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased 2.0 series (`v2.0-release` branch)
 
+- `break` and `continue` can name the key variable of a `for value, key in (...)` loop, as well as
+  the value variable. ToastStunt allows this, so code that uses it now compiles without changes.
 - The compile error for a `break` or `continue` with a bad loop name now reads
   ``No enclosing loop named `outer` @ 1/25``. It was `Could not find loop with id @ 1/25: outer`,
   and the telnet and web clients each worded it differently. Code that matches on the old text of
