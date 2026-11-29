@@ -13,7 +13,7 @@
 
 use moor_var::program::program::DeclarationSite;
 
-use moor_common::model::{CompileContext, CompileError};
+use moor_common::model::{CompileContext, CompileError, ParseErrorDetails};
 use moor_var::program::{
     labels::{Label, Offset},
     names::{GlobalName, Name, Names, Variable},
@@ -184,14 +184,35 @@ impl CodegenState {
         )
     }
 
-    pub(crate) fn find_loop(&self, loop_label: &Name) -> Result<&LoopFrame, CompileError> {
-        if let Some(loop_frame) = self.control.find_loop(loop_label) {
+    pub(crate) fn current_loop(&self, keyword: &str) -> Result<&LoopFrame, CompileError> {
+        self.control
+            .current_loop()
+            .ok_or_else(|| CompileError::ParseError {
+                error_position: CompileContext::new(self.current_line_col),
+                context: keyword.to_string(),
+                end_line_col: None,
+                message: format!("No enclosing loop for `{keyword}`"),
+                details: Box::new(ParseErrorDetails {
+                    span: None,
+                    expected_tokens: vec![],
+                    notes: vec![],
+                }),
+            })
+    }
+
+    pub(crate) fn find_loop_for_var(&self, var: &Variable) -> Result<&LoopFrame, CompileError> {
+        if let Some(name) = self
+            .name_for_variable
+            .get(var.id as usize)
+            .copied()
+            .flatten()
+            && let Some(loop_frame) = self.control.find_loop(&name)
+        {
             return Ok(loop_frame);
         }
-        let loop_name = self.var_names.ident_for_name(loop_label).unwrap();
         Err(CompileError::UnknownLoopLabel(
             CompileContext::new(self.current_line_col),
-            loop_name.to_string(),
+            var.to_symbol().to_string(),
         ))
     }
 
