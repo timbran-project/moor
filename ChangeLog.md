@@ -68,6 +68,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `toliteral()` and `write_literal()` now include the `#` prefix on `UuObjid` flyweight delegates
+  (e.g. `<#048D05-1234567890, ...>`), producing valid MOO literal syntax instead of omitting `#`.
 - List properties now preserve case-only edits across restarts when the same transaction also
   appends an item. Previously, changing `"Ada"` to `"ADA"` and then appending could restore `"Ada"`
   after restart.
