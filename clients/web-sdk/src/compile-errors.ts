@@ -57,7 +57,7 @@ export function describeCompileError(error: CompileError): CompileErrorDescripti
             message = `Unknown type constant: ${text("name")}`;
             break;
         case CompileErrorUnion.UnknownLoopLabel:
-            message = `Could not find loop with id: ${text("label")}`;
+            message = `No enclosing loop named \`${text("label")}\``;
             break;
         case CompileErrorUnion.DuplicateVariable:
             message = `Duplicate variable in scope: ${variable}`;
@@ -133,7 +133,7 @@ export function describeCompileErrorJson(error: unknown): CompileErrorDescriptio
             message = `Unknown type constant: ${text(1)}`;
             break;
         case "UnknownLoopLabel":
-            message = `Could not find loop with id: ${text(1)}`;
+            message = `No enclosing loop named \`${text(1)}\``;
             break;
         case "DuplicateVariable":
             message = `Duplicate variable in scope: ${text(1)}`;

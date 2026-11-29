@@ -304,7 +304,7 @@ fn describe_compile_error(compile_error: CompileError) -> String {
             format!("Unknown builtin function: {bf}")
         }
         CompileError::UnknownLoopLabel(_, ll) => {
-            format!("Unknown break/loop label: {ll}")
+            format!("No enclosing loop named `{ll}`")
         }
         CompileError::DuplicateVariable(_, dv) => {
             format!("Duplicate variable: {dv}")
