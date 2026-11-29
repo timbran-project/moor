@@ -514,7 +514,7 @@ pub fn to_literal(v: &Var) -> String {
     }
 
     let mut buffer = String::new();
-    write_literal(v, &mut buffer).expect("string writes cannot fail");
+    write_literal(v, &mut buffer).expect("could not format value as a literal");
     buffer
 }
 
@@ -655,7 +655,7 @@ pub fn write_literal_objsub<W: std::fmt::Write>(
 pub fn to_literal_objsub(v: &Var, name_subs: &HashMap<Obj, String>, indent_depth: usize) -> String {
     let mut buffer = String::new();
     write_literal_objsub(v, name_subs, indent_depth, &mut buffer)
-        .expect("string writes cannot fail");
+        .expect("could not format value as a literal");
     buffer
 }
 
