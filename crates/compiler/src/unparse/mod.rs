@@ -471,7 +471,7 @@ pub fn write_literal<W: std::fmt::Write>(v: &Var, writer: &mut W) -> Result<(), 
         }
         Variant::Flyweight(fl) => {
             write!(writer, "<")?;
-            write!(writer, "{}", fl.delegate().to_literal())?;
+            write!(writer, "{}", fl.delegate())?;
             let slots = fl.slots_storage();
             if !slots.is_empty() {
                 for (k, v) in slots.iter() {
@@ -500,7 +500,7 @@ pub fn write_literal<W: std::fmt::Write>(v: &Var, writer: &mut W) -> Result<(), 
         Variant::Lambda(l) => {
             use crate::decompile;
 
-            let decompiled_tree = decompile::program_to_tree(&l.0.body).unwrap();
+            let decompiled_tree = decompile::program_to_tree(&l.0.body)?;
             let temp_unparse = Unparse::new(&decompiled_tree, false, true);
             temp_unparse.write_lambda_literal(l, 0, writer)?;
         }
@@ -641,7 +641,7 @@ pub fn write_literal_objsub<W: std::fmt::Write>(
         Variant::Lambda(l) => {
             use crate::decompile;
 
-            let decompiled_tree = decompile::program_to_tree(&l.0.body).unwrap();
+            let decompiled_tree = decompile::program_to_tree(&l.0.body)?;
             let temp_unparse = Unparse::new_objsub(&decompiled_tree, false, true, name_subs);
             temp_unparse.write_lambda_literal(l, indent_depth, writer)?;
         }
@@ -942,6 +942,24 @@ end"#; "complex scatter declaration with optional and rest")]
         let stripped = unindent(program);
         let result = parse_and_unparse(&stripped).unwrap();
         assert_eq!(stripped.trim(), result.trim());
+    }
+
+    #[test]
+    fn test_flyweight_uuobjid_delegate_literal_has_hash_prefix() {
+        use moor_var::{List, Symbol, UuObjid, v_flyweight, v_int, v_str};
+
+        let uu = UuObjid::from_uuid_string("048D05-1234567890").unwrap();
+        let fw = v_flyweight(
+            Obj::mk_uuobjid(uu),
+            &[(Symbol::mk("slot"), v_str("123"))],
+            List::mk_list(&[v_int(1)]),
+        );
+        let literal = to_literal(&fw);
+        assert_eq!(literal, r#"<#048D05-1234567890, .slot = "123", {1}>"#);
+
+        // Verify the emitted literal parses back as valid MOO code.
+        let src = format!("return {literal};");
+        parse_program_frontend(&src, CompileOptions::default()).unwrap();
     }
 
     #[test]
