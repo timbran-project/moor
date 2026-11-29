@@ -187,7 +187,7 @@ pub enum CompileError {
     UnknownBuiltinFunction(CompileContext, String),
     #[error("Unknown type constant @ {0}: {1}")]
     UnknownTypeConstant(CompileContext, String),
-    #[error("Could not find loop with id @ {0}: {1}")]
+    #[error("No enclosing loop named `{1}` @ {0}")]
     UnknownLoopLabel(CompileContext, String),
     #[error("Duplicate variable in scope @ {0}: {1}")]
     DuplicateVariable(CompileContext, Symbol),

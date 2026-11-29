@@ -14,6 +14,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased 2.0 series (`v2.0-release` branch)
 
+- The compile error for a `break` or `continue` with a bad loop name now reads
+  ``No enclosing loop named `outer` @ 1/25``. It was `Could not find loop with id @ 1/25: outer`,
+  and the telnet and web clients each worded it differently. Code that matches on the old text of
+  the error from `eval()` or `set_verb_code()` needs updating.
 - The daemon keeps answering hosts after a crash while handling a request. Before, each such crash
   ended one of the threads that answer hosts, and after enough of them (seven by default) the daemon
   kept running but answered nothing until it was restarted. The request that crashed now gets an
