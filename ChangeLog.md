@@ -14,6 +14,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased 2.0 series (`v2.0-release` branch)
 
+- The daemon keeps answering hosts after a crash while handling a request. Before, each such crash
+  ended one of the threads that answer hosts, and after enough of them (seven by default) the daemon
+  kept running but answered nothing until it was restarted. The request that crashed now gets an
+  internal error reply, and the crash is logged.
 - `break` and `continue` in the wrong place now give a compile error. This covers one outside any
   loop, one whose label names a variable that is not a loop, as in
   `x = 1; while (1) continue x; endwhile`, and one inside a `fork` or `fn` that tries to leave a
