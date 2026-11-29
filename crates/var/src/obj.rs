@@ -210,7 +210,7 @@ impl Obj {
             OBJID_TYPE_CODE => format!("#{}", self.decode_as_objid()),
             UUOBJID_TYPE_CODE => {
                 let uuid = self.decode_as_uuobjid();
-                uuid.to_uuid_string()
+                format!("#{}", uuid.to_uuid_string())
             }
             ANONYMOUS_TYPE_CODE => {
                 // Anonymous objects show as "*anonymous*" in keeping with toaststunt
@@ -503,7 +503,7 @@ mod tests {
         let obj = Obj::mk_uuobjid(uuid);
         assert!(obj.is_uuobjid());
         assert!(!obj.is_sysobj());
-        assert_eq!(obj.to_literal(), "048D05-1234567890");
+        assert_eq!(obj.to_literal(), "#048D05-1234567890");
         assert_eq!(obj.uuobjid(), Some(uuid));
 
         // Test string parsing
