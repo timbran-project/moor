@@ -19,6 +19,8 @@ use moor_var::program::{
 #[derive(Debug, Clone, Copy)]
 pub struct LoopFrame {
     pub loop_name: Option<Name>,
+    /// The key variable of `for value, key in (...)`. It names the loop too, as in ToastStunt.
+    pub key_name: Option<Name>,
     pub top_label: Label,
     pub top_stack: Offset,
     pub bottom_label: Label,
@@ -49,10 +51,10 @@ impl ControlState {
     }
 
     pub fn find_loop(&self, loop_label: &Name) -> Option<&LoopFrame> {
-        self.loops
-            .iter()
-            .rev()
-            .find(|frame| frame.loop_name.as_ref() == Some(loop_label))
+        self.loops.iter().rev().find(|frame| {
+            frame.loop_name.as_ref() == Some(loop_label)
+                || frame.key_name.as_ref() == Some(loop_label)
+        })
     }
 
     pub fn lambda_scope_depth(&self) -> u8 {
@@ -94,6 +96,7 @@ mod tests {
         let inner_name = Name(2, 0, 2);
         let outer = LoopFrame {
             loop_name: Some(outer_name),
+            key_name: None,
             top_label: Label(1),
             top_stack: Offset(0),
             bottom_label: Label(2),
@@ -101,6 +104,7 @@ mod tests {
         };
         let inner = LoopFrame {
             loop_name: Some(inner_name),
+            key_name: None,
             top_label: Label(3),
             top_stack: Offset(1),
             bottom_label: Label(4),
