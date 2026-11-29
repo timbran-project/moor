@@ -358,4 +358,95 @@ mod test {
             assert!(obj.is_anonymous(), "Object should be anonymous");
         }
     }
+
+    #[test]
+    fn test_verb_write_flag_does_not_set_debug() {
+        use moor_common::model::{Named, ValSet, VerbFlag};
+        use std::io::Cursor;
+
+        // LambdaMOO v4 textdump with 4 verbs covering VF_WRITE (2), VF_READ|VF_WRITE (3),
+        // VF_DEBUG (8 = 0o10), and VF_READ|VF_EXEC|VF_DEBUG (13).
+        let td = concat!(
+            "** LambdaMOO Database, Format Version 4 **\n",
+            "1\n",
+            "4\n",
+            "0\n",
+            "1\n",
+            "0\n",
+            "#0\n",
+            "Root\n",
+            "\n",
+            "1\n",
+            "0\n",
+            "-1\n",
+            "-1\n",
+            "-1\n",
+            "-1\n",
+            "-1\n",
+            "-1\n",
+            "4\n",
+            "write_only\n",
+            "0\n",
+            "2\n",
+            "-1\n",
+            "read_write\n",
+            "0\n",
+            "3\n",
+            "-1\n",
+            "debug_only\n",
+            "0\n",
+            "8\n",
+            "-1\n",
+            "rxd_verb\n",
+            "0\n",
+            "13\n",
+            "-1\n",
+            "0\n",
+            "0\n",
+            "#0:0\n",
+            ".\n",
+            "#0:1\n",
+            ".\n",
+            "#0:2\n",
+            ".\n",
+            "#0:3\n",
+            ".\n",
+        );
+
+        let (db, _) = TxDB::try_open(None, DatabaseConfig::default()).unwrap();
+        {
+            let mut loader = db.loader_client().unwrap();
+            let cursor = std::io::BufReader::new(Cursor::new(td.as_bytes()));
+            read_textdump(
+                loader.as_mut(),
+                cursor,
+                Version::new(2, 1, 0),
+                CompileOptions::default(),
+                TextdumpImportOptions::default(),
+            )
+            .unwrap();
+            assert!(matches!(loader.commit(), Ok(CommitResult::Success { .. })));
+        }
+
+        let snapshot = db.create_snapshot().unwrap();
+        let verbs = snapshot.get_object_verbs(&SYSTEM_OBJECT).unwrap();
+        let flags_of = |name: &str| {
+            verbs
+                .iter()
+                .find(|v| v.names().contains(&Symbol::mk(name)))
+                .unwrap()
+                .flags()
+        };
+
+        assert_eq!(flags_of("write_only"), BitEnum::new_with(VerbFlag::Write));
+        assert_eq!(
+            flags_of("read_write"),
+            BitEnum::new_with(VerbFlag::Read) | VerbFlag::Write
+        );
+        assert_eq!(flags_of("debug_only"), BitEnum::new_with(VerbFlag::Debug));
+        assert_eq!(
+            flags_of("rxd_verb"),
+            BitEnum::new_with(VerbFlag::Read) | VerbFlag::Exec | VerbFlag::Debug
+        );
+    }
 }

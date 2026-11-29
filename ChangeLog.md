@@ -14,6 +14,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased 2.0 series (`v2.0-release` branch)
 
+- Textdump import no longer sets the `d` (debug) flag on writable (`+w`) verbs that were not marked
+  debug. `VF_DEBUG` was defined as decimal `10` (`8 | 2`) instead of octal `010` (`8`).
 - `toliteral()` now writes the `#` on a flyweight whose delegate is a UUID object, as in
   `<#048D05-1234567890, ...>`. Previously the output left the `#` off and could not be parsed back.
 - `boot_player()` now cancels only the target player's other active tasks. Previously, it could
