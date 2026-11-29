@@ -20,6 +20,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   for running mooR without containers and without building it. They are the binaries from the
   container image with the debugging information removed, and need glibc 2.35 or newer. Each has a
   checksum and a build attestation.
+- `break` and `continue` can name the key variable of a `for value, key in (...)` loop, as well as
+  the value variable. ToastStunt allows this, so code that uses it now compiles without changes.
 
 ### Changed
 

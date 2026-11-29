@@ -194,7 +194,6 @@ fn reports_unknown_loop_labels() {
 #[test]
 fn break_and_continue_outside_or_with_invalid_loop_return_compile_errors() {
     for (src, expected_label) in [
-        ("for v, k in ({1}) continue k; endfor", "k"),
         ("x = 1; while (1) continue x; endwhile", "x"),
         ("x = 1; while (1) break x; endwhile", "x"),
         (

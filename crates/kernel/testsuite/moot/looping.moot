@@ -31,3 +31,19 @@ E_TYPE
 // test loop over a range
 ; x = {}; for i in [1..5]; x = setadd(x, i); endfor; return x;
 {1, 2, 3, 4, 5}
+
+// test_that_the_key_variable_names_a_for_loop
+; x = {}; for v, k in (["a" -> 1, "b" -> 2, "c" -> 3]) if (k == "b") continue k; endif x = {@x, v}; endfor return x;
+{1, 3}
+
+; x = {}; for v, k in (["a" -> 1, "b" -> 2, "c" -> 3]) if (k == "b") break k; endif x = {@x, v}; endfor return x;
+{1}
+
+; x = {}; for v, k in ({10, 20}) for w in ({1, 2}) if (w == 2) continue k; endif x = {@x, v + w}; endfor x = {@x, 0}; endfor return x;
+{11, 21}
+
+; x = {}; for v, k in ({10, 20}) for w in ({1, 2}) if (w == 2) break k; endif x = {@x, v + w}; endfor endfor return x;
+{11}
+
+; return eval("for v, k in ({1}) endfor while (1) continue k; endwhile");
+{0, {"No enclosing loop named `k` @ 1/35"}}

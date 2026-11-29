@@ -103,6 +103,7 @@ impl CodegenState {
 
                 self.control.push_loop(LoopFrame {
                     loop_name: Some(value_bind),
+                    key_name: key_bind,
                     top_label: loop_top,
                     top_stack: self.stack.depth().into(),
                     bottom_label: end_label,
@@ -146,6 +147,7 @@ impl CodegenState {
 
                 self.control.push_loop(LoopFrame {
                     loop_name: Some(self.find_name(id)),
+                    key_name: None,
                     top_label: loop_top,
                     top_stack: self.stack.depth().into(),
                     bottom_label: end_label,
@@ -189,6 +191,7 @@ impl CodegenState {
                 self.pop_stack(1);
                 self.control.push_loop(LoopFrame {
                     loop_name: id.as_ref().map(|id| self.find_name(id)),
+                    key_name: None,
                     top_label: loop_start_label,
                     top_stack: self.stack.depth().into(),
                     bottom_label: loop_end_label,
