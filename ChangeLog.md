@@ -77,6 +77,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `x = 1; while (1) continue x; endwhile`, and one inside a `fork` or `fn` that tries to leave a
   loop around it. Before, the first two crashed the compiler, and the third compiled into code that
   jumped to the wrong place.
+- The daemon keeps answering hosts after a crash while handling a request. Before, each such crash
+  ended one of the threads that answer hosts, and after enough of them (seven by default) the daemon
+  kept running but answered nothing until it was restarted. The request that crashed now gets an
+  internal error reply, and the crash is logged.
 - List properties now preserve case-only edits across restarts when the same transaction also
   appends an item. Previously, changing `"Ada"` to `"ADA"` and then appending could restore `"Ada"`
   after restart.

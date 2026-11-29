@@ -137,6 +137,29 @@ pub(crate) fn rpc_metrics() -> &'static RpcMetrics {
     &RPC_METRICS
 }
 
+/// Run `work` so that a panic in it does not end the thread. A thread that serves requests is not
+/// replaced when it exits, so each one lost leaves fewer to answer hosts until none are left. The
+/// panic is logged, and `None` is returned in place of a result.
+fn survive_panic<T>(what: &str, work: impl FnOnce() -> T) -> Option<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+        Ok(result) => Some(result),
+        Err(payload) => {
+            let panic_msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                s.to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "unknown panic payload".to_string()
+            };
+            error!(
+                thread = std::thread::current().name().unwrap_or("unnamed"),
+                panic_msg, "RPC thread recovered from a panic in {what}"
+            );
+            None
+        }
+    }
+}
+
 /// The receiving end of one request queue, as a thread serving it sees it.
 struct WorkerQueue {
     jobs: flume::Receiver<RpcJob>,
@@ -498,7 +521,7 @@ impl RpcTransport {
             let job = match jobs.recv_timeout(Duration::from_secs(1)) {
                 Ok(RpcJob::Request(job)) => job,
                 Ok(RpcJob::Run(job)) => {
-                    job();
+                    survive_panic("the later part of a request", job);
                     continue;
                 }
                 Err(flume::RecvTimeoutError::Timeout) => continue,
@@ -511,7 +534,7 @@ impl RpcTransport {
                 replies: replies.clone(),
                 run_on_worker: run_on_worker.clone(),
             };
-            match Self::process_request(
+            match Self::process_request_surviving_panic(
                 job.request,
                 Some(route.clone()),
                 &scheduler_client,
@@ -634,7 +657,7 @@ impl RpcTransport {
                     return Ok(());
                 }
                 Ok(request) => {
-                    match Self::process_request(
+                    match Self::process_request_surviving_panic(
                         request,
                         None,
                         &scheduler_client,
@@ -647,6 +670,25 @@ impl RpcTransport {
                 }
             }
         }
+    }
+
+    /// Process a single request message. If handling it panics, the reply is an internal error, so
+    /// that the thread goes on to the next request and the host is not left waiting.
+    fn process_request_surviving_panic(
+        request: Vec<Vec<u8>>,
+        route: Option<ReplyRoute>,
+        scheduler_client: &SchedulerClient,
+        message_handler: &dyn MessageHandler,
+    ) -> eyre::Result<Option<Vec<u8>>> {
+        survive_panic("a request", || {
+            Self::process_request(request, route, scheduler_client, message_handler)
+        })
+        .unwrap_or_else(|| {
+            Self::pack_client_response(Err(RpcMessageError::InternalError(
+                "The server failed while handling this request".to_string(),
+            )))
+            .map(Some)
+        })
     }
 
     /// Process a single request message
@@ -1067,7 +1109,7 @@ impl Transport for RpcTransport {
                 if let Err(flume::TrySendError::Full(RpcJob::Run(job))) =
                     worker_jobs.try_send(RpcJob::Run(job))
                 {
-                    job();
+                    survive_panic("the later part of a request", job);
                 }
             })
         };
@@ -1330,6 +1372,57 @@ mod router_tests {
         monitor.check(start + Duration::from_secs(60), &stats, 0, 7);
         assert_eq!(monitor.stuck_for, Duration::ZERO);
         assert!(monitor.backlog.is_none());
+    }
+
+    #[test]
+    fn a_worker_keeps_taking_jobs_after_one_panics() {
+        let env = crate::testing::test_env::setup_test_environment(
+            Arc::new(crate::testing::MockTransport::new()),
+            |_| {},
+        );
+        let context = r0z::Context::new();
+        let endpoint = "inproc://a-worker-keeps-taking-jobs";
+        let _reply_receiver = {
+            let socket = context.socket(r0z::PULL).unwrap();
+            socket.bind(endpoint).unwrap();
+            socket
+        };
+        let replies = context.socket(r0z::PUSH).unwrap();
+        replies.connect(endpoint).unwrap();
+
+        let (jobs, receive) = flume::unbounded();
+        let kill_switch = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let kill_switch = kill_switch.clone();
+            let scheduler_client = env.scheduler_client.clone();
+            let message_handler = env.message_handler.clone();
+            std::thread::spawn(move || {
+                RpcTransport::rpc_worker_loop(
+                    Arc::new(Mutex::new(replies)),
+                    kill_switch,
+                    scheduler_client,
+                    message_handler,
+                    WorkerQueue {
+                        jobs: receive,
+                        queue: RpcQueue::Worker,
+                    },
+                    Arc::new(|job| job()),
+                    Arc::new(QueueStats::new(rpc_metrics())),
+                )
+            })
+        };
+
+        jobs.send(RpcJob::Run(Box::new(|| panic!("job failed"))))
+            .unwrap();
+        let (ran, has_run) = flume::bounded(1);
+        jobs.send(RpcJob::Run(Box::new(move || ran.send(()).unwrap())))
+            .unwrap();
+        has_run
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the worker did not run the job after the one that panicked");
+
+        drop(jobs);
+        worker.join().unwrap().unwrap();
     }
 
     #[test]
