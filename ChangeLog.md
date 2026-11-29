@@ -14,8 +14,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased 2.0 series (`v2.0-release` branch)
 
-- `toliteral()` and `write_literal()` now include the `#` prefix on `UuObjid` flyweight delegates
-  (e.g. `<#048D05-1234567890, ...>`), producing valid MOO literal syntax instead of omitting `#`.
+- `toliteral()` now writes the `#` on a flyweight whose delegate is a UUID object, as in
+  `<#048D05-1234567890, ...>`. Previously the output left the `#` off and could not be parsed back.
 - `boot_player()` now cancels only the target player's other active tasks. Previously, it could
   interrupt other players' tasks when someone logged out.
 - Each release on GitHub now comes with a tarball of the server programs for x86-64 and arm64 Linux,
