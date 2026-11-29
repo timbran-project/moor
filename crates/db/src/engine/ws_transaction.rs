@@ -443,11 +443,29 @@ impl WorldStateTransaction {
         // to #-1.  It's up to the caller here to execute :exitfunc on all of them before invoking
         // this method.
 
-        // Get both contents and children BEFORE making any modifications to avoid
-        // secondary index confusion during transaction
+        // Get contents, children, ancestry, descendants, verbs, and propdefs BEFORE making any
+        // modifications to avoid secondary index confusion during transaction
         let contents = self.get_object_contents(obj)?;
         let parent = self.get_object_parent(obj)?;
         let children = self.get_object_children(obj)?;
+        let ancestors = self.ancestors(obj, true)?;
+        let descendants = self.descendants(obj, false)?;
+        let propdefs = self.get_properties(obj)?;
+        let verbdefs = self.get_verbs(obj)?;
+
+        let mut prop_keys_to_delete: HashSet<PropertyKey> = HashSet::new();
+        for ancestor in ancestors.iter() {
+            for p in self.get_properties(&ancestor)?.iter() {
+                prop_keys_to_delete.insert(PropertyKey::new(obj, p.uuid()));
+            }
+        }
+        let mut descendant_prop_keys: Vec<(Obj, Uuid)> = Vec::new();
+        for descendant in descendants.iter() {
+            for p in propdefs.iter() {
+                prop_keys_to_delete.insert(PropertyKey::new(&descendant, p.uuid()));
+                descendant_prop_keys.push((descendant, p.uuid()));
+            }
+        }
 
         // Move contents to NOTHING
         for c in contents.iter() {
@@ -459,52 +477,78 @@ impl WorldStateTransaction {
             self.set_object_parent(&c, &parent)?;
         }
 
-        let propdefs = self.get_properties(obj)?;
-        let mut edit = self.edit(EditScope::Remove {
-            objects: vec![*obj],
-            removed: vec![*obj],
-        });
-        // Remove parent relationship (children list is automatically updated via secondary index)
-        edit.object_parent.delete(obj).map_err(|e| {
-            database_error(&e, format!("Error removing parent relationship: {e:?}"))
-        })?;
+        {
+            let mut edit = self.edit(EditScope::Remove {
+                objects: vec![*obj],
+                removed: vec![*obj],
+            });
+            // Remove parent relationship (children list is automatically updated via secondary index)
+            edit.object_parent.delete(obj).map_err(|e| {
+                database_error(&e, format!("Error removing parent relationship: {e:?}"))
+            })?;
 
-        // Remove location relationship (contents list is automatically updated via secondary index)
-        edit.object_location.delete(obj).map_err(|e| {
-            database_error(&e, format!("Error removing location relationship: {e:?}"))
-        })?;
+            // Remove location relationship (contents list is automatically updated via secondary index)
+            edit.object_location.delete(obj).map_err(|e| {
+                database_error(&e, format!("Error removing location relationship: {e:?}"))
+            })?;
 
-        // Now we can remove this object from all relevant relations
-        // First the simple ones which are keyed on the object id.
-        edit.object_flags
-            .delete(obj)
-            .map_err(|e| database_error(&e, format!("Error deleting object flags: {e:?}")))?;
-        edit.object_name
-            .delete(obj)
-            .map_err(|e| database_error(&e, format!("Error deleting object name: {e:?}")))?;
-        // object_children is now derived from object_parent secondary index, no need to delete
-        edit.object_owner
-            .delete(obj)
-            .map_err(|e| database_error(&e, format!("Error deleting object owner: {e:?}")))?;
-        edit.object_parent
-            .delete(obj)
-            .map_err(|e| database_error(&e, format!("Error deleting object parent: {e:?}")))?;
-        edit.object_location
-            .delete(obj)
-            .map_err(|e| database_error(&e, format!("Error deleting object location: {e:?}")))?;
-        edit.delete_metadata_for_obj(obj)?;
-        edit.object_verbdefs
-            .delete(obj)
-            .map_err(|e| database_error(&e, format!("Error deleting object verbdefs: {e:?}")))?;
+            // Now we can remove this object from all relevant relations
+            // First the simple ones which are keyed on the object id.
+            edit.object_flags
+                .delete(obj)
+                .map_err(|e| database_error(&e, format!("Error deleting object flags: {e:?}")))?;
+            edit.object_name
+                .delete(obj)
+                .map_err(|e| database_error(&e, format!("Error deleting object name: {e:?}")))?;
+            // object_children is now derived from object_parent secondary index, no need to delete
+            edit.object_owner
+                .delete(obj)
+                .map_err(|e| database_error(&e, format!("Error deleting object owner: {e:?}")))?;
+            edit.object_parent
+                .delete(obj)
+                .map_err(|e| database_error(&e, format!("Error deleting object parent: {e:?}")))?;
+            edit.object_location.delete(obj).map_err(|e| {
+                database_error(&e, format!("Error deleting object location: {e:?}"))
+            })?;
+            edit.object_last_move.delete(obj).map_err(|e| {
+                database_error(&e, format!("Error deleting object last move: {e:?}"))
+            })?;
+            if obj.is_anonymous() {
+                edit.anonymous_object_metadata.delete(obj).map_err(|e| {
+                    database_error(&e, format!("Error deleting anonymous metadata: {e:?}"))
+                })?;
+            }
+            edit.delete_metadata_for_obj(obj)?;
+            edit.object_verbdefs.delete(obj).map_err(|e| {
+                database_error(&e, format!("Error deleting object verbdefs: {e:?}"))
+            })?;
+            for v in verbdefs.iter() {
+                edit.object_verbs
+                    .delete(&VerbKey::new(obj, v.uuid()))
+                    .map_err(|e| {
+                        database_error(&e, format!("Error deleting verb program: {e:?}"))
+                    })?;
+            }
 
-        for p in propdefs.iter() {
-            edit.object_propvalues
-                .delete(&PropertyKey::new(obj, p.uuid()))
-                .map_err(|e| database_error(&e, format!("Error deleting property value: {e:?}")))?;
+            for prop_key in prop_keys_to_delete {
+                edit.object_propvalues.delete(&prop_key).map_err(|e| {
+                    database_error(&e, format!("Error deleting property value: {e:?}"))
+                })?;
+                edit.object_propflags.delete(&prop_key).map_err(|e| {
+                    database_error(&e, format!("Error deleting property flags: {e:?}"))
+                })?;
+            }
+            for (descendant, uuid) in &descendant_prop_keys {
+                edit.delete_property_metadata_for_holder(descendant, *uuid)?;
+            }
+
+            // We may or may not have propdefs yet...
+            edit.object_propdefs.delete(obj).ok();
         }
-
-        // We may or may not have propdefs yet...
-        edit.object_propdefs.delete(obj).ok();
+        for (descendant, uuid) in descendant_prop_keys {
+            self.prop_perm_memo
+                .invalidate_known_for_holder(&PropertyKey::new(&descendant, uuid));
+        }
 
         Ok(())
     }
@@ -519,15 +563,20 @@ impl WorldStateTransaction {
         // Pre-collect all relationship data to minimize individual queries
         let mut contents_to_move = Vec::new();
         let mut children_to_reparent = Vec::new();
-        let mut properties_to_delete = Vec::new();
+        let mut prop_keys_to_delete: HashSet<PropertyKey> = HashSet::new();
+        let mut descendant_prop_keys: Vec<(Obj, Uuid)> = Vec::new();
+        let mut verb_keys_to_delete: Vec<VerbKey> = Vec::new();
 
         for obj in objects {
-            // Get both contents and children BEFORE making any modifications to avoid
-            // secondary index confusion during transaction
+            // Get contents, children, ancestry, descendants, verbs, and propdefs BEFORE making any
+            // modifications to avoid secondary index confusion during transaction
             let contents = self.get_object_contents(obj)?;
             let parent = self.get_object_parent(obj)?;
             let children = self.get_object_children(obj)?;
+            let ancestors = self.ancestors(obj, true)?;
+            let descendants = self.descendants(obj, false)?;
             let propdefs = self.get_properties(obj)?;
+            let verbdefs = self.get_verbs(obj)?;
 
             // Collect contents that need to be moved to NOTHING
             contents_to_move.extend(contents.iter());
@@ -537,9 +586,25 @@ impl WorldStateTransaction {
                 children_to_reparent.push((c, parent));
             }
 
-            // Collect property UUIDs for deletion
-            for p in propdefs.iter() {
-                properties_to_delete.push((*obj, p.uuid()));
+            // Collect verb programs for deletion
+            for v in verbdefs.iter() {
+                verb_keys_to_delete.push(VerbKey::new(obj, v.uuid()));
+            }
+
+            // Collect all reachable property keys (own + inherited overrides) on this object
+            for ancestor in ancestors.iter() {
+                for p in self.get_properties(&ancestor)?.iter() {
+                    prop_keys_to_delete.insert(PropertyKey::new(obj, p.uuid()));
+                }
+            }
+            // Collect descendant overrides of properties defined on this recycled object
+            for descendant in descendants.iter() {
+                for p in propdefs.iter() {
+                    prop_keys_to_delete.insert(PropertyKey::new(&descendant, p.uuid()));
+                    if !objects.contains(&descendant) {
+                        descendant_prop_keys.push((descendant, p.uuid()));
+                    }
+                }
             }
         }
 
@@ -550,59 +615,87 @@ impl WorldStateTransaction {
         }
         affected.sort_unstable();
         affected.dedup();
-        let mut edit = self.edit(EditScope::Remove {
-            objects: affected,
-            removed,
-        });
-        // Bulk update location relationships directly on the relation
-        for content in contents_to_move {
-            upsert(edit.object_location, content, NOTHING).map_err(|e| {
-                database_error(&e, format!("Error updating object location: {e:?}"))
-            })?;
+        {
+            let mut edit = self.edit(EditScope::Remove {
+                objects: affected,
+                removed,
+            });
+            // Bulk update location relationships directly on the relation
+            for content in contents_to_move {
+                upsert(edit.object_location, content, NOTHING).map_err(|e| {
+                    database_error(&e, format!("Error updating object location: {e:?}"))
+                })?;
+            }
+
+            // Bulk update parent relationships directly on the relation
+            for (child, new_parent) in &children_to_reparent {
+                upsert(edit.object_parent, *child, *new_parent).map_err(|e| {
+                    database_error(&e, format!("Error updating object parent: {e:?}"))
+                })?;
+            }
+
+            // Batch delete all core object data
+            for obj in objects {
+                // Remove parent relationship (children list is automatically updated via secondary index)
+                edit.object_parent.delete(obj).map_err(|e| {
+                    database_error(&e, format!("Error removing parent relationship: {e:?}"))
+                })?;
+
+                // Remove location relationship (contents list is automatically updated via secondary index)
+                edit.object_location.delete(obj).map_err(|e| {
+                    database_error(&e, format!("Error removing location relationship: {e:?}"))
+                })?;
+
+                // Delete core object attributes
+                edit.object_flags.delete(obj).map_err(|e| {
+                    database_error(&e, format!("Error deleting object flags: {e:?}"))
+                })?;
+                edit.object_name.delete(obj).map_err(|e| {
+                    database_error(&e, format!("Error deleting object name: {e:?}"))
+                })?;
+                edit.object_owner.delete(obj).map_err(|e| {
+                    database_error(&e, format!("Error deleting object owner: {e:?}"))
+                })?;
+                edit.object_last_move.delete(obj).map_err(|e| {
+                    database_error(&e, format!("Error deleting object last move: {e:?}"))
+                })?;
+                if obj.is_anonymous() {
+                    edit.anonymous_object_metadata.delete(obj).map_err(|e| {
+                        database_error(&e, format!("Error deleting anonymous metadata: {e:?}"))
+                    })?;
+                }
+                edit.delete_metadata_for_obj(obj)?;
+                edit.object_verbdefs.delete(obj).map_err(|e| {
+                    database_error(&e, format!("Error deleting object verbdefs: {e:?}"))
+                })?;
+
+                // We may or may not have propdefs yet...
+                edit.object_propdefs.delete(obj).ok();
+            }
+
+            // Batch delete verb programs
+            for verb_key in verb_keys_to_delete {
+                edit.object_verbs.delete(&verb_key).map_err(|e| {
+                    database_error(&e, format!("Error deleting verb program: {e:?}"))
+                })?;
+            }
+
+            // Batch delete property values and flags
+            for prop_key in prop_keys_to_delete {
+                edit.object_propvalues.delete(&prop_key).map_err(|e| {
+                    database_error(&e, format!("Error deleting property value: {e:?}"))
+                })?;
+                edit.object_propflags.delete(&prop_key).map_err(|e| {
+                    database_error(&e, format!("Error deleting property flags: {e:?}"))
+                })?;
+            }
+            for (descendant, uuid) in &descendant_prop_keys {
+                edit.delete_property_metadata_for_holder(descendant, *uuid)?;
+            }
         }
-
-        // Bulk update parent relationships directly on the relation
-        for (child, new_parent) in &children_to_reparent {
-            upsert(edit.object_parent, *child, *new_parent)
-                .map_err(|e| database_error(&e, format!("Error updating object parent: {e:?}")))?;
-        }
-
-        // Batch delete all core object data
-        for obj in objects {
-            // Remove parent relationship (children list is automatically updated via secondary index)
-            edit.object_parent.delete(obj).map_err(|e| {
-                database_error(&e, format!("Error removing parent relationship: {e:?}"))
-            })?;
-
-            // Remove location relationship (contents list is automatically updated via secondary index)
-            edit.object_location.delete(obj).map_err(|e| {
-                database_error(&e, format!("Error removing location relationship: {e:?}"))
-            })?;
-
-            // Delete core object attributes
-            edit.object_flags
-                .delete(obj)
-                .map_err(|e| database_error(&e, format!("Error deleting object flags: {e:?}")))?;
-            edit.object_name
-                .delete(obj)
-                .map_err(|e| database_error(&e, format!("Error deleting object name: {e:?}")))?;
-            edit.object_owner
-                .delete(obj)
-                .map_err(|e| database_error(&e, format!("Error deleting object owner: {e:?}")))?;
-            edit.delete_metadata_for_obj(obj)?;
-            edit.object_verbdefs.delete(obj).map_err(|e| {
-                database_error(&e, format!("Error deleting object verbdefs: {e:?}"))
-            })?;
-
-            // We may or may not have propdefs yet...
-            edit.object_propdefs.delete(obj).ok();
-        }
-
-        // Batch delete property values
-        for (obj, prop_uuid) in properties_to_delete {
-            edit.object_propvalues
-                .delete(&PropertyKey::new(&obj, prop_uuid))
-                .map_err(|e| database_error(&e, format!("Error deleting property value: {e:?}")))?;
+        for (descendant, uuid) in descendant_prop_keys {
+            self.prop_perm_memo
+                .invalidate_known_for_holder(&PropertyKey::new(&descendant, uuid));
         }
 
         Ok(())
@@ -1704,6 +1797,13 @@ impl WorldStateTransaction {
             edit.object_propdefs
                 .update_with(&location, |props| props.with_removed(uuid))
                 .map_err(|e| database_error(&e, format!("Error deleting property: {e:?}")))?;
+            let holder = PropertyKey::new(&location, uuid);
+            edit.object_propvalues
+                .delete(&holder)
+                .map_err(|e| database_error(&e, format!("Error deleting property value: {e:?}")))?;
+            edit.object_propflags
+                .delete(&holder)
+                .map_err(|e| database_error(&e, format!("Error deleting property flags: {e:?}")))?;
             edit.delete_property_metadata_for_holder(&location, uuid)?;
         }
         Ok(())
