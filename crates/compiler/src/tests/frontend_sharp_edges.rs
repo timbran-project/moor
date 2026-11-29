@@ -192,6 +192,54 @@ fn reports_unknown_loop_labels() {
 }
 
 #[test]
+fn break_and_continue_outside_or_with_invalid_loop_return_compile_errors() {
+    for (src, expected_label) in [
+        ("for v, k in ({1}) continue k; endfor", "k"),
+        ("x = 1; while (1) continue x; endwhile", "x"),
+        ("x = 1; while (1) break x; endwhile", "x"),
+        (
+            "while outer (1) fn f() break outer; endfn endwhile",
+            "outer",
+        ),
+        (
+            "while outer (1) fn f() continue outer; endfn endwhile",
+            "outer",
+        ),
+        (
+            "while outer (1) fork (0) break outer; endfork endwhile",
+            "outer",
+        ),
+        (
+            "while outer (1) fork (0) continue outer; endfork endwhile",
+            "outer",
+        ),
+    ] {
+        let err = crate::compile(src, CompileOptions::default()).unwrap_err();
+        match err {
+            CompileError::UnknownLoopLabel(_, label) => assert_eq!(label, expected_label),
+            other => panic!("expected UnknownLoopLabel for `{src}`, got {other:?}"),
+        }
+    }
+
+    for src in [
+        "break;",
+        "continue;",
+        "if (1) break; endif",
+        "if (1) continue; endif",
+        "while (1) fn f() break; endfn endwhile",
+        "while (1) fn f() continue; endfn endwhile",
+        "while (1) fork (0) break; endfork endwhile",
+        "while (1) fork (0) continue; endfork endwhile",
+    ] {
+        let err = crate::compile(src, CompileOptions::default()).unwrap_err();
+        match err {
+            CompileError::ParseError { .. } => {}
+            other => panic!("expected ParseError for `{src}`, got {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn rejects_assignment_to_const_scatter_bindings() {
     let err = parse_program_frontend(
         r#"

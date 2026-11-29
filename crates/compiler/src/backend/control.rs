@@ -68,6 +68,14 @@ impl ControlState {
         self.lambda_scope_depth = self.lambda_scope_depth.saturating_add(levels);
         outer
     }
+
+    pub fn take_loops(&mut self) -> Vec<LoopFrame> {
+        std::mem::take(&mut self.loops)
+    }
+
+    pub fn restore_loops(&mut self, loops: Vec<LoopFrame>) {
+        self.loops = loops;
+    }
 }
 
 #[cfg(test)]
