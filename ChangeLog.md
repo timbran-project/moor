@@ -72,6 +72,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `<#048D05-1234567890, ...>`. Previously the output left the `#` off and could not be parsed back.
 - Textdump import no longer sets the `d` (debug) flag on writable (`+w`) verbs that were not marked
   debug. `VF_DEBUG` was defined as decimal `10` (`8 | 2`) instead of octal `010` (`8`).
+- Compiling `break` or `continue` outside a loop (such as `break;`, `continue;`, or
+  `if (1) break; endif`), a labeled `continue` naming a non-loop variable in scope (such as
+  `x = 1; while (1) continue x; endwhile`), or `break`/`continue` inside a `fn`/lambda or `fork`
+  nested in a loop now returns a compile error instead of panicking (which killed RPC worker threads
+  during `Eval`) or emitting jumps to outer loop labels.
 - List properties now preserve case-only edits across restarts when the same transaction also
   appends an item. Previously, changing `"Ada"` to `"ADA"` and then appending could restore `"Ada"`
   after restart.

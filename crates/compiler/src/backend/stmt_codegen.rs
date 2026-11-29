@@ -215,6 +215,7 @@ impl CodegenState {
                 let stashed_declarations = std::mem::take(&mut self.declaration_sites);
                 let stashed_stack = self.stack.snapshot_and_reset();
                 let stashed_scopes = self.scopes.snapshot_and_reset();
+                let stashed_loops = self.control.take_loops();
 
                 for stmt in body {
                     self.generate_stmt(stmt)?;
@@ -244,6 +245,7 @@ impl CodegenState {
                 self.declaration_sites = stashed_declarations;
                 self.stack.restore(stashed_stack);
                 self.scopes.restore(stashed_scopes);
+                self.control.restore_loops(stashed_loops);
 
                 let fv_id = self.add_fork_vector(
                     fork_main_position,
@@ -340,35 +342,25 @@ impl CodegenState {
                 self.commit_jump_label(end_label);
             }
             StmtNode::Break { exit: None } => {
-                let l = self
-                    .control
-                    .current_loop()
-                    .expect("No loop to break/continue from");
+                let l = self.current_loop("break")?;
                 self.emit(Op::Exit {
                     stack: l.bottom_stack,
                     label: l.bottom_label,
                 })
             }
             StmtNode::Break { exit: Some(l) } => {
-                let l = self.find_name(l);
-                let l = self.find_loop(&l)?;
+                let l = self.find_loop_for_var(l)?;
                 self.emit(Op::ExitId(l.bottom_label));
             }
             StmtNode::Continue { exit: None } => {
-                let l = self
-                    .control
-                    .current_loop()
-                    .expect("No loop to break/continue from");
+                let l = self.current_loop("continue")?;
                 self.emit(Op::Exit {
                     stack: l.top_stack,
                     label: l.top_label,
                 })
             }
             StmtNode::Continue { exit: Some(l) } => {
-                let loop_name = self.find_name(l);
-                let loop_info = self
-                    .find_loop(&loop_name)
-                    .expect("invalid loop for break/continue");
+                let loop_info = self.find_loop_for_var(l)?;
                 self.emit(Op::ExitId(loop_info.top_label));
             }
             StmtNode::Expr(e) => {

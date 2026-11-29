@@ -53,6 +53,7 @@ impl CodegenState {
         let stashed_declarations = std::mem::take(&mut self.declaration_sites);
         let stashed_stack = self.stack.snapshot_and_reset();
         let stashed_scopes = self.scopes.snapshot_and_reset();
+        let stashed_loops = self.control.take_loops();
 
         self.emitter.reset();
         self.line_number_spans = vec![];
@@ -124,6 +125,7 @@ impl CodegenState {
         self.declaration_sites = stashed_declarations;
         self.stack.restore(stashed_stack);
         self.scopes.restore(stashed_scopes);
+        self.control.restore_loops(stashed_loops);
 
         let program_offset = self.add_lambda_program(lambda_program, base_line_offset);
         self.control.set_lambda_scope_depth(outer_scope_depth);
