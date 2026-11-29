@@ -29,7 +29,7 @@ mod read;
 const VF_READ: u16 = 1;
 const VF_WRITE: u16 = 2;
 const VF_EXEC: u16 = 4;
-const VF_DEBUG: u16 = 10;
+const VF_DEBUG: u16 = 0o10;
 const VF_PERMMASK: u16 = 0xf;
 const VF_DOBJSHIFT: u16 = 4;
 const VF_IOBJSHIFT: u16 = 6;
