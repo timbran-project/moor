@@ -14,6 +14,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased 2.0 series (`v2.0-release` branch)
 
+- `recycle()` and `delete_property()` now free all of the deleted object's or property's stored
+  data. Before, recycling an object left its verb code, its local overrides of inherited properties,
+  any descendant overrides of its own properties, and its move history in memory and on disk, and
+  deleting a property left its values and permissions behind on the defining object and its
+  descendants.
 - `break` and `continue` can name the key variable of a `for value, key in (...)` loop, as well as
   the value variable. ToastStunt allows this, so code that uses it now compiles without changes.
 - The compile error for a `break` or `continue` with a bad loop name now reads
