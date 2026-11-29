@@ -65,6 +65,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Error guards run faster. Entering a guard for literal error codes or for `ANY` costs less, and so
   does catching an error in a catch expression with no default, such as `` `x.name ! E_PROPNF' ``.
   Existing verbs get the improvement without recompilation.
+- The compile error for a `break` or `continue` with a bad loop name now reads
+  ``No enclosing loop named `outer` @ 1/25``. It was `Could not find loop with id @ 1/25: outer`,
+  and the telnet and web clients each worded it differently. Code that matches on the old text of
+  the error from `eval()` or `set_verb_code()` needs updating.
 
 ### Fixed
 
