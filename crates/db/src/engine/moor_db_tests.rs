@@ -5570,4 +5570,350 @@ mod tests {
             .collect();
         assert!(results.is_empty());
     }
+
+    #[test]
+    fn test_recycle_object_cleans_up_orphaned_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("world.db");
+
+        let (mid, child, parent_prop, mid_prop, mid_verb_uuid);
+        {
+            let (db, _) = MoorDB::try_open(Some(&db_path), DatabaseConfig::default()).unwrap();
+            let mut tx = db.start_transaction();
+            let room = tx
+                .create_object(
+                    ObjectKind::NextObjid,
+                    ObjAttrs::new(NOTHING, NOTHING, NOTHING, BitEnum::new(), "room"),
+                )
+                .unwrap();
+            let parent = tx
+                .create_object(
+                    ObjectKind::NextObjid,
+                    ObjAttrs::new(NOTHING, NOTHING, NOTHING, BitEnum::new(), "parent"),
+                )
+                .unwrap();
+            mid = tx
+                .create_object(
+                    ObjectKind::NextObjid,
+                    ObjAttrs::new(parent, parent, NOTHING, BitEnum::new(), "mid"),
+                )
+                .unwrap();
+            child = tx
+                .create_object(
+                    ObjectKind::NextObjid,
+                    ObjAttrs::new(parent, mid, NOTHING, BitEnum::new(), "child"),
+                )
+                .unwrap();
+
+            parent_prop = tx
+                .define_property(
+                    &parent,
+                    &parent,
+                    Symbol::mk("p_prop"),
+                    &parent,
+                    BitEnum::new_with(PropFlag::Read),
+                    Some(v_str("from_parent")),
+                )
+                .unwrap();
+            mid_prop = tx
+                .define_property(
+                    &mid,
+                    &mid,
+                    Symbol::mk("m_prop"),
+                    &mid,
+                    BitEnum::new_with(PropFlag::Read),
+                    Some(v_str("from_mid")),
+                )
+                .unwrap();
+
+            // Inherited override + permission override on `mid`.
+            tx.set_property(&mid, parent_prop, v_str("mid_override"))
+                .unwrap();
+            tx.update_property_info(
+                &mid,
+                parent_prop,
+                Some(child),
+                Some(BitEnum::new_with(PropFlag::Read) | PropFlag::Write),
+                None,
+            )
+            .unwrap();
+
+            // Descendant override + permission override + metadata for `mid`'s property on `child`.
+            tx.set_property(&child, mid_prop, v_str("child_override"))
+                .unwrap();
+            tx.update_property_info(
+                &child,
+                mid_prop,
+                Some(child),
+                Some(BitEnum::new_with(PropFlag::Read) | PropFlag::Write),
+                None,
+            )
+            .unwrap();
+            tx.set_property_metadata(&child, mid_prop, Symbol::mk("note"), v_str("meta"))
+                .unwrap();
+
+            // Verb program and last_move on `mid`.
+            tx.add_object_verb(
+                &mid,
+                &mid,
+                &[Symbol::mk("greet")],
+                ProgramType::MooR(Program::new()),
+                BitEnum::new_with(VerbFlag::Exec),
+                VerbArgsSpec::this_none_this(),
+            )
+            .unwrap();
+            mid_verb_uuid = tx.get_verbs(&mid).unwrap().iter().next().unwrap().uuid();
+            tx.set_object_location(&mid, &room).unwrap();
+            assert!(matches!(tx.commit(), Ok(CommitResult::Success { .. })));
+
+            // Recycle `mid`.
+            let mut tx = db.start_transaction();
+            tx.recycle_object(&mid).unwrap();
+            assert!(matches!(tx.commit(), Ok(CommitResult::Success { .. })));
+            db.wait_for_persistence().unwrap();
+
+            // Verify in-memory relations have no orphaned rows.
+            let tx = db.start_transaction();
+            assert!(
+                tx.object_propvalues
+                    .get(&PropertyKey::new(&mid, mid_prop))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                tx.object_propflags
+                    .get(&PropertyKey::new(&mid, mid_prop))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                tx.object_propvalues
+                    .get(&PropertyKey::new(&mid, parent_prop))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                tx.object_propflags
+                    .get(&PropertyKey::new(&mid, parent_prop))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                tx.object_verbs
+                    .get(&crate::VerbKey::new(&mid, mid_verb_uuid))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(tx.object_last_move.get(&mid).unwrap().is_none());
+            assert!(
+                tx.object_propvalues
+                    .get(&PropertyKey::new(&child, mid_prop))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                tx.object_propflags
+                    .get(&PropertyKey::new(&child, mid_prop))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(tx.property_metadata(&child, mid_prop).unwrap().is_empty());
+        }
+
+        // Reopen from disk and confirm none of the deleted rows reappear.
+        let (db, _) = MoorDB::try_open(Some(&db_path), DatabaseConfig::default()).unwrap();
+        let tx = db.start_transaction();
+        assert!(
+            tx.object_propvalues
+                .get(&PropertyKey::new(&mid, parent_prop))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            tx.object_propflags
+                .get(&PropertyKey::new(&mid, parent_prop))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            tx.object_verbs
+                .get(&crate::VerbKey::new(&mid, mid_verb_uuid))
+                .unwrap()
+                .is_none()
+        );
+        assert!(tx.object_last_move.get(&mid).unwrap().is_none());
+        assert!(
+            tx.object_propvalues
+                .get(&PropertyKey::new(&child, mid_prop))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            tx.object_propflags
+                .get(&PropertyKey::new(&child, mid_prop))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_recycle_objects_batch_cleans_up_orphaned_rows() {
+        let db = test_db();
+        let mut tx = db.start_transaction();
+        let room = tx
+            .create_object(
+                ObjectKind::NextObjid,
+                ObjAttrs::new(NOTHING, NOTHING, NOTHING, BitEnum::new(), "room"),
+            )
+            .unwrap();
+        let parent = tx
+            .create_object(
+                ObjectKind::NextObjid,
+                ObjAttrs::new(NOTHING, NOTHING, NOTHING, BitEnum::new(), "parent"),
+            )
+            .unwrap();
+        let anon = tx
+            .create_object(
+                ObjectKind::Anonymous,
+                ObjAttrs::new(parent, parent, NOTHING, BitEnum::new(), "anon"),
+            )
+            .unwrap();
+        let prop_uuid = tx
+            .define_property(
+                &parent,
+                &parent,
+                Symbol::mk("inherited"),
+                &parent,
+                BitEnum::new_with(PropFlag::Read),
+                Some(v_int(1)),
+            )
+            .unwrap();
+        tx.set_property(&anon, prop_uuid, v_int(2)).unwrap();
+        tx.update_property_info(
+            &anon,
+            prop_uuid,
+            Some(parent),
+            Some(BitEnum::new_with(PropFlag::Read) | PropFlag::Write),
+            None,
+        )
+        .unwrap();
+        tx.add_object_verb(
+            &anon,
+            &parent,
+            &[Symbol::mk("ping")],
+            ProgramType::MooR(Program::new()),
+            BitEnum::new_with(VerbFlag::Exec),
+            VerbArgsSpec::this_none_this(),
+        )
+        .unwrap();
+        let verb_uuid = tx.get_verbs(&anon).unwrap().iter().next().unwrap().uuid();
+        tx.set_object_location(&anon, &room).unwrap();
+        assert!(matches!(tx.commit(), Ok(CommitResult::Success { .. })));
+
+        let mut tx = db.start_transaction();
+        let batch: HashSet<Obj> = [anon].into_iter().collect();
+        tx.recycle_objects(&batch).unwrap();
+        assert!(matches!(tx.commit(), Ok(CommitResult::Success { .. })));
+
+        let tx = db.start_transaction();
+        assert!(
+            tx.object_propvalues
+                .get(&PropertyKey::new(&anon, prop_uuid))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            tx.object_propflags
+                .get(&PropertyKey::new(&anon, prop_uuid))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            tx.object_verbs
+                .get(&crate::VerbKey::new(&anon, verb_uuid))
+                .unwrap()
+                .is_none()
+        );
+        assert!(tx.object_last_move.get(&anon).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_delete_property_cleans_up_values_and_flags_across_descendants() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("world.db");
+
+        let (parent, child, grandchild, prop_uuid);
+        {
+            let (db, _) = MoorDB::try_open(Some(&db_path), DatabaseConfig::default()).unwrap();
+            let mut tx = db.start_transaction();
+            parent = tx
+                .create_object(
+                    ObjectKind::NextObjid,
+                    ObjAttrs::new(NOTHING, NOTHING, NOTHING, BitEnum::new(), "parent"),
+                )
+                .unwrap();
+            child = tx
+                .create_object(
+                    ObjectKind::NextObjid,
+                    ObjAttrs::new(parent, parent, NOTHING, BitEnum::new(), "child"),
+                )
+                .unwrap();
+            grandchild = tx
+                .create_object(
+                    ObjectKind::NextObjid,
+                    ObjAttrs::new(parent, child, NOTHING, BitEnum::new(), "grandchild"),
+                )
+                .unwrap();
+
+            prop_uuid = tx
+                .define_property(
+                    &parent,
+                    &parent,
+                    Symbol::mk("shared"),
+                    &parent,
+                    BitEnum::new_with(PropFlag::Read),
+                    Some(v_str("p")),
+                )
+                .unwrap();
+            tx.set_property(&child, prop_uuid, v_str("c")).unwrap();
+            tx.update_property_info(
+                &child,
+                prop_uuid,
+                Some(child),
+                Some(BitEnum::new_with(PropFlag::Read) | PropFlag::Write),
+                None,
+            )
+            .unwrap();
+            tx.set_property(&grandchild, prop_uuid, v_str("g")).unwrap();
+            tx.update_property_info(
+                &grandchild,
+                prop_uuid,
+                Some(grandchild),
+                Some(BitEnum::new_with(PropFlag::Read) | PropFlag::Write),
+                None,
+            )
+            .unwrap();
+            assert!(matches!(tx.commit(), Ok(CommitResult::Success { .. })));
+
+            let mut tx = db.start_transaction();
+            tx.delete_property(&parent, prop_uuid).unwrap();
+            assert!(matches!(tx.commit(), Ok(CommitResult::Success { .. })));
+            db.wait_for_persistence().unwrap();
+
+            let tx = db.start_transaction();
+            for obj in [parent, child, grandchild] {
+                let holder = PropertyKey::new(&obj, prop_uuid);
+                assert!(tx.object_propvalues.get(&holder).unwrap().is_none());
+                assert!(tx.object_propflags.get(&holder).unwrap().is_none());
+            }
+        }
+
+        let (db, _) = MoorDB::try_open(Some(&db_path), DatabaseConfig::default()).unwrap();
+        let tx = db.start_transaction();
+        for obj in [parent, child, grandchild] {
+            let holder = PropertyKey::new(&obj, prop_uuid);
+            assert!(tx.object_propvalues.get(&holder).unwrap().is_none());
+            assert!(tx.object_propflags.get(&holder).unwrap().is_none());
+        }
+    }
 }
