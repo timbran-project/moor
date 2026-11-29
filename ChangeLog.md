@@ -70,6 +70,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `toliteral()` now writes the `#` on a flyweight whose delegate is a UUID object, as in
   `<#048D05-1234567890, ...>`. Previously the output left the `#` off and could not be parsed back.
+- Textdump import no longer sets the `d` (debug) flag on writable (`+w`) verbs that were not marked
+  debug. `VF_DEBUG` was defined as decimal `10` (`8 | 2`) instead of octal `010` (`8`).
 - List properties now preserve case-only edits across restarts when the same transaction also
   appends an item. Previously, changing `"Ada"` to `"ADA"` and then appending could restore `"Ada"`
   after restart.
