@@ -538,9 +538,7 @@ impl WorldStateTransaction {
                     database_error(&e, format!("Error deleting property flags: {e:?}"))
                 })?;
             }
-            for (descendant, uuid) in &descendant_prop_keys {
-                edit.delete_property_metadata_for_holder(descendant, *uuid)?;
-            }
+            edit.delete_property_metadata_for_holders(&descendant_prop_keys)?;
 
             // We may or may not have propdefs yet...
             edit.object_propdefs.delete(obj).ok();
@@ -689,9 +687,7 @@ impl WorldStateTransaction {
                     database_error(&e, format!("Error deleting property flags: {e:?}"))
                 })?;
             }
-            for (descendant, uuid) in &descendant_prop_keys {
-                edit.delete_property_metadata_for_holder(descendant, *uuid)?;
-            }
+            edit.delete_property_metadata_for_holders(&descendant_prop_keys)?;
         }
         for (descendant, uuid) in descendant_prop_keys {
             self.prop_perm_memo
@@ -1804,8 +1800,9 @@ impl WorldStateTransaction {
             edit.object_propflags
                 .delete(&holder)
                 .map_err(|e| database_error(&e, format!("Error deleting property flags: {e:?}")))?;
-            edit.delete_property_metadata_for_holder(&location, uuid)?;
         }
+        let holders: Vec<(Obj, Uuid)> = locations.iter().map(|location| (location, uuid)).collect();
+        edit.delete_property_metadata_for_holders(&holders)?;
         Ok(())
     }
 
@@ -2768,14 +2765,23 @@ impl WorldStateEdit<'_> {
         Ok(())
     }
 
-    fn delete_property_metadata_for_holder(
+    /// Delete the metadata of every listed property holder, with one scan of the relation
+    /// however many holders there are.
+    fn delete_property_metadata_for_holders(
         &mut self,
-        holder: &Obj,
-        uuid: Uuid,
+        holders: &[(Obj, Uuid)],
     ) -> Result<(), WorldStateError> {
+        if holders.is_empty() {
+            return Ok(());
+        }
+        let holders: HashSet<(Obj, Uuid)> = holders.iter().copied().collect();
         let keys = self
             .entity_metadata
-            .scan(&|metadata_key, _| metadata_key.is_property_key_for(*holder, uuid))
+            .scan(&|metadata_key, _| {
+                metadata_key
+                    .property_holder()
+                    .is_some_and(|holder| holders.contains(&holder))
+            })
             .map_err(|e| database_error(&e, format!("Error scanning metadata: {e:?}")))?
             .into_iter()
             .map(|(metadata_key, _)| metadata_key)
