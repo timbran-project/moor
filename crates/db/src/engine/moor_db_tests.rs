@@ -5916,4 +5916,52 @@ mod tests {
             assert!(tx.object_propflags.get(&holder).unwrap().is_none());
         }
     }
+
+    /// A new object created at a recycled number must not see the old object's rows.
+    #[test]
+    fn test_object_at_recycled_number_starts_clean() {
+        let db = test_db();
+        let mut tx = db.start_transaction();
+        let parent = tx
+            .create_object(
+                ObjectKind::NextObjid,
+                ObjAttrs::new(NOTHING, NOTHING, NOTHING, BitEnum::new(), "parent"),
+            )
+            .unwrap();
+        let child = tx
+            .create_object(
+                ObjectKind::NextObjid,
+                ObjAttrs::new(parent, parent, NOTHING, BitEnum::new(), "child"),
+            )
+            .unwrap();
+        let name = Symbol::mk("p");
+        let prop = tx
+            .define_property(
+                &parent,
+                &parent,
+                name,
+                &parent,
+                BitEnum::new_with(PropFlag::Read),
+                Some(v_str("from_parent")),
+            )
+            .unwrap();
+        tx.set_property(&child, prop, v_str("override")).unwrap();
+        assert!(matches!(tx.commit(), Ok(CommitResult::Success { .. })));
+
+        let mut tx = db.start_transaction();
+        tx.recycle_object(&child).unwrap();
+        assert!(matches!(tx.commit(), Ok(CommitResult::Success { .. })));
+
+        let mut tx = db.start_transaction();
+        let again = tx
+            .create_object(
+                ObjectKind::Objid(child),
+                ObjAttrs::new(parent, parent, NOTHING, BitEnum::new(), "again"),
+            )
+            .unwrap();
+        assert_eq!(again, child);
+        let (_, value, _, clear) = tx.resolve_property(&again, name).unwrap();
+        assert_eq!(value, v_str("from_parent"));
+        assert!(clear);
+    }
 }
