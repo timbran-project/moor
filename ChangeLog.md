@@ -74,11 +74,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- `recycle()` and `delete_property()` now free all of the deleted object's or property's stored
-  data. Before, recycling an object left its verb code, its local overrides of inherited properties,
-  any descendant overrides of its own properties, and its move history in memory and on disk, and
-  deleting a property left its values and permissions behind on the defining object and its
-  descendants.
+- `recycle()` and `delete_property()` now remove the stored data they used to leave behind: a
+  recycled object's verb code and its own values for inherited properties, and a deleted property's
+  values and permissions on every object that had it. An object created later at a recycled number
+  could pick up the old object's property values. Data already left behind in an existing database
+  is not cleaned up, and `chparent()` still leaves old property values behind.
 - `toliteral()` now writes the `#` on a flyweight whose delegate is a UUID object, as in
   `<#048D05-1234567890, ...>`. Previously the output left the `#` off and could not be parsed back.
 - Textdump import no longer sets the `d` (debug) flag on writable (`+w`) verbs that were not marked
