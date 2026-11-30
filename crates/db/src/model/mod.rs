@@ -296,6 +296,11 @@ impl EntityMetadataKey {
         self.tag == Self::PROPERTY && self.obj == holder && self.uuid == *uuid.as_bytes()
     }
 
+    /// The holder and property this key describes, if it is a property key.
+    pub fn property_holder(&self) -> Option<(Obj, Uuid)> {
+        (self.tag == Self::PROPERTY).then(|| (self.obj, Uuid::from_bytes(self.uuid)))
+    }
+
     pub fn is_verb_key_for(&self, location: Obj, uuid: Uuid) -> bool {
         self.tag == Self::VERB && self.obj == location && self.uuid == *uuid.as_bytes()
     }
