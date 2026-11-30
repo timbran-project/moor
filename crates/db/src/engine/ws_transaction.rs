@@ -716,9 +716,48 @@ impl WorldStateTransaction {
             return Ok(());
         }
         let objects = self.branch_objects(o)?;
-        let edit = self.edit(EditScope::Hierarchy(objects));
-        upsert(edit.object_parent, *o, *new_parent)
-            .map_err(|e| database_error(&e, format!("Unable to update parent relation: {e:?}")))?;
+
+        // The object and its descendants lose the properties defined on ancestors they no
+        // longer have, as in LambdaMOO. Remove what they stored for those properties, so the
+        // rows are not left behind and do not come back if the object returns under the same
+        // ancestor. Properties from ancestors common to the old and new parent are kept.
+        let kept_ancestors: HashSet<Obj> = if new_parent.is_nothing() {
+            HashSet::new()
+        } else {
+            self.ancestors(new_parent, true)?.iter().collect()
+        };
+        let mut lost_holders: Vec<(Obj, Uuid)> = Vec::new();
+        for ancestor in self.ancestors(o, false)?.iter() {
+            if kept_ancestors.contains(&ancestor) {
+                continue;
+            }
+            for definition in self.get_properties(&ancestor)?.iter() {
+                for holder in &objects {
+                    lost_holders.push((*holder, definition.uuid()));
+                }
+            }
+        }
+
+        {
+            let mut edit = self.edit(EditScope::Hierarchy(objects));
+            upsert(edit.object_parent, *o, *new_parent).map_err(|e| {
+                database_error(&e, format!("Unable to update parent relation: {e:?}"))
+            })?;
+            for (holder, uuid) in &lost_holders {
+                let key = PropertyKey::new(holder, *uuid);
+                edit.object_propvalues.delete(&key).map_err(|e| {
+                    database_error(&e, format!("Error deleting property value: {e:?}"))
+                })?;
+                edit.object_propflags.delete(&key).map_err(|e| {
+                    database_error(&e, format!("Error deleting property flags: {e:?}"))
+                })?;
+            }
+            edit.delete_property_metadata_for_holders(&lost_holders)?;
+        }
+        for (holder, uuid) in lost_holders {
+            self.prop_perm_memo
+                .invalidate_known_for_holder(&PropertyKey::new(&holder, uuid));
+        }
         Ok(())
     }
 

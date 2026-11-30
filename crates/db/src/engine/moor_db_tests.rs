@@ -5964,4 +5964,80 @@ mod tests {
         assert_eq!(value, v_str("from_parent"));
         assert!(clear);
     }
+
+    /// chparent() drops what an object and its descendants stored for properties of ancestors
+    /// they no longer have, and keeps the rest, as LambdaMOO does.
+    #[test]
+    fn test_change_parent_drops_properties_of_lost_ancestors() {
+        let db = test_db();
+        let mut tx = db.start_transaction();
+        let mut create = |parent: Obj, name: &str| {
+            tx.create_object(
+                ObjectKind::NextObjid,
+                ObjAttrs::new(NOTHING, parent, NOTHING, BitEnum::new(), name),
+            )
+            .unwrap()
+        };
+        let root = create(NOTHING, "root");
+        let a = create(root, "a");
+        let b = create(root, "b");
+        let x = create(a, "x");
+        let y = create(x, "y");
+
+        let read = BitEnum::new_with(PropFlag::Read);
+        let mut define = |on: Obj, name: &str, value: &str| {
+            tx.define_property(&on, &on, Symbol::mk(name), &on, read, Some(v_str(value)))
+                .unwrap()
+        };
+        let root_prop = define(root, "root_prop", "from_root");
+        let a_prop = define(a, "a_prop", "from_a");
+        let x_prop = define(x, "x_prop", "from_x");
+
+        for (holder, prop) in [(x, root_prop), (x, a_prop), (y, a_prop), (y, x_prop)] {
+            tx.set_property(&holder, prop, v_str("override")).unwrap();
+        }
+        tx.update_property_info(&x, a_prop, Some(x), Some(read | PropFlag::Write), None)
+            .unwrap();
+        tx.set_property_metadata(&y, a_prop, Symbol::mk("note"), v_str("meta"))
+            .unwrap();
+        assert!(matches!(tx.commit(), Ok(CommitResult::Success { .. })));
+
+        // Move `x` from under `a` to under its sibling `b`. `root` stays an ancestor.
+        let mut tx = db.start_transaction();
+        tx.set_object_parent(&x, &b).unwrap();
+        assert!(matches!(tx.commit(), Ok(CommitResult::Success { .. })));
+
+        let tx = db.start_transaction();
+        for holder in [x, y] {
+            assert!(tx.resolve_property(&holder, Symbol::mk("a_prop")).is_err());
+            let key = PropertyKey::new(&holder, a_prop);
+            assert!(tx.object_propvalues.get(&key).unwrap().is_none());
+            assert!(tx.object_propflags.get(&key).unwrap().is_none());
+            assert!(tx.property_metadata(&holder, a_prop).unwrap().is_empty());
+        }
+        // Values for a property of a common ancestor, and for the object's own property, stay.
+        let value_of = |holder: Obj, name: &str| {
+            let (_, value, _, clear) = tx.resolve_property(&holder, Symbol::mk(name)).unwrap();
+            (value, clear)
+        };
+        assert_eq!(value_of(x, "root_prop"), (v_str("override"), false));
+        assert_eq!(value_of(x, "x_prop"), (v_str("from_x"), false));
+        assert_eq!(value_of(y, "x_prop"), (v_str("override"), false));
+        drop(tx);
+
+        // Back under `a`: the property is inherited again, clear, with the definer's
+        // permissions. The old values and the old permission override do not come back.
+        let mut tx = db.start_transaction();
+        tx.set_object_parent(&x, &a).unwrap();
+        assert!(matches!(tx.commit(), Ok(CommitResult::Success { .. })));
+        let tx = db.start_transaction();
+        for holder in [x, y] {
+            let (_, value, perms, clear) =
+                tx.resolve_property(&holder, Symbol::mk("a_prop")).unwrap();
+            assert_eq!(value, v_str("from_a"));
+            assert!(clear);
+            assert_eq!(perms.owner(), a);
+            assert_eq!(perms.flags(), read);
+        }
+    }
 }
