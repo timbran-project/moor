@@ -14,11 +14,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased 2.0 series (`v2.0-release` branch)
 
-- `recycle()` and `delete_property()` now remove the stored data they used to leave behind: a
-  recycled object's verb code and its own values for inherited properties, and a deleted property's
-  values and permissions on every object that had it. An object created later at a recycled number
-  could pick up the old object's property values. Data already left behind in an existing database
-  is not cleaned up, and `chparent()` still leaves old property values behind.
+- `recycle()`, `delete_property()` and `chparent()` now remove the stored data they used to leave
+  behind: a recycled object's verb code and its own values for inherited properties, a deleted
+  property's values and permissions on every object that had it, and what a reparented object and
+  its descendants stored for properties of ancestors they no longer have. An object created later at
+  a recycled number could pick up the old object's property values. Data already left behind in an
+  existing database is not cleaned up.
+- `chparent()` no longer brings old property values back. When an object moved away from a parent
+  and later returned under it, the values and permissions it once had for that parent's properties
+  reappeared. They are now discarded on the first move, as in LambdaMOO, and the properties are
+  inherited clear on return. Properties from ancestors that the old and new parent share keep their
+  values.
 - `break` and `continue` can name the key variable of a `for value, key in (...)` loop, as well as
   the value variable. ToastStunt allows this, so code that uses it now compiles without changes.
 - The compile error for a `break` or `continue` with a bad loop name now reads
