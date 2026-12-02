@@ -169,11 +169,11 @@ tokio = { version = "1.52", features = ["full"] }
 tokio-util = { version = "0.7", features = ["full"] }
 
 # Authentication & Security
-age = "0.12"
+age = "0.13"
 argon2 = "0.5"
 base32 = "0.5"
 base64 = "0.22"
-ed25519-dalek = { version = "2.2", features = ["pkcs8", "pem", "signature"] }
+ed25519-dalek = { version = "3.0", features = ["pkcs8", "pem", "signature"] }
 hmac = "0.13"
 md-5 = "0.11" # For MOO's "string_hash"
 ripemd = "0.2"
@@ -228,6 +228,7 @@ hostname = "0.4"
 micromeasure = "0.16"
 pastey = "0.2"
 rand = "0.10"
+rand_core = { version = "0.6", default-features = false, features = ["getrandom"] }
 semver = { version = "1.0", features = ["serde"] }
 strum = { version = "0.28", features = ["derive"] }
 url = "2.5"

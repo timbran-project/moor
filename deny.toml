@@ -7,12 +7,7 @@ ignore = [
     # Remove once i18n-config's replacement of basic-toml with toml is released
     # and adopted by Age's translation macros.
     { id = "RUSTSEC-2026-0374", reason = "Temporary exception: Age's translation macros use basic-toml through i18n-config to parse manifests at compile time; upstream has replaced it but has not published the fix" },
-    # SSH-RSA exposure is documented in book/src/the-moo-programming-language/built-in-functions/crypto.md.
-    # Revisit when patched versions or Age's RSA implementation change.
-    { id = "RUSTSEC-2023-0071", reason = "Preserve Age SSH-RSA compatibility; secret-key decryption of untrusted ciphertext must not be exposed by MOO verbs" },
-    # Age 0.12 reaches crypto-bigint 0.5 through hpke and p256, and no 0.5 release is fixed.
-    # Remove once Age moves to elliptic-curve 0.14.
-    { id = "RUSTSEC-2026-0387", reason = "Age uses P-256 only for its tag and post-quantum recipient types; mooR's age_encrypt and age_decrypt accept X25519 and SSH keys only, and the event log uses X25519, so the affected arithmetic is unreachable" },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 stays in the lock through moorc's rusty_paseto, which requires ed25519-dalek 2; the flaw needs the AVX-512 backend, which on 4.1.3 requires a nightly build, and mooR builds on stable. Remove once moorc no longer uses rusty_paseto" },
     # heapless 0.8 comes in through gix-hash's faster-hex 0.10, which declares it for builds without
     # alloc. gix-hash 0.28 and gix 0.90 are the latest releases and pin faster-hex 0.10, so no update
     # reaches the fixed heapless 0.9.4. Remove once gix-hash moves to a faster-hex that does.

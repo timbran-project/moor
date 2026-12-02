@@ -23,6 +23,7 @@ use std::io::Read;
 /// Returns encrypted bytes on success
 pub fn encrypt(plaintext: &[u8], pubkey_str: &str) -> Result<Vec<u8>, String> {
     // Parse the public key
+    #[allow(deprecated)]
     let recipient = pubkey_str
         .parse::<x25519::Recipient>()
         .map_err(|e| format!("Failed to parse public key: {e}"))?;
@@ -96,6 +97,7 @@ mod tests {
     #[test]
     fn test_encrypt_decrypt_roundtrip() {
         // Generate a key pair
+        #[allow(deprecated)]
         let identity = x25519::Identity::generate();
         let pubkey = identity.to_public();
 
@@ -122,12 +124,14 @@ mod tests {
     #[test]
     fn test_decrypt_with_invalid_seckey() {
         // Generate a valid encrypted message first
+        #[allow(deprecated)]
         let identity = x25519::Identity::generate();
         let pubkey = identity.to_public();
         let plaintext = b"Hello, World!";
         let encrypted = encrypt(plaintext, &pubkey.to_string()).expect("Encryption failed");
 
         // Try to decrypt with wrong key
+        #[allow(deprecated)]
         let wrong_identity = x25519::Identity::generate();
         let wrong_seckey = wrong_identity.to_string().expose_secret().to_string();
         let result = decrypt(&encrypted, &wrong_seckey);

@@ -14,6 +14,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased 2.0 series (`v2.0-release` branch)
 
+- `age_encrypt()` and `age_decrypt()` now reject a key whose prefix is in the wrong case: an `age1`
+  public key written in capital letters, or an `AGE-SECRET-KEY-1` private key written in lower case.
+  Such a key counts as an invalid key. Keys from `age_generate_keypair()` are not affected.
 - `recycle()`, `delete_property()` and `chparent()` now remove the stored data they used to leave
   behind: a recycled object's verb code and its own values for inherited properties, a deleted
   property's values and permissions on every object that had it, and what a reparented object and

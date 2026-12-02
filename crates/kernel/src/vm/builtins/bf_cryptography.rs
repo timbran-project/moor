@@ -15,18 +15,20 @@
 
 use std::{io::Write, str::FromStr};
 
+#[allow(deprecated)]
 use age::{
     Decryptor, Encryptor, Recipient as AgeRecipient,
     secrecy::{ExposeSecret, SecretString},
     x25519::{Identity, Recipient},
 };
-use argon2::password_hash::{SaltString, rand_core::OsRng};
+use argon2::password_hash::SaltString;
 use argon2::{Algorithm, Argon2, Params, PasswordHasher, PasswordVerifier, Version};
 use base32::Alphabet;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use hmac::{Hmac, KeyInit, Mac};
 use rand::RngExt;
 use rand::distr::Alphanumeric;
+use rand_core::OsRng;
 use rusty_paseto::core::{Key, Local, Paseto, PasetoNonce, PasetoSymmetricKey, Payload, V4};
 use serde_json::Value as JsonValue;
 use sha1::Sha1;
@@ -80,6 +82,7 @@ fn bf_age_generate_keypair(bf_args: &mut BfCallState<'_>) -> Result<BfRet, BfErr
     };
 
     // Generate a new X25519 identity (keypair)
+    #[allow(deprecated)]
     let identity = Identity::generate();
     let public_key = identity.to_public().to_string();
     let private_key = identity.to_string().expose_secret().to_string();
@@ -166,6 +169,7 @@ fn bf_age_encrypt(bf_args: &mut BfCallState<'_>) -> Result<BfRet, BfErr> {
             }
         };
 
+        #[allow(deprecated)]
         if let Ok(x25519_recipient) = recipient_str.parse::<Recipient>() {
             recipients.push(Box::new(x25519_recipient) as Box<dyn AgeRecipient>);
             continue;
@@ -175,6 +179,7 @@ fn bf_age_encrypt(bf_args: &mut BfCallState<'_>) -> Result<BfRet, BfErr> {
             BfErr::ErrValue(E_INVARG.msg("age_encrypt() failed to parse SSH key"))
         })?;
 
+        #[allow(deprecated)]
         let ssh_recipient = age::ssh::Recipient::from_str(&ssh_key.to_string()).map_err(|_| {
             warn!("Failed to create age recipient from SSH key");
             BfErr::ErrValue(
