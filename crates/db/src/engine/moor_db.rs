@@ -29,7 +29,6 @@ use crate::{
 use crate::{
     engine::relation_defs::define_relations,
     provider::{
-        backing_store::BackingStore,
         batch_writer::{BatchWriter, CommitAdmission, CommitAdmissionError},
         fjall_provider::FjallProvider,
         in_memory_snapshot_loader::InMemorySnapshotLoader,
@@ -529,6 +528,45 @@ impl MoorDB {
                     start_tx_num,
                 )
             }
+            KvDatabase::WalSegment(store) => {
+                let wal_dir = path_buf.join("wal");
+                let (initial_root, wal, recovered_dirty, store_applied_version, seq_state) =
+                    relations.seed_from_wal_backing_store(
+                        store,
+                        &wal_dir,
+                        &config.wal,
+                        &sequences,
+                        Arc::new(Caches::new()),
+                        &path_buf,
+                    )?;
+                if initial_root.version > 0 || !initial_root.object_flags.is_empty() {
+                    fresh = false;
+                }
+                let start_tx_num = initial_root
+                    .committed_ts
+                    .0
+                    .checked_add(1)
+                    .ok_or_else(|| DatabaseOpenError::TransactionTimestampExhausted {
+                        path: path_buf.clone(),
+                    })?
+                    .max(1);
+                let snapshot_planes = Arc::new(SnapshotPlanes::new(Arc::new(initial_root)));
+                let wal_coordinator = WalCoordinator::start(
+                    wal,
+                    store.clone(),
+                    Arc::clone(&snapshot_planes)
+                        as Arc<dyn crate::provider::wal_coordinator::SnapshotRootSource>,
+                    store_applied_version,
+                    seq_state,
+                    recovered_dirty,
+                    config.wal.clone(),
+                );
+                (
+                    snapshot_planes,
+                    PersistencePipeline::WalBacked(wal_coordinator),
+                    start_tx_num,
+                )
+            }
             KvDatabase::Fjall(_) | KvDatabase::Redb(_) => {
                 if !fresh {
                     // Load sequences from existing database
@@ -680,7 +718,10 @@ impl MoorDB {
                     }
                 }
             }
-            (KvDatabase::WalRedb(store), PersistencePipeline::WalBacked(wal)) => {
+            (
+                KvDatabase::WalRedb(_) | KvDatabase::WalSegment(_),
+                PersistencePipeline::WalBacked(wal),
+            ) => {
                 if relations.is_empty() {
                     return Ok(Vec::new());
                 }
@@ -706,7 +747,7 @@ impl MoorDB {
                         })
                         .collect()),
                     Err(error) => {
-                        let bytes = store.disk_bytes();
+                        let bytes = self.keyspace.disk_space();
                         Ok(relations
                             .iter()
                             .copied()

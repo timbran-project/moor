@@ -23,6 +23,8 @@ pub enum DatabaseBackend {
     Redb,
     /// Write-ahead log in front of a lazily applied, chunked redb store.
     WalRedb,
+    /// Write-ahead log in front of the lazily applied, log-structured `alvar` segment store.
+    Alvar,
 }
 
 /// Commit acknowledgment policy for WAL-backed storage.
@@ -199,14 +201,23 @@ impl Default for DatabaseConfig {
 impl DatabaseConfig {
     /// Validate backend-specific configuration settings.
     pub fn validate(&self) -> Result<(), String> {
-        if self.backend == DatabaseBackend::Fjall && self.redb != RedbConfig::default() {
+        if !matches!(
+            self.backend,
+            DatabaseBackend::Redb | DatabaseBackend::WalRedb
+        ) && self.redb != RedbConfig::default()
+        {
             return Err(
-                "database.redb options cannot be set when database.backend is fjall; set database.backend to redb or wal-redb"
-                    .to_string(),
+                "database.redb options require database.backend to be redb or wal-redb".to_string(),
             );
         }
-        if self.backend != DatabaseBackend::WalRedb && self.wal != WalConfig::default() {
-            return Err("database.wal options require database.backend to be wal-redb".to_string());
+        if !matches!(
+            self.backend,
+            DatabaseBackend::WalRedb | DatabaseBackend::Alvar
+        ) && self.wal != WalConfig::default()
+        {
+            return Err(
+                "database.wal options require database.backend to be wal-redb or alvar".to_string(),
+            );
         }
         if self.redb.max_group_commits == 0 {
             return Err("database.redb.max_group_commits must be at least 1".to_string());

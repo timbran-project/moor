@@ -1107,8 +1107,8 @@ impl BatchWriter {
                 }
                 Ok(())
             }
-            KvDatabase::WalRedb(_) => {
-                Err("BatchWriter does not support WalRedb databases".to_string())
+            KvDatabase::WalRedb(_) | KvDatabase::WalSegment(_) => {
+                Err("BatchWriter does not support WAL-backed databases".to_string())
             }
         }
     }

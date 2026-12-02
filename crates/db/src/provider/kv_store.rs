@@ -20,6 +20,7 @@ use crate::{
         backing_store::{BackingStore, RedbBackingStore, WAL_REDB_FILE_NAME},
         fjall_format::{self, CURRENT_DB_VERSION, VERSION_KEY},
         fjall_maintenance,
+        segment_store::{SEGMENTS_DIR_NAME, SegmentStore},
     },
 };
 use byteview::ByteView;
@@ -135,6 +136,7 @@ pub(crate) enum KvDatabase {
     Fjall(fjall::Database),
     Redb(RedbDatabase),
     WalRedb(RedbBackingStore),
+    WalSegment(SegmentStore),
 }
 
 impl KvDatabase {
@@ -158,11 +160,22 @@ impl KvDatabase {
                 let (store, fresh) = RedbBackingStore::open(path, &config.redb)?;
                 Ok((Self::WalRedb(store), fresh))
             }
+            DatabaseBackend::Alvar => {
+                let (store, fresh) = SegmentStore::open(path)?;
+                Ok((Self::WalSegment(store), fresh))
+            }
         }
     }
 
     fn open_fjall(path: &Path) -> Result<(Self, bool), DatabaseOpenError> {
         let path_buf = path.to_path_buf();
+        if path.join(SEGMENTS_DIR_NAME).exists() {
+            return Err(DatabaseOpenError::Format {
+                path: path_buf,
+                detail: "Directory contains an alvar database; open it with backend=alvar"
+                    .to_string(),
+            });
+        }
         if path.join(WAL_REDB_FILE_NAME).exists() {
             return Err(DatabaseOpenError::Format {
                 path: path_buf,
@@ -203,6 +216,13 @@ impl KvDatabase {
             return Err(DatabaseOpenError::Open {
                 path: path_buf,
                 detail: "Database path exists and is not a directory".to_string(),
+            });
+        }
+        if path.join(SEGMENTS_DIR_NAME).exists() {
+            return Err(DatabaseOpenError::Format {
+                path: path_buf,
+                detail: "Directory contains an alvar database; open it with backend=alvar"
+                    .to_string(),
             });
         }
         if path.join(WAL_REDB_FILE_NAME).exists() {
@@ -326,6 +346,18 @@ impl KvDatabase {
                     relation,
                 })
             }
+            Self::WalSegment(store) => {
+                let relation =
+                    DatabaseRelation::named(name).ok_or_else(|| DatabaseOpenError::Keyspace {
+                        path: db_path.to_path_buf(),
+                        keyspace: name,
+                        detail: format!("unknown relation '{name}' for alvar"),
+                    })?;
+                Ok(KvPartition::WalSegment {
+                    store: store.clone(),
+                    relation,
+                })
+            }
         }
     }
 
@@ -349,6 +381,10 @@ impl KvDatabase {
                 store: store.clone(),
                 relation: DatabaseRelation::ObjectLocation,
             }),
+            Self::WalSegment(store) => Ok(KvPartition::WalSegment {
+                store: store.clone(),
+                relation: DatabaseRelation::ObjectLocation,
+            }),
         }
     }
 
@@ -357,6 +393,7 @@ impl KvDatabase {
             Self::Fjall(db) => db.disk_space().unwrap_or_default(),
             Self::Redb(redb) => redb.disk_space(),
             Self::WalRedb(store) => store.disk_bytes(),
+            Self::WalSegment(store) => store.disk_bytes(),
         }
     }
 
@@ -378,6 +415,10 @@ impl KvDatabase {
                 ..StorageMaintenanceStats::default()
             },
             Self::WalRedb(store) => StorageMaintenanceStats {
+                disk_bytes: store.disk_bytes(),
+                ..StorageMaintenanceStats::default()
+            },
+            Self::WalSegment(store) => StorageMaintenanceStats {
                 disk_bytes: store.disk_bytes(),
                 ..StorageMaintenanceStats::default()
             },
@@ -524,6 +565,10 @@ pub(crate) enum KvPartition {
         store: RedbBackingStore,
         relation: DatabaseRelation,
     },
+    WalSegment {
+        store: SegmentStore,
+        relation: DatabaseRelation,
+    },
 }
 
 impl KvPartition {
@@ -544,6 +589,7 @@ impl KvPartition {
                     .map(|guard| ByteView::from(guard.value())))
             }
             Self::WalBacking { store, relation } => store.get(*relation, key),
+            Self::WalSegment { store, relation } => store.get(*relation, key),
         }
     }
 
@@ -560,8 +606,8 @@ impl KvPartition {
                 }
                 write_txn.commit().map_err(|e| e.to_string())
             }
-            Self::WalBacking { .. } => {
-                Err("direct partition insert is unsupported on wal-redb".to_string())
+            Self::WalBacking { .. } | Self::WalSegment { .. } => {
+                Err("direct partition insert is unsupported on WAL-backed stores".to_string())
             }
         }
     }
@@ -579,8 +625,8 @@ impl KvPartition {
                 }
                 write_txn.commit().map_err(|e| e.to_string())
             }
-            Self::WalBacking { .. } => {
-                Err("direct partition remove is unsupported on wal-redb".to_string())
+            Self::WalBacking { .. } | Self::WalSegment { .. } => {
+                Err("direct partition remove is unsupported on WAL-backed stores".to_string())
             }
         }
     }
@@ -596,8 +642,8 @@ impl KvPartition {
                 let range = table.range_owned(..).map_err(|e| e.to_string())?;
                 Ok(KvIter::Redb(Box::new(range)))
             }
-            Self::WalBacking { .. } => Err(
-                "direct partition iter is unsupported on wal-redb (uses BackingStore::scan_relation)"
+            Self::WalBacking { .. } | Self::WalSegment { .. } => Err(
+                "direct partition iter is unsupported on WAL-backed stores (uses BackingStore::scan_all)"
                     .to_string(),
             ),
         }
@@ -614,8 +660,8 @@ impl KvPartition {
                 let range = table.range_owned(start..=end).map_err(|e| e.to_string())?;
                 Ok(KvIter::Redb(Box::new(range)))
             }
-            Self::WalBacking { .. } => {
-                Err("direct partition range is unsupported on wal-redb".to_string())
+            Self::WalBacking { .. } | Self::WalSegment { .. } => {
+                Err("direct partition range is unsupported on WAL-backed stores".to_string())
             }
         }
     }
@@ -624,7 +670,7 @@ impl KvPartition {
     pub(crate) fn as_fjall(&self) -> Option<&fjall::Keyspace> {
         match self {
             Self::Fjall(keyspace) => Some(keyspace),
-            Self::Redb { .. } | Self::WalBacking { .. } => None,
+            Self::Redb { .. } | Self::WalBacking { .. } | Self::WalSegment { .. } => None,
         }
     }
 }

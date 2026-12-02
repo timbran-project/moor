@@ -549,10 +549,11 @@ macro_rules! define_relations {
                     let mut committed_ts = crate::tx::Timestamp(0);
                     $(
                         let mut [<$field _index>] = self.$field.new_empty_index();
-                        store
-                            .scan_relation(
-                                DatabaseRelation::[<$field:camel>],
-                                &mut |k_bytes, v_bytes| {
+                    )*
+                    store
+                        .scan_all(&mut |relation, k_bytes, v_bytes| match relation {
+                            $(
+                                DatabaseRelation::[<$field:camel>] => {
                                     let domain: $domain = FjallCodec
                                         .decode(ByteView::from(k_bytes))
                                         .map_err(|e| format!("decode key failed: {e}"))?;
@@ -562,14 +563,14 @@ macro_rules! define_relations {
                                     committed_ts = committed_ts.max(ts);
                                     [<$field _index>].insert_entry(ts, domain, codomain);
                                     Ok(())
-                                },
-                            )
-                            .map_err(|detail| crate::DatabaseOpenError::SeedRelation {
-                                path: db_path.to_path_buf(),
-                                relation: stringify!($field),
-                                detail,
-                            })?;
-                    )*
+                                }
+                            )*
+                        })
+                        .map_err(|detail| crate::DatabaseOpenError::SeedRelation {
+                            path: db_path.to_path_buf(),
+                            relation: "all",
+                            detail,
+                        })?;
 
                     let mut recovered_dirty: Vec<(u64, DirtyVersion)> = Vec::new();
                     let mut seq_state = meta.sequences;

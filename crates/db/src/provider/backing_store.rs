@@ -82,6 +82,10 @@ pub struct StoreMeta {
 /// Callback invoked for each `(key, value)` pair during a backing-store relation scan.
 pub type ScanVisitor<'a> = &'a mut dyn FnMut(&[u8], &[u8]) -> Result<(), String>;
 
+/// Callback invoked for each `(relation, key, value)` tuple during a single-pass full scan.
+pub type ScanAllVisitor<'a> =
+    &'a mut dyn FnMut(DatabaseRelation, &[u8], &[u8]) -> Result<(), String>;
+
 /// Store-neutral interface for a persistent store updated lazily behind a WAL.
 ///
 /// Designed so `redb`, SQLite, PostgreSQL, or immutable run files can fill the same slot.
@@ -98,6 +102,14 @@ pub trait BackingStore: Send + Sync + 'static {
         relation: DatabaseRelation,
         visit: ScanVisitor<'_>,
     ) -> Result<(), String>;
+
+    /// Scan all relations in a single pass. Defaults to scanning each relation independently.
+    fn scan_all(&self, visit: ScanAllVisitor<'_>) -> Result<(), String> {
+        for &relation in DatabaseRelation::ALL {
+            self.scan_relation(relation, &mut |k, v| visit(relation, k, v))?;
+        }
+        Ok(())
+    }
 
     fn get(&self, relation: DatabaseRelation, key: &[u8]) -> Result<Option<ByteView>, String>;
 
@@ -254,6 +266,16 @@ impl RedbBackingStore {
     /// Open or create `<dir>/world.wal.redb`, returning `(store, fresh)`.
     pub fn open(dir: &Path, redb_cfg: &RedbConfig) -> Result<(Self, bool), DatabaseOpenError> {
         let dir_buf = dir.to_path_buf();
+        if dir
+            .join(crate::provider::segment_store::SEGMENTS_DIR_NAME)
+            .exists()
+        {
+            return Err(DatabaseOpenError::Format {
+                path: dir_buf,
+                detail: "database directory contains an alvar database, but backend is configured as wal-redb"
+                    .to_string(),
+            });
+        }
         if dir.join(REDB_FILE_NAME).exists() {
             return Err(DatabaseOpenError::Format {
                 path: dir_buf,

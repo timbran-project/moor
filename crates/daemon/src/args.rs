@@ -445,6 +445,7 @@ pub enum DatabaseBackendArg {
     Fjall,
     Redb,
     WalRedb,
+    Alvar,
 }
 
 impl From<DatabaseBackendArg> for DatabaseBackend {
@@ -453,6 +454,7 @@ impl From<DatabaseBackendArg> for DatabaseBackend {
             DatabaseBackendArg::Fjall => DatabaseBackend::Fjall,
             DatabaseBackendArg::Redb => DatabaseBackend::Redb,
             DatabaseBackendArg::WalRedb => DatabaseBackend::WalRedb,
+            DatabaseBackendArg::Alvar => DatabaseBackend::Alvar,
         }
     }
 }
@@ -479,7 +481,7 @@ pub struct DatabaseBackendArgs {
         long = "db-backend",
         value_name = "BACKEND",
         value_enum,
-        help = "Storage backend for the world database (fjall, redb, or wal-redb)"
+        help = "Storage backend for the world database (fjall, redb, wal-redb, or alvar)"
     )]
     pub db_backend: Option<DatabaseBackendArg>,
 

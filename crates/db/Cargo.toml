@@ -77,6 +77,8 @@ tracing.workspace = true
 
 # Utilities & Helpers
 byteview.workspace = true
+crc32fast.workspace = true
+libc.workspace = true
 pastey.workspace = true
 rand.workspace = true
 semver.workspace = true

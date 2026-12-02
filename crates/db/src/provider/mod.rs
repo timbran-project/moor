@@ -22,6 +22,7 @@ pub mod in_memory_snapshot_loader;
 pub(crate) mod kv_store;
 pub(crate) mod property_value_provider;
 pub(crate) mod property_value_store;
+pub(crate) mod segment_store;
 pub(crate) mod wal_codec;
 pub(crate) mod wal_coordinator;
 
