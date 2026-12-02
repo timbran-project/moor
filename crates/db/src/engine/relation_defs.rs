@@ -68,7 +68,7 @@ where
 ///
 /// For each relation `field_name: Domain => Codomain`, the macro generates:
 /// - A field in the `Relations` struct of type `Relation<Domain, Codomain, Provider>`, where
-///   `Provider` is the bracketed provider type, or `FjallProvider<Domain, Codomain>` if none is given
+///   `Provider` is the bracketed provider type, or `KvProvider<Domain, Codomain>` if none is given
 /// - A field in the `RelationCheckers` struct for commit checking
 /// - A field in the `WorkingSets` struct for transaction working sets
 /// - A field in the `WorldStateTransaction` struct for relation transactions
@@ -115,9 +115,9 @@ where
 /// The macro requires the `pastey` crate for token concatenation to generate
 /// unique variable names for each relation during initialization.
 macro_rules! define_relations {
-    // The provider a relation declares in brackets, or `FjallProvider` by default.
+    // The provider a relation declares in brackets, or `KvProvider` by default.
     (@provider_type [$provider:ty], $domain:ty, $codomain:ty) => { $provider };
-    (@provider_type [], $domain:ty, $codomain:ty) => { FjallProvider<$domain, $codomain> };
+    (@provider_type [], $domain:ty, $codomain:ty) => { KvProvider<$domain, $codomain> };
 
     // Entry point: parse all items
     (
@@ -509,9 +509,10 @@ macro_rules! define_relations {
                     })
                 }
 
-                /// Seed all relation indexes from a WAL-backed [`BackingStore`], then replay
+                /// Seed all relation indexes from a WAL-backed
+                /// [`crate::provider::wal::backing_store::BackingStore`], then replay
                 /// WAL records above `store_meta.applied_version` directly onto the seeded indexes.
-                fn seed_from_wal_backing_store<S: crate::provider::backing_store::BackingStore>(
+                fn seed_from_wal_backing_store<S: crate::provider::wal::backing_store::BackingStore>(
                     &self,
                     store: &S,
                     wal_dir: &std::path::Path,
@@ -523,17 +524,17 @@ macro_rules! define_relations {
                     (
                         WorldStateSnapshot,
                         moor_wal::Wal<moor_wal::OsWalFs>,
-                        Vec<(u64, crate::provider::wal_coordinator::DirtyVersion)>,
+                        Vec<(u64, crate::provider::wal::coordinator::DirtyVersion)>,
                         u64,
                         [i64; crate::engine::moor_db::SEQUENCE_COUNT],
                     ),
                     crate::DatabaseOpenError,
                 > {
-                    use crate::provider::fjall_provider::{FjallCodec, decode_fjall_value};
-                    use crate::provider::wal_codec::{
+                    use crate::provider::codec::{ValueCodec, decode_stored_value};
+                    use crate::provider::wal::codec::{
                         ChangedKey, WalOpKind, decode_wal_commit,
                     };
-                    use crate::provider::wal_coordinator::DirtyVersion;
+                    use crate::provider::wal::coordinator::DirtyVersion;
                     use crate::tx::EncodeFor;
                     use byteview::ByteView;
 
@@ -554,11 +555,11 @@ macro_rules! define_relations {
                         .scan_all(&mut |relation, k_bytes, v_bytes| match relation {
                             $(
                                 DatabaseRelation::[<$field:camel>] => {
-                                    let domain: $domain = FjallCodec
+                                    let domain: $domain = ValueCodec
                                         .decode(ByteView::from(k_bytes))
                                         .map_err(|e| format!("decode key failed: {e}"))?;
                                     let (ts, codomain): (crate::tx::Timestamp, $codomain) =
-                                        decode_fjall_value(ByteView::from(v_bytes))
+                                        decode_stored_value(ByteView::from(v_bytes))
                                             .map_err(|e| format!("decode value failed: {e}"))?;
                                     committed_ts = committed_ts.max(ts);
                                     [<$field _index>].insert_entry(ts, domain, codomain);
@@ -608,12 +609,12 @@ macro_rules! define_relations {
                                 match op.relation {
                                     $(
                                         DatabaseRelation::[<$field:camel>] => {
-                                            let domain: $domain = FjallCodec
+                                            let domain: $domain = ValueCodec
                                                 .decode(op.key)
                                                 .map_err(|e| format!("WAL replay key decode: {e}"))?;
                                             match op.kind {
                                                 WalOpKind::Put => {
-                                                    let val: $codomain = FjallCodec
+                                                    let val: $codomain = ValueCodec
                                                         .decode(op.value)
                                                         .map_err(|e| format!("WAL replay value decode: {e}"))?;
                                                     [<$field _index>].insert_entry(ts, domain, val);
@@ -966,20 +967,20 @@ macro_rules! define_relations {
                     key_bytes: &[u8],
                     encoder: &mut crate::provider::batch_writer::BatchEncoder,
                 ) -> Result<Option<byteview::ByteView>, String> {
-                    use crate::provider::fjall_provider::{EncodeFjallValue, FjallCodec};
+                    use crate::provider::codec::{EncodeValue, ValueCodec};
                     use crate::tx::EncodeFor;
                     use byteview::ByteView;
 
                     match relation {
                         $(
                             DatabaseRelation::[<$field:camel>] => {
-                                let domain: $domain = FjallCodec
+                                let domain: $domain = ValueCodec
                                     .decode(ByteView::from(key_bytes))
                                     .map_err(|e| format!("failed to decode key for {}: {e}", relation.as_str()))?;
                                 match self.$field.index_lookup(&domain) {
                                     Some(entry) => {
-                                        let encoded = EncodeFjallValue::encode_fjall_value(
-                                            &FjallCodec,
+                                        let encoded = EncodeValue::encode_value(
+                                            &ValueCodec,
                                             &entry.value,
                                             entry.ts,
                                             encoder,
@@ -1012,7 +1013,7 @@ macro_rules! define_relations {
                 /// `object_propvalues` list appends as suffix-only records.
                 pub(crate) fn into_wal_ops(
                     self,
-                ) -> Result<Vec<crate::provider::wal_codec::WalEncodedOp>, crate::tx::Error> {
+                ) -> Result<Vec<crate::provider::wal::codec::WalEncodedOp>, crate::tx::Error> {
                     let mut out = Vec::new();
                     $(
                         if !self.$field.is_empty() {
@@ -1181,21 +1182,21 @@ macro_rules! define_relations {
 
     // WAL working-set encoding: property values classify list appends as suffix-only records.
     (@wal_encode_ws object_propvalues, $_rel:expr, $ws:expr, $out:ident) => {{
-        use crate::provider::fjall_provider::FjallCodec;
+        use crate::provider::codec::ValueCodec;
         use crate::provider::property_value_store::{
             PreparedPropertyValueMutation, prepare_property_value_working_set,
         };
-        use crate::provider::wal_codec::{WalEncodedOp, WalOpKind};
+        use crate::provider::wal::codec::{WalEncodedOp, WalOpKind};
         use crate::tx::EncodeFor;
         use byteview::ByteView;
         use moor_var::Var;
 
         let prepared = prepare_property_value_working_set($ws);
         for op in prepared {
-            let key = FjallCodec.encode(&op.property)?;
+            let key = ValueCodec.encode(&op.property)?;
             match op.mutation {
                 PreparedPropertyValueMutation::Replace { value } => {
-                    let val = FjallCodec.encode(&value)?;
+                    let val = ValueCodec.encode(&value)?;
                     $out.push(WalEncodedOp {
                         relation: DatabaseRelation::ObjectPropvalues,
                         kind: WalOpKind::Put,
@@ -1204,7 +1205,7 @@ macro_rules! define_relations {
                     });
                 }
                 PreparedPropertyValueMutation::AppendList { suffix, .. } => {
-                    let val = FjallCodec.encode(&Var::from(suffix))?;
+                    let val = ValueCodec.encode(&Var::from(suffix))?;
                     $out.push(WalEncodedOp {
                         relation: DatabaseRelation::ObjectPropvalues,
                         kind: WalOpKind::AppendListSuffix,
@@ -1225,17 +1226,17 @@ macro_rules! define_relations {
         Ok::<(), crate::tx::Error>(())
     }};
     (@wal_encode_ws $field:ident, $rel:expr, $ws:expr, $out:ident) => {{
-        use crate::provider::fjall_provider::FjallCodec;
-        use crate::provider::wal_codec::{WalEncodedOp, WalOpKind};
+        use crate::provider::codec::ValueCodec;
+        use crate::provider::wal::codec::{WalEncodedOp, WalOpKind};
         use crate::tx::{EncodeFor, OpType};
         use byteview::ByteView;
 
         let (ops, _) = $ws.into_parts();
         for (domain, op) in ops {
-            let key = FjallCodec.encode(&domain)?;
+            let key = ValueCodec.encode(&domain)?;
             match op.operation {
                 OpType::Insert(val) | OpType::Update(val) => {
-                    let value = FjallCodec.encode(&val)?;
+                    let value = ValueCodec.encode(&val)?;
                     $out.push(WalEncodedOp {
                         relation: $rel,
                         kind: WalOpKind::Put,
@@ -1258,11 +1259,11 @@ macro_rules! define_relations {
 
     // WAL replay for AppendListSuffix: only valid on object_propvalues.
     (@wal_replay_append object_propvalues, $index:ident, $ts:ident, $domain:ident, $val_bytes:expr) => {{
-        use crate::provider::fjall_provider::FjallCodec;
+        use crate::provider::codec::ValueCodec;
         use crate::tx::EncodeFor;
         use moor_var::Var;
 
-        let suffix_var: Var = FjallCodec
+        let suffix_var: Var = ValueCodec
             .decode($val_bytes)
             .map_err(|e| format!("WAL replay suffix decode: {e}"))?;
         let Some(suffix_list) = suffix_var.as_list() else {

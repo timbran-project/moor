@@ -145,7 +145,7 @@ pub struct DatabaseConfig {
     pub backend: DatabaseBackend,
     /// Options used when `backend` is `DatabaseBackend::Redb` or `DatabaseBackend::WalRedb`.
     pub redb: RedbConfig,
-    /// Options used when `backend` is `DatabaseBackend::WalRedb`.
+    /// Options used when `backend` is `DatabaseBackend::WalRedb` or `DatabaseBackend::Alvar`.
     pub wal: WalConfig,
     /// Per-table configurations (Fjall only)
     pub object_location: Option<TableConfig>,

@@ -27,7 +27,10 @@ use crate::{
     EntityMetadataKey, Error, PropertyKey, StringHolder, VerbKey,
     api::world_state::db_counters,
     engine::moor_db::{Caches, SEQUENCE_MAX_OBJECT, WorldStateEdit, WorldStateTransaction},
-    provider::fjall_provider::{EncodeFjallValue, FjallCodec, FjallProvider},
+    provider::{
+        codec::{EncodeValue, ValueCodec},
+        kv_provider::KvProvider,
+    },
     tx::{EncodeFor, RelationTransaction},
 };
 use byteview::ByteView;
@@ -52,7 +55,7 @@ use uuid::Uuid;
 type RTx<Domain, Codomain> = RelationTransaction<
     Domain,
     Codomain,
-    FjallProvider<Domain, Codomain>,
+    KvProvider<Domain, Codomain>,
     crate::engine::moor_db::TransactionRelations,
 >;
 
@@ -135,9 +138,9 @@ fn upsert<Domain, Codomain>(
 where
     Domain: crate::tx::RelationDomain,
     Codomain: crate::tx::RelationCodomain,
-    FjallProvider<Domain, Codomain>:
+    KvProvider<Domain, Codomain>:
         EncodeFor<Domain, Stored = ByteView> + EncodeFor<Codomain, Stored = ByteView>,
-    FjallCodec: EncodeFjallValue<Codomain>,
+    ValueCodec: EncodeValue<Codomain>,
 {
     table.upsert(d, c)
 }
@@ -151,9 +154,9 @@ fn insert_guaranteed_unique<Domain, Codomain>(
 where
     Domain: crate::tx::RelationDomain,
     Codomain: crate::tx::RelationCodomain,
-    FjallProvider<Domain, Codomain>:
+    KvProvider<Domain, Codomain>:
         EncodeFor<Domain, Stored = ByteView> + EncodeFor<Codomain, Stored = ByteView>,
-    FjallCodec: EncodeFjallValue<Codomain>,
+    ValueCodec: EncodeValue<Codomain>,
 {
     table.insert_guaranteed_unique(d, c)
 }

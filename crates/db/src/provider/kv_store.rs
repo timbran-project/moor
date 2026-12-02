@@ -11,132 +11,65 @@
 // You should have received a copy of the GNU Affero General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//! Backend-neutral key-value store seam supporting Fjall and redb.
+//! Backend-neutral key-value store dispatch seam across `fjall`, `redb`, `wal-redb`, and `alvar`.
+//!
+//! ## Hot-path vs. cold-path usage
+//!
+//! Although [`KvDatabase`] and [`KvPartition`] use enum dispatch, normal runtime database reads
+//! and writes do **not** dispatch through [`KvPartition::get`], [`KvPartition::insert`], or
+//! [`KvPartition::remove`]:
+//!
+//! - **Startup:** `MoorDB::try_open` seeds every relation into memory and marks all relations
+//!   `fully_loaded`. From that point on, transaction reads and conflict checks read solely from
+//!   in-memory `WorldStateSnapshot` indexes.
+//! - **Direct backends (`fjall`, `redb`):**
+//!   - Startup seeding iterates partitions via [`KvPartition::iter`] / [`KvIter`].
+//!   - Runtime writes go through `BatchWriter`, which dispatches on [`KvDatabase`] once per
+//!     commit batch and applies directly to a Fjall `Persistable` batch or a grouped `redb`
+//!     `WriteTransaction`.
+//!   - Snapshot exports read the published in-memory snapshot via `InMemorySnapshotLoader`.
+//! - **WAL-fronted backends (`wal-redb`, `alvar`):**
+//!   - Startup seeding calls `BackingStore::scan_all` directly (monomorphized on `S: BackingStore`)
+//!     and replays the WAL; it does not iterate through [`KvPartition`].
+//!   - Runtime writes flow through `WalCoordinator`, whose applier thread is monomorphized on
+//!     `S: BackingStore`.
+//!   - Snapshot exports read the published in-memory snapshot via `InMemorySnapshotLoader`.
+//!   - `KvPartition::{WalRedb, Alvar}` exist so `Relations` and `MoorDB` can share uniform
+//!     initialization and maintenance stats across backends; direct write/iter methods on those
+//!     variants return an error because WAL-backed stores are never mutated or scanned through
+//!     `KvPartition`.
 
-use crate::{
-    DatabaseBackend, DatabaseConfig, DatabaseOpenError, DatabaseRelation, RedbConfig,
-    RelationCompactionResult, StorageMaintenanceStats, TableConfig,
-    provider::{
-        backing_store::{BackingStore, RedbBackingStore, WAL_REDB_FILE_NAME},
-        fjall_format::{self, CURRENT_DB_VERSION, VERSION_KEY},
-        fjall_maintenance,
-        segment_store::{SEGMENTS_DIR_NAME, SegmentStore},
-    },
-};
+use std::{path::Path, sync::Arc};
+
 use byteview::ByteView;
 use fjall::KeyspaceCreateOptions;
 use parking_lot::RwLock;
-use redb::{
-    CompactionMode, Durability, ReadableDatabase, ReadableTable, TableDefinition, TableError,
+use redb::{ReadableDatabase, ReadableTable, TableError};
+
+use crate::{
+    DatabaseBackend, DatabaseConfig, DatabaseOpenError, DatabaseRelation, RelationCompactionResult,
+    StorageMaintenanceStats, TableConfig,
+    provider::{
+        backends::{
+            alvar::AlvarBackingStore,
+            check_directory_backend_mismatch, fjall as fjall_backend,
+            redb::{RedbBackingStore, RedbDatabase, redb_table},
+        },
+        wal::backing_store::BackingStore,
+    },
 };
-use semver::Version;
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::{Duration, Instant},
-};
-use tracing::{info, warn};
 
-/// File name for a redb database inside a mooR database directory.
-pub const REDB_FILE_NAME: &str = "world.redb";
-
-/// Table definition type used for all redb key-value tables.
-pub(crate) type RedbTableDef = TableDefinition<'static, &'static [u8], &'static [u8]>;
-
-#[inline]
-pub(crate) const fn redb_table(name: &'static str) -> RedbTableDef {
-    TableDefinition::new(name)
-}
-
-/// Handle to an opened redb database and its tuning configuration.
+/// Underlying storage database handle across all supported backends.
 ///
-/// The `RwLock` protects exclusive `&mut Database` access for `compact()` while allowing
-/// concurrent `begin_read()` / `begin_write()` handle acquisition under shared read locks.
-#[derive(Clone)]
-pub(crate) struct RedbDatabase {
-    db: Arc<RwLock<redb::Database>>,
-    file_path: PathBuf,
-    config: RedbConfig,
-}
-
-impl RedbDatabase {
-    pub(crate) fn begin_read(&self) -> Result<redb::ReadTransaction, redb::TransactionError> {
-        self.db.read().begin_read()
-    }
-
-    pub(crate) fn begin_write(&self) -> Result<redb::WriteTransaction, redb::TransactionError> {
-        self.db.read().begin_write()
-    }
-
-    pub(crate) fn config(&self) -> &RedbConfig {
-        &self.config
-    }
-
-    pub(crate) fn max_group_commits(&self) -> usize {
-        self.config.max_group_commits.max(1)
-    }
-
-    pub(crate) fn sync_interval(&self) -> Duration {
-        Duration::from_millis(self.config.sync_interval_ms.max(1))
-    }
-
-    pub(crate) fn disk_space(&self) -> u64 {
-        std::fs::metadata(&self.file_path)
-            .map(|meta| meta.len())
-            .unwrap_or_default()
-    }
-
-    /// Compact the redb database file in place, returning `(bytes_before, bytes_after)`.
-    ///
-    /// Note: `redb::Database::compact` requires exclusive `&mut Database` access and forbids
-    /// concurrent write or read transactions for its entire duration. Because redb reuses freed
-    /// pages automatically on subsequent writes, compaction is only needed to shrink the file's
-    /// on-disk high-water mark and will stall persistence while it runs.
-    pub(crate) fn compact(&self) -> Result<(u64, u64), String> {
-        let bytes_before = self.disk_space();
-        let started = Instant::now();
-        warn!(
-            path = ?self.file_path,
-            bytes_before,
-            "Starting exclusive redb compaction; database persistence will pause until complete"
-        );
-        let mut db = self.db.write();
-        db.compact(CompactionMode::Balanced)
-            .map_err(|error| format!("redb compaction failed: {error}"))?;
-        drop(db);
-        let bytes_after = self.disk_space();
-        info!(
-            path = ?self.file_path,
-            bytes_before,
-            bytes_after,
-            reclaimed = bytes_before.saturating_sub(bytes_after),
-            elapsed = ?started.elapsed(),
-            "Completed redb compaction"
-        );
-        Ok((bytes_before, bytes_after))
-    }
-
-    /// Force an empty durable commit so any preceding `Durability::None` writes are persisted.
-    pub(crate) fn flush_durable(&self) -> Result<(), String> {
-        let mut write_txn = self
-            .begin_write()
-            .map_err(|error| format!("failed to begin redb sync transaction: {error}"))?;
-        write_txn
-            .set_durability(Durability::Immediate)
-            .map_err(|error| format!("failed to set redb immediate durability: {error}"))?;
-        write_txn
-            .commit()
-            .map_err(|error| format!("failed to commit redb sync transaction: {error}"))
-    }
-}
-
-/// Underlying key-value database handle.
+/// Used at open time, for disk/maintenance stats, and by `BatchWriter` on direct backends
+/// (`Fjall`, `Redb`). On WAL-fronted backends (`WalRedb`, `Alvar`), the wrapped `BackingStore`
+/// is handed to a monomorphized `WalCoordinator` on open.
 #[derive(Clone)]
 pub(crate) enum KvDatabase {
     Fjall(fjall::Database),
     Redb(RedbDatabase),
     WalRedb(RedbBackingStore),
-    WalSegment(SegmentStore),
+    Alvar(AlvarBackingStore),
 }
 
 impl KvDatabase {
@@ -153,117 +86,26 @@ impl KvDatabase {
                 path: path.to_path_buf(),
                 detail,
             })?;
+        check_directory_backend_mismatch(path, config.backend)?;
+
         match config.backend {
-            DatabaseBackend::Fjall => Self::open_fjall(path),
-            DatabaseBackend::Redb => Self::open_redb(path, &config.redb),
+            DatabaseBackend::Fjall => {
+                let (db, fresh) = fjall_backend::open(path)?;
+                Ok((Self::Fjall(db), fresh))
+            }
+            DatabaseBackend::Redb => {
+                let (db, fresh) = RedbDatabase::open(path, &config.redb)?;
+                Ok((Self::Redb(db), fresh))
+            }
             DatabaseBackend::WalRedb => {
                 let (store, fresh) = RedbBackingStore::open(path, &config.redb)?;
                 Ok((Self::WalRedb(store), fresh))
             }
             DatabaseBackend::Alvar => {
-                let (store, fresh) = SegmentStore::open(path)?;
-                Ok((Self::WalSegment(store), fresh))
+                let (store, fresh) = AlvarBackingStore::open(path)?;
+                Ok((Self::Alvar(store), fresh))
             }
         }
-    }
-
-    fn open_fjall(path: &Path) -> Result<(Self, bool), DatabaseOpenError> {
-        let path_buf = path.to_path_buf();
-        if path.join(SEGMENTS_DIR_NAME).exists() {
-            return Err(DatabaseOpenError::Format {
-                path: path_buf,
-                detail: "Directory contains an alvar database; open it with backend=alvar"
-                    .to_string(),
-            });
-        }
-        if path.join(WAL_REDB_FILE_NAME).exists() {
-            return Err(DatabaseOpenError::Format {
-                path: path_buf,
-                detail: format!(
-                    "Directory contains a wal-redb database ({WAL_REDB_FILE_NAME}); open it with backend=wal-redb"
-                ),
-            });
-        }
-        if path.join(REDB_FILE_NAME).exists() {
-            return Err(DatabaseOpenError::Format {
-                path: path_buf,
-                detail: format!(
-                    "Directory contains a redb database ({REDB_FILE_NAME}); open it with backend=redb or export/import into a fresh Fjall database"
-                ),
-            });
-        }
-
-        fjall_format::fjall_check_format(path).map_err(|e| DatabaseOpenError::Format {
-            path: path_buf.clone(),
-            detail: e,
-        })?;
-
-        let database =
-            fjall::Database::builder(path)
-                .open()
-                .map_err(|e| DatabaseOpenError::Open {
-                    path: path_buf,
-                    detail: e.to_string(),
-                })?;
-
-        let fresh = !database.keyspace_exists("object_location");
-        Ok((Self::Fjall(database), fresh))
-    }
-
-    fn open_redb(path: &Path, redb_config: &RedbConfig) -> Result<(Self, bool), DatabaseOpenError> {
-        let path_buf = path.to_path_buf();
-        if path.exists() && !path.is_dir() {
-            return Err(DatabaseOpenError::Open {
-                path: path_buf,
-                detail: "Database path exists and is not a directory".to_string(),
-            });
-        }
-        if path.join(SEGMENTS_DIR_NAME).exists() {
-            return Err(DatabaseOpenError::Format {
-                path: path_buf,
-                detail: "Directory contains an alvar database; open it with backend=alvar"
-                    .to_string(),
-            });
-        }
-        if path.join(WAL_REDB_FILE_NAME).exists() {
-            return Err(DatabaseOpenError::Format {
-                path: path_buf,
-                detail: format!(
-                    "Directory contains a wal-redb database ({WAL_REDB_FILE_NAME}); open it with backend=wal-redb"
-                ),
-            });
-        }
-        if path.join("version").exists() && !path.join(REDB_FILE_NAME).exists() {
-            return Err(DatabaseOpenError::Format {
-                path: path_buf,
-                detail: "Directory contains a Fjall database; open it with backend=fjall or export/import into a fresh redb database"
-                    .to_string(),
-            });
-        }
-        std::fs::create_dir_all(path).map_err(|e| DatabaseOpenError::Open {
-            path: path_buf.clone(),
-            detail: format!("failed to create database directory: {e}"),
-        })?;
-
-        let file_path = path.join(REDB_FILE_NAME);
-        let db = redb::Database::builder()
-            .set_cache_size(redb_config.cache_size_bytes)
-            .create(&file_path)
-            .map_err(|e| DatabaseOpenError::Open {
-                path: path_buf.clone(),
-                detail: e.to_string(),
-            })?;
-
-        let fresh = check_and_init_redb_format(&db, &path_buf)?;
-
-        Ok((
-            Self::Redb(RedbDatabase {
-                db: Arc::new(RwLock::new(db)),
-                file_path,
-                config: redb_config.clone(),
-            }),
-            fresh,
-        ))
     }
 
     pub(crate) fn open_partition(
@@ -341,19 +183,19 @@ impl KvDatabase {
                         keyspace: name,
                         detail: format!("unknown relation '{name}' for wal-redb"),
                     })?;
-                Ok(KvPartition::WalBacking {
+                Ok(KvPartition::WalRedb {
                     store: store.clone(),
                     relation,
                 })
             }
-            Self::WalSegment(store) => {
+            Self::Alvar(store) => {
                 let relation =
                     DatabaseRelation::named(name).ok_or_else(|| DatabaseOpenError::Keyspace {
                         path: db_path.to_path_buf(),
                         keyspace: name,
                         detail: format!("unknown relation '{name}' for alvar"),
                     })?;
-                Ok(KvPartition::WalSegment {
+                Ok(KvPartition::Alvar {
                     store: store.clone(),
                     relation,
                 })
@@ -377,11 +219,11 @@ impl KvDatabase {
                 Ok(KvPartition::Fjall(keyspace))
             }
             Self::Redb(_) => self.open_partition("sequences", None, db_path),
-            Self::WalRedb(store) => Ok(KvPartition::WalBacking {
+            Self::WalRedb(store) => Ok(KvPartition::WalRedb {
                 store: store.clone(),
                 relation: DatabaseRelation::ObjectLocation,
             }),
-            Self::WalSegment(store) => Ok(KvPartition::WalSegment {
+            Self::Alvar(store) => Ok(KvPartition::Alvar {
                 store: store.clone(),
                 relation: DatabaseRelation::ObjectLocation,
             }),
@@ -393,7 +235,7 @@ impl KvDatabase {
             Self::Fjall(db) => db.disk_space().unwrap_or_default(),
             Self::Redb(redb) => redb.disk_space(),
             Self::WalRedb(store) => store.disk_bytes(),
-            Self::WalSegment(store) => store.disk_bytes(),
+            Self::Alvar(store) => store.disk_bytes(),
         }
     }
 
@@ -418,7 +260,7 @@ impl KvDatabase {
                 disk_bytes: store.disk_bytes(),
                 ..StorageMaintenanceStats::default()
             },
-            Self::WalSegment(store) => StorageMaintenanceStats {
+            Self::Alvar(store) => StorageMaintenanceStats {
                 disk_bytes: store.disk_bytes(),
                 ..StorageMaintenanceStats::default()
             },
@@ -432,7 +274,7 @@ impl KvDatabase {
     ) -> RelationCompactionResult {
         match (self, partition) {
             (Self::Fjall(_), KvPartition::Fjall(keyspace)) => {
-                fjall_maintenance::major_compact(relation, keyspace)
+                fjall_backend::maintenance::major_compact(relation, keyspace)
             }
             (Self::Redb(redb), KvPartition::Redb { .. }) => {
                 let bytes = redb.disk_space();
@@ -443,117 +285,16 @@ impl KvDatabase {
     }
 }
 
-fn check_and_init_redb_format(
-    db: &redb::Database,
-    db_path: &Path,
-) -> Result<bool, DatabaseOpenError> {
-    let read_txn = db.begin_read().map_err(|e| DatabaseOpenError::Format {
-        path: db_path.to_path_buf(),
-        detail: format!("Failed to open redb read transaction to check version: {e}"),
-    })?;
-
-    let has_object_location = match read_txn.open_table(redb_table("object_location")) {
-        Ok(_) => true,
-        Err(TableError::TableDoesNotExist(_)) => false,
-        Err(e) => {
-            return Err(DatabaseOpenError::Format {
-                path: db_path.to_path_buf(),
-                detail: format!("Failed to inspect redb tables: {e}"),
-            });
-        }
-    };
-
-    let current_version_str = match read_txn.open_table(redb_table("sequences")) {
-        Ok(table) => table
-            .get(VERSION_KEY)
-            .map_err(|e| DatabaseOpenError::Format {
-                path: db_path.to_path_buf(),
-                detail: format!("Failed to read database format marker: {e}"),
-            })?
-            .map(|guard| {
-                String::from_utf8(guard.value().to_vec()).map_err(|e| DatabaseOpenError::Format {
-                    path: db_path.to_path_buf(),
-                    detail: format!("Database format marker is not UTF-8: {e}"),
-                })
-            })
-            .transpose()?,
-        Err(TableError::TableDoesNotExist(_)) => None,
-        Err(e) => {
-            return Err(DatabaseOpenError::Format {
-                path: db_path.to_path_buf(),
-                detail: format!("Failed to open sequences table: {e}"),
-            });
-        }
-    };
-    drop(read_txn);
-
-    let Some(current_version_str) = current_version_str else {
-        if has_object_location {
-            return Err(DatabaseOpenError::Format {
-                path: db_path.to_path_buf(),
-                detail: "Existing database has no format version; export it with a compatible mooR version and import it into a fresh database"
-                    .to_string(),
-            });
-        }
-        info!(
-            "redb database at {db_path:?} has no version marker; marking as {CURRENT_DB_VERSION}"
-        );
-        let write_txn = db.begin_write().map_err(|e| DatabaseOpenError::Format {
-            path: db_path.to_path_buf(),
-            detail: format!("Failed to begin redb format-init transaction: {e}"),
-        })?;
-        {
-            let mut sequences = write_txn.open_table(redb_table("sequences")).map_err(|e| {
-                DatabaseOpenError::Format {
-                    path: db_path.to_path_buf(),
-                    detail: format!("Failed to create sequences table: {e}"),
-                }
-            })?;
-            sequences
-                .insert(VERSION_KEY, CURRENT_DB_VERSION.as_bytes())
-                .map_err(|e| DatabaseOpenError::Format {
-                    path: db_path.to_path_buf(),
-                    detail: format!("Failed to write version marker: {e}"),
-                })?;
-            for relation in DatabaseRelation::ALL {
-                let _table = write_txn
-                    .open_table(redb_table(relation.as_str()))
-                    .map_err(|e| DatabaseOpenError::Keyspace {
-                        path: db_path.to_path_buf(),
-                        keyspace: relation.as_str(),
-                        detail: e.to_string(),
-                    })?;
-            }
-        }
-        write_txn.commit().map_err(|e| DatabaseOpenError::Format {
-            path: db_path.to_path_buf(),
-            detail: format!("Failed to commit redb version marker: {e}"),
-        })?;
-        return Ok(true);
-    };
-
-    let current_version =
-        Version::parse(&current_version_str).map_err(|e| DatabaseOpenError::Format {
-            path: db_path.to_path_buf(),
-            detail: format!(
-                "Database format marker {current_version_str:?} is not a semantic version: {e}"
-            ),
-        })?;
-    let expected_version =
-        Version::parse(CURRENT_DB_VERSION).expect("CURRENT_DB_VERSION must be a semantic version");
-    if current_version != expected_version {
-        return Err(DatabaseOpenError::Format {
-            path: db_path.to_path_buf(),
-            detail: format!(
-                "Database format {current_version} cannot be opened as {expected_version}; export it with a compatible mooR version and import it into a fresh database"
-            ),
-        });
-    }
-
-    Ok(!has_object_location)
-}
-
 /// Handle to one key-value relation partition/table.
+///
+/// On direct backends (`Fjall`, `Redb`), partitions are used during startup seeding, snapshot
+/// export, and `BatchWriter` batch application. They are not hit on normal runtime reads once
+/// relations are marked `fully_loaded`.
+///
+/// On WAL-fronted backends (`WalRedb`, `Alvar`), startup seeding, WAL apply, and snapshot export
+/// bypass `KvPartition` completely (going through `BackingStore`, `WalCoordinator`, and
+/// `InMemorySnapshotLoader`). The `WalRedb` and `Alvar` variants are retained only to satisfy
+/// `Relations` construction and ad-hoc point lookups; direct write/scan methods return errors.
 #[derive(Clone)]
 pub(crate) enum KvPartition {
     Fjall(fjall::Keyspace),
@@ -561,17 +302,21 @@ pub(crate) enum KvPartition {
         db: Arc<RwLock<redb::Database>>,
         name: &'static str,
     },
-    WalBacking {
+    WalRedb {
         store: RedbBackingStore,
         relation: DatabaseRelation,
     },
-    WalSegment {
-        store: SegmentStore,
+    Alvar {
+        store: AlvarBackingStore,
         relation: DatabaseRelation,
     },
 }
 
 impl KvPartition {
+    /// Point lookup for cold/unseeded reads and unit tests.
+    ///
+    /// Not called on the runtime transaction hot path once startup seeding completes. On `Redb`,
+    /// each call opens a short-lived read transaction.
     pub(crate) fn get(&self, key: &[u8]) -> Result<Option<ByteView>, String> {
         match self {
             Self::Fjall(keyspace) => keyspace
@@ -588,11 +333,15 @@ impl KvPartition {
                     .map_err(|e| e.to_string())?
                     .map(|guard| ByteView::from(guard.value())))
             }
-            Self::WalBacking { store, relation } => store.get(*relation, key),
-            Self::WalSegment { store, relation } => store.get(*relation, key),
+            Self::WalRedb { store, relation } => store.get(*relation, key),
+            Self::Alvar { store, relation } => store.get(*relation, key),
         }
     }
 
+    /// Direct single-key write for tests and `Provider::put` (direct backends only).
+    ///
+    /// Runtime commits do not call this: direct backends write batched commits via `BatchWriter`,
+    /// and WAL-backed stores reject direct partition inserts.
     pub(crate) fn insert(&self, key: &[u8], value: &[u8]) -> Result<(), String> {
         match self {
             Self::Fjall(keyspace) => keyspace.insert(key, value).map_err(|e| e.to_string()),
@@ -606,12 +355,16 @@ impl KvPartition {
                 }
                 write_txn.commit().map_err(|e| e.to_string())
             }
-            Self::WalBacking { .. } | Self::WalSegment { .. } => {
+            Self::WalRedb { .. } | Self::Alvar { .. } => {
                 Err("direct partition insert is unsupported on WAL-backed stores".to_string())
             }
         }
     }
 
+    /// Direct single-key delete for tests and `Provider::del` (direct backends only).
+    ///
+    /// Runtime commits do not call this: direct backends write batched commits via `BatchWriter`,
+    /// and WAL-backed stores reject direct partition deletes.
     pub(crate) fn remove(&self, key: &[u8]) -> Result<(), String> {
         match self {
             Self::Fjall(keyspace) => keyspace.remove(key).map_err(|e| e.to_string()),
@@ -625,12 +378,15 @@ impl KvPartition {
                 }
                 write_txn.commit().map_err(|e| e.to_string())
             }
-            Self::WalBacking { .. } | Self::WalSegment { .. } => {
+            Self::WalRedb { .. } | Self::Alvar { .. } => {
                 Err("direct partition remove is unsupported on WAL-backed stores".to_string())
             }
         }
     }
 
+    /// Full sorted partition scan used during startup seeding on direct backends (`Fjall`, `Redb`).
+    ///
+    /// WAL-backed stores seed via `BackingStore::scan_all` instead.
     pub(crate) fn iter(&self) -> Result<KvIter, String> {
         match self {
             Self::Fjall(keyspace) => Ok(KvIter::Fjall(keyspace.iter())),
@@ -642,13 +398,14 @@ impl KvPartition {
                 let range = table.range_owned(..).map_err(|e| e.to_string())?;
                 Ok(KvIter::Redb(Box::new(range)))
             }
-            Self::WalBacking { .. } | Self::WalSegment { .. } => Err(
+            Self::WalRedb { .. } | Self::Alvar { .. } => Err(
                 "direct partition iter is unsupported on WAL-backed stores (uses BackingStore::scan_all)"
                     .to_string(),
             ),
         }
     }
 
+    /// Inclusive key-range scan used for property-value record chains on direct backends.
     pub(crate) fn range(&self, start: &[u8], end: &[u8]) -> Result<KvIter, String> {
         match self {
             Self::Fjall(keyspace) => Ok(KvIter::Fjall(keyspace.range(start..=end))),
@@ -660,7 +417,7 @@ impl KvPartition {
                 let range = table.range_owned(start..=end).map_err(|e| e.to_string())?;
                 Ok(KvIter::Redb(Box::new(range)))
             }
-            Self::WalBacking { .. } | Self::WalSegment { .. } => {
+            Self::WalRedb { .. } | Self::Alvar { .. } => {
                 Err("direct partition range is unsupported on WAL-backed stores".to_string())
             }
         }
@@ -670,12 +427,14 @@ impl KvPartition {
     pub(crate) fn as_fjall(&self) -> Option<&fjall::Keyspace> {
         match self {
             Self::Fjall(keyspace) => Some(keyspace),
-            Self::Redb { .. } | Self::WalBacking { .. } | Self::WalSegment { .. } => None,
+            Self::Redb { .. } | Self::WalRedb { .. } | Self::Alvar { .. } => None,
         }
     }
 }
 
-/// Owned, sorted key-value iterator across either Fjall or redb.
+/// Owned, sorted key-value iterator across direct KV backends (`Fjall`, `Redb`).
+///
+/// Used during startup relation seeding.
 pub(crate) enum KvIter {
     Fjall(fjall::Iter),
     Redb(Box<redb::OwnedRange<&'static [u8], &'static [u8]>>),

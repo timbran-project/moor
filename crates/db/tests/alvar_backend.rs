@@ -11,7 +11,7 @@
 // You should have received a copy of the GNU Affero General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//! Integration and crash-recovery tests for the WAL + log-structured `SegmentStore` backend
+//! Integration and crash-recovery tests for the WAL + `alvar` backend
 //! (`DatabaseBackend::Alvar`).
 
 use std::{
@@ -37,7 +37,7 @@ fn wizard() -> TaskPermissions {
     TaskPermissions::new(SYSTEM_OBJECT, BitEnum::new_with(ObjFlag::Wizard))
 }
 
-fn wal_segment_config(commit_ack: WalCommitAck) -> DatabaseConfig {
+fn alvar_config(commit_ack: WalCommitAck) -> DatabaseConfig {
     DatabaseConfig {
         backend: DatabaseBackend::Alvar,
         wal: WalConfig {
@@ -69,9 +69,9 @@ fn wal_segment_files(dir: &Path) -> Vec<std::path::PathBuf> {
 }
 
 #[test]
-fn wal_segment_full_lifecycle_large_blobs_compact_and_reopen() {
+fn alvar_full_lifecycle_large_blobs_compact_and_reopen() {
     let tmpdir = tempfile::tempdir().unwrap();
-    let cfg = wal_segment_config(WalCommitAck::Durable);
+    let cfg = alvar_config(WalCommitAck::Durable);
 
     let big_v1 = "A".repeat(256 * 1024);
     let big_v2 = "B".repeat(512 * 1024);
@@ -189,15 +189,12 @@ fn wal_segment_full_lifecycle_large_blobs_compact_and_reopen() {
 }
 
 #[test]
-fn wal_segment_backend_mismatch_rejected() {
+fn alvar_backend_mismatch_rejected() {
     // 1. Create a alvar database and reject opening it as fjall, redb, or wal-redb.
     let seg_dir = tempfile::tempdir().unwrap();
     {
-        let (db, fresh) = TxDB::try_open(
-            Some(seg_dir.path()),
-            wal_segment_config(WalCommitAck::Async),
-        )
-        .unwrap();
+        let (db, fresh) =
+            TxDB::try_open(Some(seg_dir.path()), alvar_config(WalCommitAck::Async)).unwrap();
         assert!(fresh);
         drop(db);
     }
@@ -233,7 +230,7 @@ fn wal_segment_backend_mismatch_rejected() {
             let (db, _) = TxDB::try_open(Some(dir.path()), cfg).unwrap();
             drop(db);
         }
-        match TxDB::try_open(Some(dir.path()), wal_segment_config(WalCommitAck::Async)) {
+        match TxDB::try_open(Some(dir.path()), alvar_config(WalCommitAck::Async)) {
             Err(DatabaseOpenError::Format { .. }) => {}
             Err(e) => panic!("expected Format error opening {other:?} as alvar, got {e:?}"),
             Ok(_) => panic!("opening {other:?} dir as alvar must fail"),
@@ -242,7 +239,7 @@ fn wal_segment_backend_mismatch_rejected() {
 }
 
 #[test]
-fn wal_segment_concurrent_commits_with_aggressive_apply_and_reopen() {
+fn alvar_concurrent_commits_with_aggressive_apply_and_reopen() {
     let tmpdir = tempfile::tempdir().unwrap();
     let cfg = DatabaseConfig {
         backend: DatabaseBackend::Alvar,
@@ -405,7 +402,7 @@ fn run_sigkill_child(dir: &Path) {
 }
 
 #[test]
-fn wal_segment_sigkill_crash_recovery_and_wal_trim() {
+fn alvar_sigkill_crash_recovery_and_wal_trim() {
     if let Ok(dir) = std::env::var(SIGKILL_CHILD_ENV) {
         run_sigkill_child(Path::new(&dir));
         return;
@@ -416,7 +413,7 @@ fn wal_segment_sigkill_crash_recovery_and_wal_trim() {
     let mut child = Command::new(exe)
         .args([
             "--exact",
-            "wal_segment_sigkill_crash_recovery_and_wal_trim",
+            "alvar_sigkill_crash_recovery_and_wal_trim",
             "--nocapture",
         ])
         .env(SIGKILL_CHILD_ENV, tmpdir.path())
@@ -442,8 +439,8 @@ fn wal_segment_sigkill_crash_recovery_and_wal_trim() {
     // WAL must hold unapplied segments because the child was killed before any apply.
     assert!(!wal_segment_files(tmpdir.path()).is_empty());
 
-    // Reopen must replay WAL, automatically apply to SegmentStore, and trim WAL segments.
-    let reopen_cfg = wal_segment_config(WalCommitAck::Async);
+    // Reopen must replay WAL, automatically apply to AlvarStore, and trim WAL segments.
+    let reopen_cfg = alvar_config(WalCommitAck::Async);
     let (db, fresh) = TxDB::try_open(Some(tmpdir.path()), reopen_cfg.clone()).unwrap();
     assert!(!fresh);
 
@@ -466,7 +463,7 @@ fn wal_segment_sigkill_crash_recovery_and_wal_trim() {
     drop(tx);
     drop(db);
 
-    // Final reopen reads straight from SegmentStore with zero WAL replay.
+    // Final reopen reads straight from AlvarStore with zero WAL replay.
     assert!(wal_segment_files(tmpdir.path()).is_empty());
     let (db2, fresh2) = TxDB::try_open(Some(tmpdir.path()), reopen_cfg).unwrap();
     assert!(!fresh2);

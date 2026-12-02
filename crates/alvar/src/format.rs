@@ -11,13 +11,9 @@
 // You should have received a copy of the GNU Affero General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//! On-disk binary framing for `SegmentStore` segment files and dual-copy manifests.
+//! On-disk binary framing for `AlvarStore` segment files and dual-copy manifests.
 
 use std::path::Path;
-
-use semver::Version;
-
-use crate::{DatabaseRelation, engine::moor_db::SEQUENCE_COUNT};
 
 pub const SEGMENT_MAGIC: [u8; 8] = *b"MOORSEG\0";
 pub const SEGMENT_FORMAT_VERSION: u16 = 1;
@@ -34,7 +30,8 @@ pub const MANIFEST_FORMAT_VERSION: u16 = 1;
 pub const MANIFEST_0_NAME: &str = "MANIFEST.0";
 pub const MANIFEST_1_NAME: &str = "MANIFEST.1";
 
-pub const NUM_RELATIONS: usize = 13;
+/// Logical table identifier stored on disk in records and index entries.
+pub type TableId = u8;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(u8)]
@@ -67,44 +64,6 @@ impl RecordKind {
             1 => Ok(Self::Delete),
             other => Err(format!("unknown segment record kind {other}")),
         }
-    }
-}
-
-/// Stable explicit mapping from `DatabaseRelation` to on-disk `u8` tag.
-pub const fn relation_to_u8(rel: DatabaseRelation) -> u8 {
-    match rel {
-        DatabaseRelation::ObjectLocation => 0,
-        DatabaseRelation::ObjectParent => 1,
-        DatabaseRelation::ObjectFlags => 2,
-        DatabaseRelation::ObjectOwner => 3,
-        DatabaseRelation::ObjectName => 4,
-        DatabaseRelation::ObjectVerbdefs => 5,
-        DatabaseRelation::ObjectVerbs => 6,
-        DatabaseRelation::ObjectPropdefs => 7,
-        DatabaseRelation::ObjectPropvalues => 8,
-        DatabaseRelation::ObjectPropflags => 9,
-        DatabaseRelation::EntityMetadata => 10,
-        DatabaseRelation::ObjectLastMove => 11,
-        DatabaseRelation::AnonymousObjectMetadata => 12,
-    }
-}
-
-pub fn u8_to_relation(tag: u8) -> Result<DatabaseRelation, String> {
-    match tag {
-        0 => Ok(DatabaseRelation::ObjectLocation),
-        1 => Ok(DatabaseRelation::ObjectParent),
-        2 => Ok(DatabaseRelation::ObjectFlags),
-        3 => Ok(DatabaseRelation::ObjectOwner),
-        4 => Ok(DatabaseRelation::ObjectName),
-        5 => Ok(DatabaseRelation::ObjectVerbdefs),
-        6 => Ok(DatabaseRelation::ObjectVerbs),
-        7 => Ok(DatabaseRelation::ObjectPropdefs),
-        8 => Ok(DatabaseRelation::ObjectPropvalues),
-        9 => Ok(DatabaseRelation::ObjectPropflags),
-        10 => Ok(DatabaseRelation::EntityMetadata),
-        11 => Ok(DatabaseRelation::ObjectLastMove),
-        12 => Ok(DatabaseRelation::AnonymousObjectMetadata),
-        other => Err(format!("unknown segment relation tag {other}")),
     }
 }
 
@@ -209,7 +168,7 @@ impl SegmentHeader {
 /// Encode a `DataRecord` header + key + value into `out` and return total bytes written.
 pub fn encode_record_into(
     out: &mut Vec<u8>,
-    relation: DatabaseRelation,
+    table: TableId,
     kind: RecordKind,
     origin_id: u64,
     key: &[u8],
@@ -227,7 +186,7 @@ pub fn encode_record_into(
 
     let mut hdr = [0u8; RECORD_HEADER_LEN];
     hdr[0..4].copy_from_slice(&RECORD_MAGIC);
-    hdr[4] = relation_to_u8(relation);
+    hdr[4] = table;
     hdr[5] = kind as u8;
     // [6..8] reserved = 0
     hdr[8..12].copy_from_slice(&key_len.to_le_bytes());
@@ -250,7 +209,7 @@ pub fn encode_record_into(
 
 #[derive(Clone, Copy, Debug)]
 pub struct DecodedRecord<'a> {
-    pub relation: DatabaseRelation,
+    pub table: TableId,
     pub kind: RecordKind,
     #[allow(dead_code)]
     pub origin_id: u64,
@@ -266,7 +225,7 @@ pub fn decode_record(buf: &[u8]) -> Result<DecodedRecord<'_>, String> {
     if buf[0..4] != RECORD_MAGIC {
         return Err("invalid segment record magic".to_string());
     }
-    let relation = u8_to_relation(buf[4])?;
+    let table = buf[4];
     let kind = RecordKind::from_u8(buf[5])?;
     let key_len = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
     let val_len = u32::from_le_bytes(buf[12..16].try_into().unwrap()) as usize;
@@ -299,7 +258,7 @@ pub fn decode_record(buf: &[u8]) -> Result<DecodedRecord<'_>, String> {
     }
 
     Ok(DecodedRecord {
-        relation,
+        table,
         kind,
         origin_id,
         key,
@@ -310,7 +269,7 @@ pub fn decode_record(buf: &[u8]) -> Result<DecodedRecord<'_>, String> {
 /// One entry in a segment's embedded `IndexBlock` trailer.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IndexEntry {
-    pub relation: DatabaseRelation,
+    pub table: TableId,
     pub kind: RecordKind,
     pub origin_id: u64,
     pub record_offset: u64,
@@ -323,7 +282,7 @@ const INDEX_ENTRY_FIXED_LEN: usize = 1 + 1 + 8 + 4 + 4 + 8; // 26 bytes
 
 pub fn encode_index_entry_into(
     out: &mut Vec<u8>,
-    relation: DatabaseRelation,
+    table: TableId,
     kind: RecordKind,
     origin_id: u64,
     key: &[u8],
@@ -332,7 +291,7 @@ pub fn encode_index_entry_into(
 ) {
     let key_len = key.len() as u32;
     out.reserve(INDEX_ENTRY_FIXED_LEN + key.len());
-    out.push(relation_to_u8(relation));
+    out.push(table);
     out.push(kind as u8);
     out.extend_from_slice(&origin_id.to_le_bytes());
     out.extend_from_slice(&key_len.to_le_bytes());
@@ -351,7 +310,7 @@ pub fn decode_index_block(buf: &[u8], expected_count: u64) -> Result<Vec<IndexEn
                 buf.len()
             ));
         }
-        let relation = u8_to_relation(buf[pos])?;
+        let table = buf[pos];
         let kind = RecordKind::from_u8(buf[pos + 1])?;
         let origin_id = u64::from_le_bytes(buf[pos + 2..pos + 10].try_into().unwrap());
         let key_len = u32::from_le_bytes(buf[pos + 10..pos + 14].try_into().unwrap()) as usize;
@@ -375,7 +334,7 @@ pub fn decode_index_block(buf: &[u8], expected_count: u64) -> Result<Vec<IndexEn
             .ok_or_else(|| "index entry record_bytes overflow".to_string())?;
 
         entries.push(IndexEntry {
-            relation,
+            table,
             kind,
             origin_id,
             record_offset,
@@ -449,33 +408,35 @@ pub struct ManifestSegment {
 pub struct Manifest {
     pub generation: u64,
     pub log_id: [u8; 16],
-    pub format_version: Version,
+    pub schema_version: String,
     pub applied_version: u64,
-    pub sequences: [i64; SEQUENCE_COUNT],
+    pub user_meta: Vec<u8>,
     pub next_seg_id: u64,
     pub segments: Vec<ManifestSegment>,
 }
 
 impl Manifest {
     pub fn encode(&self) -> Result<Vec<u8>, String> {
-        let ver_str = self.format_version.to_string();
-        let ver_len = u16::try_from(ver_str.len())
-            .map_err(|_| "format_version string too long".to_string())?;
+        let ver_len = u16::try_from(self.schema_version.len())
+            .map_err(|_| "schema_version string too long".to_string())?;
+        let user_meta_len = u32::try_from(self.user_meta.len())
+            .map_err(|_| "manifest user_meta exceeds u32::MAX".to_string())?;
         let seg_count = u32::try_from(self.segments.len())
             .map_err(|_| "manifest segment count exceeds u32::MAX".to_string())?;
 
-        let mut buf = Vec::with_capacity(128 + self.segments.len() * 17);
+        let mut buf = Vec::with_capacity(
+            64 + self.schema_version.len() + self.user_meta.len() + self.segments.len() * 17,
+        );
         buf.extend_from_slice(&MANIFEST_MAGIC);
         buf.extend_from_slice(&MANIFEST_FORMAT_VERSION.to_le_bytes());
         buf.extend_from_slice(&0u16.to_le_bytes()); // flags
         buf.extend_from_slice(&self.generation.to_le_bytes());
         buf.extend_from_slice(&self.log_id);
         buf.extend_from_slice(&ver_len.to_le_bytes());
-        buf.extend_from_slice(ver_str.as_bytes());
+        buf.extend_from_slice(self.schema_version.as_bytes());
         buf.extend_from_slice(&self.applied_version.to_le_bytes());
-        for &seq in &self.sequences {
-            buf.extend_from_slice(&seq.to_le_bytes());
-        }
+        buf.extend_from_slice(&user_meta_len.to_le_bytes());
+        buf.extend_from_slice(&self.user_meta);
         buf.extend_from_slice(&self.next_seg_id.to_le_bytes());
         buf.extend_from_slice(&seg_count.to_le_bytes());
         for seg in &self.segments {
@@ -529,15 +490,13 @@ impl Manifest {
         log_id.copy_from_slice(read_exact(&mut pos, 16)?);
         let ver_len = u16::from_le_bytes(read_exact(&mut pos, 2)?.try_into().unwrap()) as usize;
         let ver_bytes = read_exact(&mut pos, ver_len)?;
-        let ver_str = std::str::from_utf8(ver_bytes)
-            .map_err(|e| format!("invalid UTF-8 in manifest db version: {e}"))?;
-        let format_version = Version::parse(ver_str)
-            .map_err(|e| format!("invalid semver in manifest db version '{ver_str}': {e}"))?;
+        let schema_version = std::str::from_utf8(ver_bytes)
+            .map_err(|e| format!("invalid UTF-8 in manifest schema version: {e}"))?
+            .to_string();
         let applied_version = u64::from_le_bytes(read_exact(&mut pos, 8)?.try_into().unwrap());
-        let mut sequences = [-1i64; SEQUENCE_COUNT];
-        for slot in &mut sequences {
-            *slot = i64::from_le_bytes(read_exact(&mut pos, 8)?.try_into().unwrap());
-        }
+        let user_meta_len =
+            u32::from_le_bytes(read_exact(&mut pos, 4)?.try_into().unwrap()) as usize;
+        let user_meta = read_exact(&mut pos, user_meta_len)?.to_vec();
         let next_seg_id = u64::from_le_bytes(read_exact(&mut pos, 8)?.try_into().unwrap());
         let seg_count = u32::from_le_bytes(read_exact(&mut pos, 4)?.try_into().unwrap()) as usize;
         let mut segments = Vec::with_capacity(seg_count);
@@ -568,9 +527,9 @@ impl Manifest {
         Ok(Self {
             generation,
             log_id,
-            format_version,
+            schema_version,
             applied_version,
-            sequences,
+            user_meta,
             next_seg_id,
             segments,
         })

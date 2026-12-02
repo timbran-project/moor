@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "cores/tools/session-runner",
     "cores/tools/style-audit",
+    "crates/alvar",
     "crates/builtin-docs-macro",
     "crates/common",
     "crates/compiler",
@@ -41,6 +42,7 @@ default-members = [
     "crates/kernel",
     "crates/objdef",
     "crates/db",
+    "crates/alvar",
     "crates/wal",
     "crates/textdump",
     "crates/runtime-api",

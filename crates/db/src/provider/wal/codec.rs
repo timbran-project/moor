@@ -31,7 +31,7 @@
 //!
 //! Values are stored without a trailing timestamp suffix because the commit's `timestamp`
 //! applies to every operation in the record. For `AppendListSuffix`, `val_bytes` holds the
-//! `FjallCodec`-encoded `Var` of the appended `List` suffix only.
+//! `ValueCodec`-encoded `Var` of the appended `List` suffix only.
 
 use byteview::ByteView;
 

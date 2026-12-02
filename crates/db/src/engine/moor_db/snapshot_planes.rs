@@ -13,7 +13,7 @@
 
 use super::commit_pipeline::RootPublication;
 use super::{Caches, Relations, WorldStateSnapshot};
-use crate::provider::wal_coordinator::SnapshotRootSource;
+use crate::provider::wal::coordinator::SnapshotRootSource;
 use crate::tx::Tx;
 use arc_swap::ArcSwap;
 use std::sync::Arc;

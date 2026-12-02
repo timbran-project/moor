@@ -30,12 +30,12 @@ use crate::{
     engine::relation_defs::define_relations,
     provider::{
         batch_writer::{BatchWriter, CommitAdmission, CommitAdmissionError},
-        fjall_provider::FjallProvider,
         in_memory_snapshot_loader::InMemorySnapshotLoader,
+        kv_provider::KvProvider,
         kv_store::{KvDatabase, KvPartition},
         property_value_provider::PropertyValueProvider,
         property_value_store::PROPERTY_VALUE_CHAIN_LIMITS,
-        wal_coordinator::WalCoordinator,
+        wal::coordinator::WalCoordinator,
     },
 };
 use moor_common::model::loader::SnapshotInterface;
@@ -326,7 +326,7 @@ impl PersistencePipeline {
         }
     }
 
-    pub(super) fn wal_apply_metrics(&self) -> crate::provider::wal_coordinator::WalApplyMetrics {
+    pub(super) fn wal_apply_metrics(&self) -> crate::provider::wal::coordinator::WalApplyMetrics {
         match self {
             Self::Direct(_) => Default::default(),
             Self::WalBacked(wal) => wal.apply_metrics(),
@@ -516,7 +516,7 @@ impl MoorDB {
                     wal,
                     store.clone(),
                     Arc::clone(&snapshot_planes)
-                        as Arc<dyn crate::provider::wal_coordinator::SnapshotRootSource>,
+                        as Arc<dyn crate::provider::wal::coordinator::SnapshotRootSource>,
                     store_applied_version,
                     seq_state,
                     recovered_dirty,
@@ -528,7 +528,7 @@ impl MoorDB {
                     start_tx_num,
                 )
             }
-            KvDatabase::WalSegment(store) => {
+            KvDatabase::Alvar(store) => {
                 let wal_dir = path_buf.join("wal");
                 let (initial_root, wal, recovered_dirty, store_applied_version, seq_state) =
                     relations.seed_from_wal_backing_store(
@@ -555,7 +555,7 @@ impl MoorDB {
                     wal,
                     store.clone(),
                     Arc::clone(&snapshot_planes)
-                        as Arc<dyn crate::provider::wal_coordinator::SnapshotRootSource>,
+                        as Arc<dyn crate::provider::wal::coordinator::SnapshotRootSource>,
                     store_applied_version,
                     seq_state,
                     recovered_dirty,
@@ -719,7 +719,7 @@ impl MoorDB {
                 }
             }
             (
-                KvDatabase::WalRedb(_) | KvDatabase::WalSegment(_),
+                KvDatabase::WalRedb(_) | KvDatabase::Alvar(_),
                 PersistencePipeline::WalBacked(wal),
             ) => {
                 if relations.is_empty() {

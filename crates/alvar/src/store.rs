@@ -11,7 +11,7 @@
 // You should have received a copy of the GNU Affero General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//! Log-structured immutable-segment backing store (`SegmentStore`) behind `moor-wal`.
+//! Log-structured immutable-segment backing store (`AlvarStore`).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -27,34 +27,17 @@ use ahash::{AHashMap, AHashSet};
 use byteview::ByteView;
 use parking_lot::{Mutex, RwLock};
 use rand::Rng;
-use semver::Version;
 use tracing::{info, warn};
 
 use crate::{
-    DatabaseOpenError, DatabaseRelation,
-    engine::moor_db::SEQUENCE_COUNT,
-    provider::{
-        backing_store::{
-            BackingApplyTx, BackingSnapshot, BackingStore, ScanAllVisitor, ScanVisitor, StoreMeta,
-            WAL_REDB_FILE_NAME,
-        },
-        fjall_format::CURRENT_DB_VERSION,
-        kv_store::REDB_FILE_NAME,
-        segment_store::{
-            format::{
-                IndexEntry, MANIFEST_0_NAME, MANIFEST_1_NAME, Manifest, ManifestSegment,
-                NUM_RELATIONS, RecordKind, SEGMENT_FOOTER_LEN, SEGMENT_HEADER_LEN, SegmentFooter,
-                SegmentHeader, SegmentTier, decode_index_block, decode_record,
-                encode_index_entry_into, encode_record_into, is_tmp_file, parse_segment_file_id,
-                relation_to_u8, segment_file_name, segment_tmp_file_name,
-            },
-            fs::{OsStoreFs, StoreFile, StoreFs, read_exact_at, write_all_at},
-        },
+    format::{
+        IndexEntry, MANIFEST_0_NAME, MANIFEST_1_NAME, Manifest, ManifestSegment, RecordKind,
+        SEGMENT_FOOTER_LEN, SEGMENT_HEADER_LEN, SegmentFooter, SegmentHeader, SegmentTier, TableId,
+        decode_index_block, decode_record, encode_index_entry_into, encode_record_into,
+        is_tmp_file, parse_segment_file_id, segment_file_name, segment_tmp_file_name,
     },
+    fs::{OsStoreFile, OsStoreFs, StoreFile, StoreFs, read_exact_at, write_all_at},
 };
-
-/// Subdirectory inside a database directory holding `SegmentStore` manifests and `.dat` segments.
-pub const SEGMENTS_DIR_NAME: &str = "segments";
 
 const WRITE_FLUSH_BUFFER_BYTES: usize = 256 * 1024;
 const STREAM_WRITEBACK_HINT_BYTES: u64 = 4 * 1024 * 1024;
@@ -62,9 +45,37 @@ const COALESCE_MAX_GAP_BYTES: u64 = 64 * 1024;
 const COALESCE_MAX_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const HARD_CEILING_MIN_DEAD_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Tuning parameters for [`SegmentStore`].
+/// Callback invoked for each `(key, value)` pair during a single-table scan.
+pub type ScanVisitor<'a> = &'a mut dyn FnMut(&[u8], &[u8]) -> Result<(), String>;
+
+/// Callback invoked for each `(table, key, value)` tuple during a single-pass full scan.
+pub type ScanAllVisitor<'a> = &'a mut dyn FnMut(TableId, &[u8], &[u8]) -> Result<(), String>;
+
+/// Error returned when opening or validating an [`AlvarStore`].
+#[derive(Debug, thiserror::Error)]
+pub enum AlvarError {
+    #[error("alvar storage error at {path:?}: {detail}")]
+    Format { path: PathBuf, detail: String },
+}
+
+/// Persistent metadata stored atomically in the manifest alongside the last durable apply.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AlvarMeta {
+    pub schema_version: String,
+    pub log_id: [u8; 16],
+    pub applied_version: u64,
+    pub user_meta: Vec<u8>,
+}
+
+/// Tuning and schema parameters for [`AlvarStore`].
 #[derive(Clone, Debug)]
-pub struct SegmentStoreConfig {
+pub struct AlvarConfig {
+    /// Number of logical tables (`TableId` values `0..table_count`, must be `>= 1`).
+    pub table_count: u8,
+    /// Schema version string verified on open and written into new manifests.
+    pub schema_version: String,
+    /// Initial opaque caller metadata stored in the manifest on fresh creation.
+    pub initial_user_meta: Vec<u8>,
     /// Values `<= tier_threshold_bytes` go to `Small` segments; larger values go to `Large`.
     pub tier_threshold_bytes: usize,
     /// Target maximum byte size when packing or rewriting segments during GC.
@@ -87,9 +98,22 @@ pub struct SegmentStoreConfig {
     pub tombstone_prune_threshold: u64,
 }
 
-impl Default for SegmentStoreConfig {
+impl AlvarConfig {
+    pub fn new(table_count: u8, schema_version: impl Into<String>) -> Self {
+        Self {
+            table_count,
+            schema_version: schema_version.into(),
+            ..Self::default()
+        }
+    }
+}
+
+impl Default for AlvarConfig {
     fn default() -> Self {
         Self {
+            table_count: 1,
+            schema_version: "1.0.0".to_string(),
+            initial_user_meta: Vec::new(),
             tier_threshold_bytes: 16 * 1024,
             target_segment_bytes: 64 * 1024 * 1024,
             pack_size_bytes: 32 * 1024 * 1024,
@@ -152,11 +176,13 @@ impl<F: StoreFile> SegmentEntry<F> {
     }
 }
 
-type KeyDirArray = [RwLock<AHashMap<Box<[u8]>, KeyLoc>>; NUM_RELATIONS];
-type RelKey = (u8, Box<[u8]>);
+type KeyDirVec = Vec<RwLock<AHashMap<Box<[u8]>, KeyLoc>>>;
+type TableKey = (TableId, Box<[u8]>);
 
-fn new_key_dir() -> KeyDirArray {
-    std::array::from_fn(|_| RwLock::new(AHashMap::new()))
+fn new_key_dir(table_count: usize) -> KeyDirVec {
+    (0..table_count)
+        .map(|_| RwLock::new(AHashMap::new()))
+        .collect()
 }
 
 struct MutableMeta {
@@ -170,12 +196,12 @@ struct MutableMeta {
     deferred_unlinks: Vec<PathBuf>,
 }
 
-struct SegmentStoreInner<FS: StoreFs> {
+struct AlvarStoreInner<FS: StoreFs> {
     fs: FS,
     segments_dir: PathBuf,
     _dir_lock: FS::DirLock,
-    config: SegmentStoreConfig,
-    key_dir: KeyDirArray,
+    config: AlvarConfig,
+    key_dir: KeyDirVec,
     segments: RwLock<BTreeMap<u64, Arc<SegmentEntry<FS::File>>>>,
     disk_bytes: AtomicU64,
     /// Serializes apply transactions, GC cycles, manifest writes, and backup pinning.
@@ -183,12 +209,25 @@ struct SegmentStoreInner<FS: StoreFs> {
     meta: Mutex<MutableMeta>,
 }
 
-/// Drop-in log-structured immutable-segment backing store behind `moor-wal`.
-pub struct SegmentStore<FS: StoreFs = OsStoreFs> {
-    inner: Arc<SegmentStoreInner<FS>>,
+impl<FS: StoreFs> AlvarStoreInner<FS> {
+    fn validate_table(&self, table: TableId) -> Result<usize, String> {
+        let idx = table as usize;
+        if idx >= self.key_dir.len() {
+            return Err(format!(
+                "alvar table id {table} out of range (table_count = {})",
+                self.key_dir.len()
+            ));
+        }
+        Ok(idx)
+    }
 }
 
-impl<FS: StoreFs> Clone for SegmentStore<FS> {
+/// Drop-in log-structured immutable-segment key-value store (`alvar`).
+pub struct AlvarStore<FS: StoreFs = OsStoreFs> {
+    inner: Arc<AlvarStoreInner<FS>>,
+}
+
+impl<FS: StoreFs> Clone for AlvarStore<FS> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
@@ -198,7 +237,7 @@ impl<FS: StoreFs> Clone for SegmentStore<FS> {
 
 /// Guard deferring physical unlinking of GC victim files while a live backup copies them.
 pub struct UnlinkPinGuard<FS: StoreFs = OsStoreFs> {
-    inner: Arc<SegmentStoreInner<FS>>,
+    inner: Arc<AlvarStoreInner<FS>>,
 }
 
 impl<FS: StoreFs> Drop for UnlinkPinGuard<FS> {
@@ -218,85 +257,57 @@ impl<FS: StoreFs> Drop for UnlinkPinGuard<FS> {
     }
 }
 
-impl SegmentStore<OsStoreFs> {
-    /// Open or create a `SegmentStore` inside `<db_dir>/segments` using OS I/O.
-    pub fn open(db_dir: &Path) -> Result<(Self, bool), DatabaseOpenError> {
-        Self::open_with_fs(db_dir, OsStoreFs, SegmentStoreConfig::default())
+impl AlvarStore<OsStoreFs> {
+    /// Open or create an `AlvarStore` directly inside `store_dir` using OS I/O.
+    pub fn open(store_dir: &Path, config: AlvarConfig) -> Result<(Self, bool), AlvarError> {
+        Self::open_with_fs(store_dir, OsStoreFs, config)
     }
 }
 
-impl<FS: StoreFs> SegmentStore<FS> {
-    /// Open or create a `SegmentStore` using a custom [`StoreFs`] and [`SegmentStoreConfig`].
+impl<FS: StoreFs> AlvarStore<FS> {
+    /// Open or create an `AlvarStore` inside `store_dir` using a custom [`StoreFs`] and [`AlvarConfig`].
     pub fn open_with_fs(
-        db_dir: &Path,
+        store_dir: &Path,
         fs: FS,
-        config: SegmentStoreConfig,
-    ) -> Result<(Self, bool), DatabaseOpenError> {
-        let segments_dir = db_dir.join(SEGMENTS_DIR_NAME);
-
-        // Guard against opening a Fjall, direct redb, or wal-redb directory as alvar.
-        if !fs.exists(&segments_dir) {
-            if fs.exists(&db_dir.join(REDB_FILE_NAME)) {
-                return Err(DatabaseOpenError::Format {
-                    path: db_dir.to_path_buf(),
-                    detail: format!(
-                        "database directory contains a direct redb file ({REDB_FILE_NAME}), but backend is configured as alvar"
-                    ),
-                });
-            }
-            if fs.exists(&db_dir.join(WAL_REDB_FILE_NAME)) {
-                return Err(DatabaseOpenError::Format {
-                    path: db_dir.to_path_buf(),
-                    detail: format!(
-                        "database directory contains a wal-redb file ({WAL_REDB_FILE_NAME}), but backend is configured as alvar"
-                    ),
-                });
-            }
-            if fs.exists(&db_dir.join("version"))
-                || fs.exists(&db_dir.join("partitions"))
-                || fs.exists(&db_dir.join("journals"))
-            {
-                return Err(DatabaseOpenError::Format {
-                    path: db_dir.to_path_buf(),
-                    detail: "database directory contains a Fjall database, but backend is configured as alvar"
-                        .to_string(),
-                });
-            }
+        config: AlvarConfig,
+    ) -> Result<(Self, bool), AlvarError> {
+        let segments_dir = store_dir.to_path_buf();
+        if config.table_count == 0 {
+            return Err(AlvarError::Format {
+                path: segments_dir,
+                detail: "alvar table_count must be at least 1".to_string(),
+            });
         }
 
         fs.create_dir_all(&segments_dir)
-            .map_err(|e| DatabaseOpenError::Format {
+            .map_err(|e| AlvarError::Format {
                 path: segments_dir.clone(),
                 detail: format!("failed to create segments directory: {e}"),
             })?;
-        let dir_lock = fs
-            .lock_dir(&segments_dir)
-            .map_err(|e| DatabaseOpenError::Format {
-                path: segments_dir.clone(),
-                detail: format!("failed to lock segments directory: {e}"),
-            })?;
+        let dir_lock = fs.lock_dir(&segments_dir).map_err(|e| AlvarError::Format {
+            path: segments_dir.clone(),
+            detail: format!("failed to lock segments directory: {e}"),
+        })?;
 
         let m0_path = segments_dir.join(MANIFEST_0_NAME);
         let m1_path = segments_dir.join(MANIFEST_1_NAME);
         let m0_exists = fs.exists(&m0_path);
         let m1_exists = fs.exists(&m1_path);
 
-        let current_version =
-            Version::parse(CURRENT_DB_VERSION).expect("CURRENT_DB_VERSION must be valid semver");
         let (manifest, fresh) = if !m0_exists && !m1_exists {
             let mut log_id = [0u8; 16];
             rand::rng().fill_bytes(&mut log_id);
             let initial = Manifest {
                 generation: 0,
                 log_id,
-                format_version: current_version,
+                schema_version: config.schema_version.clone(),
                 applied_version: 0,
-                sequences: [-1; SEQUENCE_COUNT],
+                user_meta: config.initial_user_meta.clone(),
                 next_seg_id: 1,
                 segments: Vec::new(),
             };
             write_dual_manifest(&fs, &segments_dir, &initial).map_err(|detail| {
-                DatabaseOpenError::Format {
+                AlvarError::Format {
                     path: segments_dir.clone(),
                     detail,
                 }
@@ -332,35 +343,33 @@ impl<FS: StoreFs> SegmentStore<FS> {
                     (b, true, false)
                 }
                 (Err(e0), Err(e1)) => {
-                    return Err(DatabaseOpenError::Format {
+                    return Err(AlvarError::Format {
                         path: segments_dir,
                         detail: format!(
-                            "both segment store manifests are corrupt or unreadable (MANIFEST.0: {e0}; MANIFEST.1: {e1})"
+                            "both alvar manifests are corrupt or unreadable (MANIFEST.0: {e0}; MANIFEST.1: {e1})"
                         ),
                     });
                 }
             };
 
-            if chosen.format_version != current_version {
-                return Err(DatabaseOpenError::Format {
+            if chosen.schema_version != config.schema_version {
+                return Err(AlvarError::Format {
                     path: segments_dir,
                     detail: format!(
-                        "unsupported alvar format version {} (expected {})",
-                        chosen.format_version, current_version
+                        "unsupported alvar schema version {} (expected {})",
+                        chosen.schema_version, config.schema_version
                     ),
                 });
             }
 
             if needs_repair_0 || needs_repair_1 {
-                let encoded = chosen
-                    .encode()
-                    .map_err(|detail| DatabaseOpenError::Format {
-                        path: segments_dir.clone(),
-                        detail,
-                    })?;
+                let encoded = chosen.encode().map_err(|detail| AlvarError::Format {
+                    path: segments_dir.clone(),
+                    detail,
+                })?;
                 if needs_repair_0 {
                     write_single_manifest(&fs, &segments_dir, MANIFEST_0_NAME, &encoded).map_err(
-                        |detail| DatabaseOpenError::Format {
+                        |detail| AlvarError::Format {
                             path: segments_dir.clone(),
                             detail,
                         },
@@ -368,7 +377,7 @@ impl<FS: StoreFs> SegmentStore<FS> {
                 }
                 if needs_repair_1 {
                     write_single_manifest(&fs, &segments_dir, MANIFEST_1_NAME, &encoded).map_err(
-                        |detail| DatabaseOpenError::Format {
+                        |detail| AlvarError::Format {
                             path: segments_dir.clone(),
                             detail,
                         },
@@ -380,12 +389,10 @@ impl<FS: StoreFs> SegmentStore<FS> {
 
         // Clean up any `.tmp` files and unreferenced `.dat` files left behind by an earlier crash.
         let live_seg_ids: BTreeSet<u64> = manifest.segments.iter().map(|s| s.seg_id).collect();
-        let dir_entries = fs
-            .list_dir(&segments_dir)
-            .map_err(|e| DatabaseOpenError::Format {
-                path: segments_dir.clone(),
-                detail: format!("failed to list segments directory: {e}"),
-            })?;
+        let dir_entries = fs.list_dir(&segments_dir).map_err(|e| AlvarError::Format {
+            path: segments_dir.clone(),
+            detail: format!("failed to list segments directory: {e}"),
+        })?;
         for path in dir_entries {
             if is_tmp_file(&path) {
                 let _ = fs.remove_file(&path);
@@ -397,7 +404,7 @@ impl<FS: StoreFs> SegmentStore<FS> {
         }
 
         // Open and verify all live segments in ascending seg_id order, rebuilding KeyDir from IndexBlocks.
-        let key_dir = new_key_dir();
+        let key_dir = new_key_dir(config.table_count as usize);
         let mut segments: BTreeMap<u64, Arc<SegmentEntry<FS::File>>> = BTreeMap::new();
         let mut total_disk_bytes = 0u64;
 
@@ -405,16 +412,16 @@ impl<FS: StoreFs> SegmentStore<FS> {
             let seg_path = segments_dir.join(segment_file_name(mseg.seg_id));
             let file = fs
                 .open_read_only(&seg_path)
-                .map_err(|e| DatabaseOpenError::Format {
+                .map_err(|e| AlvarError::Format {
                     path: seg_path.clone(),
                     detail: format!("failed to open referenced segment {}: {e}", mseg.seg_id),
                 })?;
-            let actual_len = file.file_len().map_err(|e| DatabaseOpenError::Format {
+            let actual_len = file.file_len().map_err(|e| AlvarError::Format {
                 path: seg_path.clone(),
                 detail: format!("failed to stat segment {}: {e}", mseg.seg_id),
             })?;
             if actual_len != mseg.size_bytes {
-                return Err(DatabaseOpenError::Format {
+                return Err(AlvarError::Format {
                     path: seg_path,
                     detail: format!(
                         "segment {} length mismatch: manifest says {}, disk has {actual_len}",
@@ -423,24 +430,23 @@ impl<FS: StoreFs> SegmentStore<FS> {
                 });
             }
             if actual_len < (SEGMENT_HEADER_LEN + SEGMENT_FOOTER_LEN) as u64 {
-                return Err(DatabaseOpenError::Format {
+                return Err(AlvarError::Format {
                     path: seg_path,
                     detail: format!("segment {} truncated ({actual_len} bytes)", mseg.seg_id),
                 });
             }
 
             let mut hdr_bytes = [0u8; SEGMENT_HEADER_LEN];
-            read_exact_at(&file, 0, &mut hdr_bytes).map_err(|e| DatabaseOpenError::Format {
+            read_exact_at(&file, 0, &mut hdr_bytes).map_err(|e| AlvarError::Format {
                 path: seg_path.clone(),
                 detail: format!("failed reading header of segment {}: {e}", mseg.seg_id),
             })?;
-            let hdr =
-                SegmentHeader::decode(&hdr_bytes).map_err(|detail| DatabaseOpenError::Format {
-                    path: seg_path.clone(),
-                    detail,
-                })?;
+            let hdr = SegmentHeader::decode(&hdr_bytes).map_err(|detail| AlvarError::Format {
+                path: seg_path.clone(),
+                detail,
+            })?;
             if hdr.log_id != manifest.log_id || hdr.seg_id != mseg.seg_id || hdr.tier != mseg.tier {
-                return Err(DatabaseOpenError::Format {
+                return Err(AlvarError::Format {
                     path: seg_path,
                     detail: format!(
                         "segment {} header metadata mismatch against manifest",
@@ -455,33 +461,31 @@ impl<FS: StoreFs> SegmentStore<FS> {
                 actual_len - SEGMENT_FOOTER_LEN as u64,
                 &mut footer_bytes,
             )
-            .map_err(|e| DatabaseOpenError::Format {
+            .map_err(|e| AlvarError::Format {
                 path: seg_path.clone(),
                 detail: format!("failed reading footer of segment {}: {e}", mseg.seg_id),
             })?;
-            let footer = SegmentFooter::decode(&footer_bytes).map_err(|detail| {
-                DatabaseOpenError::Format {
+            let footer =
+                SegmentFooter::decode(&footer_bytes).map_err(|detail| AlvarError::Format {
                     path: seg_path.clone(),
                     detail,
-                }
-            })?;
+                })?;
             if footer.total_file_bytes != actual_len
                 || footer.index_offset < SEGMENT_HEADER_LEN as u64
                 || footer.index_offset.saturating_add(footer.index_len)
                     != actual_len - SEGMENT_FOOTER_LEN as u64
             {
-                return Err(DatabaseOpenError::Format {
+                return Err(AlvarError::Format {
                     path: seg_path,
                     detail: format!("segment {} footer offsets invalid", mseg.seg_id),
                 });
             }
 
-            let index_entries = read_and_verify_index(&file, &footer).map_err(|detail| {
-                DatabaseOpenError::Format {
+            let index_entries =
+                read_and_verify_index(&file, &footer).map_err(|detail| AlvarError::Format {
                     path: seg_path.clone(),
                     detail,
-                }
-            })?;
+                })?;
 
             let data_bytes = footer.index_offset - SEGMENT_HEADER_LEN as u64;
             let entry = Arc::new(SegmentEntry {
@@ -501,8 +505,19 @@ impl<FS: StoreFs> SegmentStore<FS> {
             });
 
             for idx in index_entries {
-                let rel_idx = relation_to_u8(idx.relation) as usize;
-                let mut dir = key_dir[rel_idx].write();
+                let table_idx = idx.table as usize;
+                if table_idx >= key_dir.len() {
+                    return Err(AlvarError::Format {
+                        path: seg_path,
+                        detail: format!(
+                            "segment {} contains out-of-range table id {} (table_count = {})",
+                            mseg.seg_id,
+                            idx.table,
+                            key_dir.len()
+                        ),
+                    });
+                }
+                let mut dir = key_dir[table_idx].write();
                 match idx.kind {
                     RecordKind::Put => {
                         let new_loc = KeyLoc {
@@ -545,7 +560,7 @@ impl<FS: StoreFs> SegmentStore<FS> {
             segments.insert(mseg.seg_id, entry);
         }
 
-        let inner = Arc::new(SegmentStoreInner {
+        let inner = Arc::new(AlvarStoreInner {
             fs,
             segments_dir,
             _dir_lock: dir_lock,
@@ -638,26 +653,26 @@ impl<FS: StoreFs> SegmentStore<FS> {
 }
 
 /// Active apply transaction streaming deduplicated records into size-tiered `.tmp` segments.
-pub struct SegmentApplyTx<'a, FS: StoreFs = OsStoreFs> {
-    store: &'a SegmentStoreInner<FS>,
+pub struct AlvarApplyTx<'a, FS: StoreFs = OsStoreFs> {
+    store: &'a AlvarStoreInner<FS>,
     _write_guard: parking_lot::MutexGuard<'a, ()>,
     next_seg_id: u64,
     applied_version_hint: u64,
     log_id: [u8; 16],
     small_writer: Option<SegmentWriter<FS>>,
     large_writer: Option<SegmentWriter<FS>>,
-    seen_keys: AHashSet<(u8, Box<[u8]>)>,
+    seen_keys: AHashSet<TableKey>,
     staged_updates: Vec<StagedKeyUpdate>,
 }
 
 enum StagedKeyUpdate {
     Put {
-        relation: DatabaseRelation,
+        table: TableId,
         key: Box<[u8]>,
         loc: KeyLoc,
     },
     Delete {
-        relation: DatabaseRelation,
+        table: TableId,
         key: Box<[u8]>,
     },
 }
@@ -756,25 +771,14 @@ impl<FS: StoreFs> SegmentWriter<FS> {
         Ok(())
     }
 
-    fn append_put(
-        &mut self,
-        relation: DatabaseRelation,
-        key: &[u8],
-        value: &[u8],
-    ) -> Result<KeyLoc, String> {
+    fn append_put(&mut self, table: TableId, key: &[u8], value: &[u8]) -> Result<KeyLoc, String> {
         let record_offset = self.current_offset();
-        let record_bytes = encode_record_into(
-            &mut self.write_buf,
-            relation,
-            RecordKind::Put,
-            0,
-            key,
-            value,
-        )?;
+        let record_bytes =
+            encode_record_into(&mut self.write_buf, table, RecordKind::Put, 0, key, value)?;
         let val_len = value.len() as u32;
         encode_index_entry_into(
             &mut self.index_buf,
-            relation,
+            table,
             RecordKind::Put,
             0,
             key,
@@ -795,16 +799,11 @@ impl<FS: StoreFs> SegmentWriter<FS> {
         })
     }
 
-    fn append_delete(
-        &mut self,
-        relation: DatabaseRelation,
-        key: &[u8],
-        origin_id: u64,
-    ) -> Result<u32, String> {
+    fn append_delete(&mut self, table: TableId, key: &[u8], origin_id: u64) -> Result<u32, String> {
         let record_offset = self.current_offset();
         let record_bytes = encode_record_into(
             &mut self.write_buf,
-            relation,
+            table,
             RecordKind::Delete,
             origin_id,
             key,
@@ -812,7 +811,7 @@ impl<FS: StoreFs> SegmentWriter<FS> {
         )?;
         encode_index_entry_into(
             &mut self.index_buf,
-            relation,
+            table,
             RecordKind::Delete,
             origin_id,
             key,
@@ -908,7 +907,7 @@ impl<FS: StoreFs> Drop for SegmentWriter<FS> {
     }
 }
 
-impl<FS: StoreFs> SegmentApplyTx<'_, FS> {
+impl<FS: StoreFs> AlvarApplyTx<'_, FS> {
     fn ensure_small_writer(&mut self) -> Result<&mut SegmentWriter<FS>, String> {
         if self.small_writer.is_none() {
             let seg_id = self.next_seg_id;
@@ -941,67 +940,52 @@ impl<FS: StoreFs> SegmentApplyTx<'_, FS> {
         Ok(self.large_writer.as_mut().unwrap())
     }
 
-    fn record_seen_key(
-        &mut self,
-        relation: DatabaseRelation,
-        key: &[u8],
-    ) -> Result<Box<[u8]>, String> {
-        let rel_u8 = relation_to_u8(relation);
+    fn record_seen_key(&mut self, table: TableId, key: &[u8]) -> Result<Box<[u8]>, String> {
+        self.store.validate_table(table)?;
         let boxed: Box<[u8]> = key.to_vec().into_boxed_slice();
-        if !self.seen_keys.insert((rel_u8, boxed.clone())) {
+        if !self.seen_keys.insert((table, boxed.clone())) {
             return Err(format!(
-                "duplicate key in single SegmentApplyTx for relation {}",
-                relation.as_str()
+                "duplicate key in single AlvarApplyTx for table {table}"
             ));
         }
         Ok(boxed)
     }
-}
 
-impl<FS: StoreFs> BackingApplyTx for SegmentApplyTx<'_, FS> {
-    fn put(&mut self, relation: DatabaseRelation, key: &[u8], value: &[u8]) -> Result<(), String> {
-        let boxed_key = self.record_seen_key(relation, key)?;
+    pub fn put(&mut self, table: TableId, key: &[u8], value: &[u8]) -> Result<(), String> {
+        let boxed_key = self.record_seen_key(table, key)?;
         let is_large = value.len() > self.store.config.tier_threshold_bytes;
         let loc = if is_large {
-            self.ensure_large_writer()?
-                .append_put(relation, key, value)?
+            self.ensure_large_writer()?.append_put(table, key, value)?
         } else {
-            self.ensure_small_writer()?
-                .append_put(relation, key, value)?
+            self.ensure_small_writer()?.append_put(table, key, value)?
         };
         self.staged_updates.push(StagedKeyUpdate::Put {
-            relation,
+            table,
             key: boxed_key,
             loc,
         });
         Ok(())
     }
 
-    fn delete(&mut self, relation: DatabaseRelation, key: &[u8]) -> Result<(), String> {
-        let boxed_key = self.record_seen_key(relation, key)?;
-        let exists_on_disk = self.store.key_dir[relation_to_u8(relation) as usize]
-            .read()
-            .contains_key(key);
+    pub fn delete(&mut self, table: TableId, key: &[u8]) -> Result<(), String> {
+        let boxed_key = self.record_seen_key(table, key)?;
+        let exists_on_disk = self.store.key_dir[table as usize].read().contains_key(key);
         if !exists_on_disk {
             return Ok(());
         }
         let writer = self.ensure_small_writer()?;
         let origin_id = writer.seg_id;
-        writer.append_delete(relation, key, origin_id)?;
+        writer.append_delete(table, key, origin_id)?;
         self.staged_updates.push(StagedKeyUpdate::Delete {
-            relation,
+            table,
             key: boxed_key,
         });
         Ok(())
     }
 
-    fn commit_durable(
-        mut self,
-        applied_version: u64,
-        sequences: &[i64; SEQUENCE_COUNT],
-    ) -> Result<(), String> {
+    pub fn commit_durable(mut self, applied_version: u64, user_meta: &[u8]) -> Result<(), String> {
         if let Some(ref fatal) = self.store.meta.lock().fatal_error {
-            return Err(format!("SegmentStore is in fatal state: {fatal}"));
+            return Err(format!("AlvarStore is in fatal state: {fatal}"));
         }
 
         let mut finished = Vec::with_capacity(2);
@@ -1036,7 +1020,7 @@ impl<FS: StoreFs> BackingApplyTx for SegmentApplyTx<'_, FS> {
             let mut m = meta.manifest.clone();
             m.generation = m.generation.saturating_add(1);
             m.applied_version = applied_version;
-            m.sequences = *sequences;
+            m.user_meta = user_meta.to_vec();
             m.next_seg_id = self.next_seg_id;
             for f in &finished {
                 m.segments.push(f.manifest_seg);
@@ -1065,9 +1049,8 @@ impl<FS: StoreFs> BackingApplyTx for SegmentApplyTx<'_, FS> {
             let segs = self.store.segments.read();
             for upd in self.staged_updates.drain(..) {
                 match upd {
-                    StagedKeyUpdate::Put { relation, key, loc } => {
-                        let rel_idx = relation_to_u8(relation) as usize;
-                        let mut dir = self.store.key_dir[rel_idx].write();
+                    StagedKeyUpdate::Put { table, key, loc } => {
+                        let mut dir = self.store.key_dir[table as usize].write();
                         if let Some(old) = dir.insert(key, loc) {
                             dead_bytes_created =
                                 dead_bytes_created.saturating_add(old.record_bytes as u64);
@@ -1079,9 +1062,8 @@ impl<FS: StoreFs> BackingApplyTx for SegmentApplyTx<'_, FS> {
                             }
                         }
                     }
-                    StagedKeyUpdate::Delete { relation, key } => {
-                        let rel_idx = relation_to_u8(relation) as usize;
-                        let mut dir = self.store.key_dir[rel_idx].write();
+                    StagedKeyUpdate::Delete { table, key } => {
+                        let mut dir = self.store.key_dir[table as usize].write();
                         if let Some(old) = dir.remove(&key) {
                             dead_bytes_created =
                                 dead_bytes_created.saturating_add(old.record_bytes as u64);
@@ -1108,7 +1090,7 @@ impl<FS: StoreFs> BackingApplyTx for SegmentApplyTx<'_, FS> {
         // Run bounded background GC while still holding `_write_guard`. Any GC failure (e.g.
         // ENOSPC during copy-forward) leaves the committed apply intact and logs a warning.
         if let Err(err) = self.store.run_gc_under_lock(dead_bytes_created, false) {
-            warn!(error = %err, "SegmentStore background GC failed after committed apply");
+            warn!(error = %err, "AlvarStore background GC failed after committed apply");
         }
 
         Ok(())
@@ -1116,31 +1098,38 @@ impl<FS: StoreFs> BackingApplyTx for SegmentApplyTx<'_, FS> {
 }
 
 /// Point-in-time snapshot pinning `KeyDir` and open `Arc<F>` segment handles against GC unlinks.
-pub struct SegmentSnapshot<F: StoreFile = super::fs::OsStoreFile> {
-    key_dir: [AHashMap<Box<[u8]>, KeyLoc>; NUM_RELATIONS],
+pub struct AlvarSnapshot<F: StoreFile = OsStoreFile> {
+    key_dir: Vec<AHashMap<Box<[u8]>, KeyLoc>>,
     segments: BTreeMap<u64, Arc<SegmentEntry<F>>>,
 }
 
-impl<F: StoreFile> BackingSnapshot for SegmentSnapshot<F> {
-    fn get(&self, relation: DatabaseRelation, key: &[u8]) -> Result<Option<ByteView>, String> {
-        let rel_idx = relation_to_u8(relation) as usize;
-        let Some(&loc) = self.key_dir[rel_idx].get(key) else {
+impl<F: StoreFile> AlvarSnapshot<F> {
+    fn validate_table(&self, table: TableId) -> Result<usize, String> {
+        let idx = table as usize;
+        if idx >= self.key_dir.len() {
+            return Err(format!(
+                "alvar snapshot table id {table} out of range (table_count = {})",
+                self.key_dir.len()
+            ));
+        }
+        Ok(idx)
+    }
+
+    pub fn get(&self, table: TableId, key: &[u8]) -> Result<Option<ByteView>, String> {
+        let table_idx = self.validate_table(table)?;
+        let Some(&loc) = self.key_dir[table_idx].get(key) else {
             return Ok(None);
         };
         let seg = self
             .segments
             .get(&loc.seg_id)
             .ok_or_else(|| format!("snapshot missing segment {}", loc.seg_id))?;
-        read_put_value_at(&*seg.file, loc, relation, key).map(Some)
+        read_put_value_at(&*seg.file, loc, table, key).map(Some)
     }
 
-    fn scan_relation(
-        &self,
-        relation: DatabaseRelation,
-        visit: ScanVisitor<'_>,
-    ) -> Result<(), String> {
-        let rel_idx = relation_to_u8(relation) as usize;
-        let mut entries: Vec<(&[u8], KeyLoc)> = self.key_dir[rel_idx]
+    pub fn scan_table(&self, table: TableId, visit: ScanVisitor<'_>) -> Result<(), String> {
+        let table_idx = self.validate_table(table)?;
+        let mut entries: Vec<(&[u8], KeyLoc)> = self.key_dir[table_idx]
             .iter()
             .map(|(k, &loc)| (k.as_ref(), loc))
             .collect();
@@ -1161,7 +1150,7 @@ impl<F: StoreFile> BackingSnapshot for SegmentSnapshot<F> {
                 &*seg.file,
                 &entries[start..end],
                 |&(_, loc)| loc,
-                |&(k, _)| (relation, k),
+                |&(k, _)| (table, k),
                 &mut buf,
                 |&(k, _), val| visit(k, val),
             )?;
@@ -1171,30 +1160,23 @@ impl<F: StoreFile> BackingSnapshot for SegmentSnapshot<F> {
     }
 }
 
-impl<FS: StoreFs> BackingStore for SegmentStore<FS> {
-    type ApplyTx<'a> = SegmentApplyTx<'a, FS>;
-    type Snapshot = SegmentSnapshot<FS::File>;
-
-    fn metadata(&self) -> Result<StoreMeta, String> {
+impl<FS: StoreFs> AlvarStore<FS> {
+    pub fn metadata(&self) -> Result<AlvarMeta, String> {
         let m = &self.inner.meta.lock().manifest;
-        Ok(StoreMeta {
-            format_version: m.format_version.clone(),
+        Ok(AlvarMeta {
+            schema_version: m.schema_version.clone(),
             log_id: m.log_id,
             applied_version: m.applied_version,
-            sequences: m.sequences,
+            user_meta: m.user_meta.clone(),
         })
     }
 
-    fn scan_relation(
-        &self,
-        relation: DatabaseRelation,
-        visit: ScanVisitor<'_>,
-    ) -> Result<(), String> {
-        let rel_idx = relation_to_u8(relation) as usize;
+    pub fn scan_table(&self, table: TableId, visit: ScanVisitor<'_>) -> Result<(), String> {
+        let table_idx = self.inner.validate_table(table)?;
         // Clone `segments` while holding `key_dir.read()` so GC cannot repoint keys and remove
         // victim segments between capturing `entries` and pinning their `Arc<SegmentEntry>` handles.
         let (mut entries, segs_snapshot) = {
-            let dir = self.inner.key_dir[rel_idx].read();
+            let dir = self.inner.key_dir[table_idx].read();
             let segs = self.inner.segments.read();
             let entries: Vec<(Box<[u8]>, KeyLoc)> =
                 dir.iter().map(|(k, &loc)| (k.clone(), loc)).collect();
@@ -1211,12 +1193,12 @@ impl<FS: StoreFs> BackingStore for SegmentStore<FS> {
             }
             let seg = segs_snapshot
                 .get(&seg_id)
-                .ok_or_else(|| format!("missing segment {seg_id} during scan_relation"))?;
+                .ok_or_else(|| format!("missing segment {seg_id} during scan_table"))?;
             read_segment_puts_coalesced(
                 &*seg.file,
                 &entries[start..end],
                 |&(_, loc)| loc,
-                |(k, _)| (relation, k.as_ref()),
+                |(k, _)| (table, k.as_ref()),
                 &mut buf,
                 |(k, _), val| visit(k, val),
             )?;
@@ -1225,13 +1207,13 @@ impl<FS: StoreFs> BackingStore for SegmentStore<FS> {
         Ok(())
     }
 
-    fn scan_all(&self, visit: ScanAllVisitor<'_>) -> Result<(), String> {
+    pub fn scan_all(&self, visit: ScanAllVisitor<'_>) -> Result<(), String> {
         // Single coalesced sequential pass across live segments, bridging small dead gaps
         // into multi-MiB reads instead of issuing one pread per record.
         let segs: Vec<Arc<SegmentEntry<FS::File>>> =
             self.inner.segments.read().values().cloned().collect();
         let mut buf = Vec::new();
-        let mut live_entries: Vec<(DatabaseRelation, Box<[u8]>, KeyLoc)> = Vec::new();
+        let mut live_entries: Vec<(TableId, Box<[u8]>, KeyLoc)> = Vec::new();
         for seg in segs {
             if seg.live_records.load(Ordering::Relaxed) == 0 {
                 continue;
@@ -1242,8 +1224,8 @@ impl<FS: StoreFs> BackingStore for SegmentStore<FS> {
                 if idx.kind != RecordKind::Put {
                     continue;
                 }
-                let rel_idx = relation_to_u8(idx.relation) as usize;
-                let is_live = self.inner.key_dir[rel_idx]
+                let table_idx = self.inner.validate_table(idx.table)?;
+                let is_live = self.inner.key_dir[table_idx]
                     .read()
                     .get(idx.key.as_ref())
                     .is_some_and(|loc| {
@@ -1253,7 +1235,7 @@ impl<FS: StoreFs> BackingStore for SegmentStore<FS> {
                     continue;
                 }
                 live_entries.push((
-                    idx.relation,
+                    idx.table,
                     idx.key,
                     KeyLoc {
                         seg_id: seg.seg_id,
@@ -1267,18 +1249,18 @@ impl<FS: StoreFs> BackingStore for SegmentStore<FS> {
                 &*seg.file,
                 &live_entries,
                 |&(_, _, loc)| loc,
-                |(rel, k, _)| (*rel, k.as_ref()),
+                |(table, k, _)| (*table, k.as_ref()),
                 &mut buf,
-                |(rel, k, _), val| visit(*rel, k, val),
+                |(table, k, _), val| visit(*table, k, val),
             )?;
         }
         Ok(())
     }
 
-    fn get(&self, relation: DatabaseRelation, key: &[u8]) -> Result<Option<ByteView>, String> {
-        let rel_idx = relation_to_u8(relation) as usize;
+    pub fn get(&self, table: TableId, key: &[u8]) -> Result<Option<ByteView>, String> {
+        let table_idx = self.inner.validate_table(table)?;
         let (loc, file) = {
-            let dir = self.inner.key_dir[rel_idx].read();
+            let dir = self.inner.key_dir[table_idx].read();
             let Some(&loc) = dir.get(key) else {
                 return Ok(None);
             };
@@ -1288,27 +1270,32 @@ impl<FS: StoreFs> BackingStore for SegmentStore<FS> {
                 .ok_or_else(|| format!("missing segment {} for get", loc.seg_id))?;
             (loc, Arc::clone(&seg.file))
         };
-        read_put_value_at(&*file, loc, relation, key).map(Some)
+        read_put_value_at(&*file, loc, table, key).map(Some)
     }
 
-    fn snapshot(&self) -> Result<Self::Snapshot, String> {
+    pub fn snapshot(&self) -> Result<AlvarSnapshot<FS::File>, String> {
         let _guard = self.inner.write_lock.lock();
-        let key_dir = std::array::from_fn(|i| self.inner.key_dir[i].read().clone());
+        let key_dir = self
+            .inner
+            .key_dir
+            .iter()
+            .map(|dir| dir.read().clone())
+            .collect();
         let segments = self.inner.segments.read().clone();
-        Ok(SegmentSnapshot { key_dir, segments })
+        Ok(AlvarSnapshot { key_dir, segments })
     }
 
-    fn begin_apply(&self) -> Result<Self::ApplyTx<'_>, String> {
+    pub fn begin_apply(&self) -> Result<AlvarApplyTx<'_, FS>, String> {
         let write_guard = self.inner.write_lock.lock();
         let (next_seg_id, applied_version_hint, log_id) = {
             let meta = self.inner.meta.lock();
             if let Some(ref fatal) = meta.fatal_error {
-                return Err(format!("SegmentStore is in fatal state: {fatal}"));
+                return Err(format!("AlvarStore is in fatal state: {fatal}"));
             }
             let m = &meta.manifest;
             (m.next_seg_id, m.applied_version, m.log_id)
         };
-        Ok(SegmentApplyTx {
+        Ok(AlvarApplyTx {
             store: &self.inner,
             _write_guard: write_guard,
             next_seg_id,
@@ -1321,24 +1308,24 @@ impl<FS: StoreFs> BackingStore for SegmentStore<FS> {
         })
     }
 
-    fn compact(&self) -> Result<(u64, u64), String> {
+    pub fn compact(&self) -> Result<(u64, u64), String> {
         let _guard = self.inner.write_lock.lock();
         if let Some(ref fatal) = self.inner.meta.lock().fatal_error {
-            return Err(format!("SegmentStore is in fatal state: {fatal}"));
+            return Err(format!("AlvarStore is in fatal state: {fatal}"));
         }
         let before = self.disk_bytes();
         self.inner.run_gc_under_lock(0, true)?;
         let after = self.disk_bytes();
-        info!(before, after, "Completed SegmentStore compaction");
+        info!(before, after, "Completed AlvarStore compaction");
         Ok((before, after))
     }
 
-    fn disk_bytes(&self) -> u64 {
+    pub fn disk_bytes(&self) -> u64 {
         self.inner.disk_bytes.load(Ordering::Relaxed)
     }
 }
 
-impl<FS: StoreFs> SegmentStoreInner<FS> {
+impl<FS: StoreFs> AlvarStoreInner<FS> {
     fn pack_bucket(&self, size_bytes: u64) -> Option<usize> {
         if size_bytes >= self.config.pack_size_bytes {
             return None;
@@ -1611,7 +1598,7 @@ impl<FS: StoreFs> SegmentStoreInner<FS> {
             dropped_segments = dead_ids.len(),
             reclaimed_bytes,
             elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
-            "SegmentStore dropped completely dead segments"
+            "AlvarStore dropped completely dead segments"
         );
         Ok(())
     }
@@ -1640,23 +1627,23 @@ impl<FS: StoreFs> SegmentStoreInner<FS> {
 
         let mut finished: Vec<FinishedSegment<FS::File>> = Vec::new();
         let mut writer: Option<SegmentWriter<FS>> = None;
-        let mut moved_keys: Vec<(DatabaseRelation, Box<[u8]>, KeyLoc)> = Vec::new();
+        let mut moved_keys: Vec<(TableId, Box<[u8]>, KeyLoc)> = Vec::new();
         let mut live_copied_bytes = 0u64;
         let mut read_buf = Vec::new();
 
         // Collect candidate tombstones first (only O(tombstones in victims), never O(all DB keys)).
-        let mut candidate_tombstones: AHashMap<RelKey, (DatabaseRelation, u64)> = AHashMap::new();
+        let mut candidate_tombstones: AHashMap<TableKey, u64> = AHashMap::new();
 
-        let mut live_puts: Vec<(DatabaseRelation, Box<[u8]>, KeyLoc)> = Vec::new();
+        let mut live_puts: Vec<(TableId, Box<[u8]>, KeyLoc)> = Vec::new();
 
         for victim in victims {
             live_puts.clear();
             let index_entries = read_segment_index(victim)?;
             for idx in index_entries {
+                let table_idx = self.validate_table(idx.table)?;
                 match idx.kind {
                     RecordKind::Put => {
-                        let rel_idx = relation_to_u8(idx.relation) as usize;
-                        let is_live = self.key_dir[rel_idx]
+                        let is_live = self.key_dir[table_idx]
                             .read()
                             .get(idx.key.as_ref())
                             .is_some_and(|loc| {
@@ -1667,7 +1654,7 @@ impl<FS: StoreFs> SegmentStoreInner<FS> {
                             continue;
                         }
                         live_puts.push((
-                            idx.relation,
+                            idx.table,
                             idx.key,
                             KeyLoc {
                                 seg_id: victim.seg_id,
@@ -1678,8 +1665,10 @@ impl<FS: StoreFs> SegmentStoreInner<FS> {
                         ));
                     }
                     RecordKind::Delete => {
-                        let rel_idx = relation_to_u8(idx.relation) as usize;
-                        if self.key_dir[rel_idx].read().contains_key(idx.key.as_ref()) {
+                        if self.key_dir[table_idx]
+                            .read()
+                            .contains_key(idx.key.as_ref())
+                        {
                             // Key was re-inserted in a newer segment; tombstone superseded.
                             continue;
                         }
@@ -1688,13 +1677,13 @@ impl<FS: StoreFs> SegmentStoreInner<FS> {
                             continue;
                         }
                         candidate_tombstones
-                            .entry((relation_to_u8(idx.relation), idx.key))
-                            .and_modify(|(_, orig)| {
+                            .entry((idx.table, idx.key))
+                            .and_modify(|orig| {
                                 if idx.origin_id > *orig {
                                     *orig = idx.origin_id;
                                 }
                             })
-                            .or_insert((idx.relation, idx.origin_id));
+                            .or_insert(idx.origin_id);
                     }
                 }
             }
@@ -1705,9 +1694,9 @@ impl<FS: StoreFs> SegmentStoreInner<FS> {
                 &*victim.file,
                 &live_puts,
                 |&(_, _, loc)| loc,
-                |(rel, k, _)| (*rel, k.as_ref()),
+                |(table, k, _)| (*table, k.as_ref()),
                 &mut read_buf,
-                |(relation, key, loc), val_slice| {
+                |(table, key, loc), val_slice| {
                     // Roll output segment at target_segment_bytes so huge compactions don't
                     // emit a single multi-GiB file.
                     let should_roll = writer.as_ref().is_some_and(|w| {
@@ -1733,10 +1722,10 @@ impl<FS: StoreFs> SegmentStoreInner<FS> {
                     let new_loc = writer
                         .as_mut()
                         .unwrap()
-                        .append_put(*relation, key, val_slice)?;
+                        .append_put(*table, key, val_slice)?;
                     live_copied_bytes =
                         live_copied_bytes.saturating_add(new_loc.record_bytes as u64);
-                    moved_keys.push((*relation, key.clone(), new_loc));
+                    moved_keys.push((*table, key.clone(), new_loc));
                     Ok(())
                 },
             )?;
@@ -1745,16 +1734,12 @@ impl<FS: StoreFs> SegmentStoreInner<FS> {
         // If index-assisted pruning is active and candidate tombstones exist, scan ONLY older
         // IndexBlock trailers and check membership against `candidate_tombstones` (O(candidates)
         // memory, never allocating a map of every Put key in the database).
-        let retained_tombstones: Vec<(DatabaseRelation, Box<[u8]>, u64)> = if prune_tombstones
+        let retained_tombstones: Vec<(TableId, Box<[u8]>, u64)> = if prune_tombstones
             && !candidate_tombstones.is_empty()
             && remaining_min_id < u64::MAX
         {
-            let max_origin = candidate_tombstones
-                .values()
-                .map(|&(_, orig)| orig)
-                .max()
-                .unwrap_or(0);
-            let mut pinned: AHashSet<RelKey> = AHashSet::new();
+            let max_origin = candidate_tombstones.values().copied().max().unwrap_or(0);
+            let mut pinned: AHashSet<TableKey> = AHashSet::new();
             for rem in &remaining_segs {
                 if rem.seg_id >= max_origin {
                     break;
@@ -1762,28 +1747,28 @@ impl<FS: StoreFs> SegmentStoreInner<FS> {
                 let entries = read_segment_index(rem)?;
                 for e in entries {
                     if e.kind == RecordKind::Put {
-                        let rk = (relation_to_u8(e.relation), e.key);
-                        if let Some(&(_, orig)) = candidate_tombstones.get(&rk)
+                        let tk = (e.table, e.key);
+                        if let Some(&orig) = candidate_tombstones.get(&tk)
                             && rem.seg_id < orig
                         {
-                            pinned.insert(rk);
+                            pinned.insert(tk);
                         }
                     }
                 }
             }
             candidate_tombstones
                 .into_iter()
-                .filter_map(|(rk, (rel, orig))| pinned.contains(&rk).then_some((rel, rk.1, orig)))
+                .filter_map(|(tk, orig)| pinned.contains(&tk).then_some((tk.0, tk.1, orig)))
                 .collect()
         } else {
             candidate_tombstones
                 .into_iter()
-                .map(|(rk, (rel, orig))| (rel, rk.1, orig))
+                .map(|(tk, orig)| (tk.0, tk.1, orig))
                 .collect()
         };
 
         // Write retained tombstones into output segment(s).
-        for (relation, key, origin_id) in retained_tombstones {
+        for (table, key, origin_id) in retained_tombstones {
             let should_roll = writer.as_ref().is_some_and(|w| {
                 w.record_count > 0 && w.current_offset() > self.config.target_segment_bytes
             });
@@ -1805,7 +1790,7 @@ impl<FS: StoreFs> SegmentStoreInner<FS> {
             writer
                 .as_mut()
                 .unwrap()
-                .append_delete(relation, &key, origin_id)?;
+                .append_delete(table, &key, origin_id)?;
         }
 
         if let Some(w) = writer.take() {
@@ -1849,9 +1834,8 @@ impl<FS: StoreFs> SegmentStoreInner<FS> {
                 segs.insert(f.manifest_seg.seg_id, f.entry);
             }
         }
-        for (relation, key, new_loc) in moved_keys {
-            let rel_idx = relation_to_u8(relation) as usize;
-            let mut dir = self.key_dir[rel_idx].write();
+        for (table, key, new_loc) in moved_keys {
+            let mut dir = self.key_dir[table as usize].write();
             dir.insert(key, new_loc);
         }
         let mut removed_bytes = 0u64;
@@ -1890,7 +1874,7 @@ impl<FS: StoreFs> SegmentStoreInner<FS> {
             added_bytes,
             removed_bytes,
             elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
-            "Completed SegmentStore GC rewrite"
+            "Completed AlvarStore GC rewrite"
         );
         Ok(live_copied_bytes)
     }
@@ -2004,7 +1988,7 @@ fn read_segment_index<F: StoreFile>(seg: &SegmentEntry<F>) -> Result<Vec<IndexEn
 fn verify_put_record_slice<'a>(
     rec_slice: &'a [u8],
     loc: KeyLoc,
-    expected_rel: DatabaseRelation,
+    expected_table: TableId,
     expected_key: &[u8],
 ) -> Result<&'a [u8], String> {
     let rec = decode_record(rec_slice)?;
@@ -2014,13 +1998,10 @@ fn verify_put_record_slice<'a>(
             loc.seg_id, loc.record_offset, rec.kind
         ));
     }
-    if rec.relation != expected_rel || rec.key != expected_key {
+    if rec.table != expected_table || rec.key != expected_key {
         return Err(format!(
-            "key/relation mismatch at seg {} offset {} (expected {}, got {})",
-            loc.seg_id,
-            loc.record_offset,
-            expected_rel.as_str(),
-            rec.relation.as_str()
+            "key/table mismatch at seg {} offset {} (expected table {}, got {})",
+            loc.seg_id, loc.record_offset, expected_table, rec.table
         ));
     }
     if rec.value.len() != loc.val_len as usize {
@@ -2050,7 +2031,7 @@ fn read_segment_puts_coalesced<F, T, LocFn, MetaFn, VisitFn>(
 where
     F: StoreFile,
     LocFn: Fn(&T) -> KeyLoc,
-    MetaFn: Fn(&T) -> (DatabaseRelation, &[u8]),
+    MetaFn: Fn(&T) -> (TableId, &[u8]),
     VisitFn: FnMut(&T, &[u8]) -> Result<(), String>,
 {
     let mut i = 0usize;
@@ -2087,8 +2068,8 @@ where
             let loc = loc_of(item);
             let rel_off = (loc.record_offset - span_start) as usize;
             let rec_end = rel_off + loc.record_bytes as usize;
-            let (rel, key) = meta_of(item);
-            let val = verify_put_record_slice(&buf[rel_off..rec_end], loc, rel, key)?;
+            let (table, key) = meta_of(item);
+            let val = verify_put_record_slice(&buf[rel_off..rec_end], loc, table, key)?;
             visit(item, val)?;
         }
         i = j;
@@ -2099,7 +2080,7 @@ where
 fn read_put_value_at<F: StoreFile>(
     file: &F,
     loc: KeyLoc,
-    expected_rel: DatabaseRelation,
+    expected_table: TableId,
     expected_key: &[u8],
 ) -> Result<ByteView, String> {
     let mut buf = vec![0u8; loc.record_bytes as usize];
@@ -2109,6 +2090,6 @@ fn read_put_value_at<F: StoreFile>(
             loc.seg_id, loc.record_offset
         )
     })?;
-    let val = verify_put_record_slice(&buf, loc, expected_rel, expected_key)?;
+    let val = verify_put_record_slice(&buf, loc, expected_table, expected_key)?;
     Ok(ByteView::from(val.to_vec()))
 }

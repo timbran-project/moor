@@ -11,7 +11,7 @@
 // You should have received a copy of the GNU Affero General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//! File-system abstraction for `SegmentStore`, enabling deterministic fault injection and
+//! File-system abstraction for `AlvarStore`, enabling deterministic fault injection and
 //! crash testing alongside production OS I/O.
 
 use std::{
@@ -35,7 +35,7 @@ pub trait StoreFile: Send + Sync + 'static {
     fn hint_flush_range(&self, _offset: u64, _len: u64) {}
 }
 
-/// Directory-level file-system operations used by `SegmentStore`.
+/// Directory-level file-system operations used by `AlvarStore`.
 pub trait StoreFs: Send + Sync + Clone + 'static {
     type File: StoreFile;
     type DirLock: Send + Sync + 'static;

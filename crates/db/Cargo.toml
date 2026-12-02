@@ -45,6 +45,7 @@ tempfile.workspace = true
 fast-telemetry.workspace = true
 
 # Internal Dependencies
+moor-alvar = { path = "../alvar" }
 moor-common = { path = "../common" }
 moor-schema = { path = "../schema" }
 moor-var = { path = "../var" }
@@ -77,8 +78,6 @@ tracing.workspace = true
 
 # Utilities & Helpers
 byteview.workspace = true
-crc32fast.workspace = true
-libc.workspace = true
 pastey.workspace = true
 rand.workspace = true
 semver.workspace = true

@@ -25,23 +25,25 @@ use ahash::AHashMap;
 use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
 
 use crate::{
-    DatabaseRelation,
-    engine::moor_db::SEQUENCE_COUNT,
-    provider::{
-        backing_store::{BackingApplyTx, BackingSnapshot, BackingStore},
-        segment_store::{
-            SEGMENTS_DIR_NAME, SegmentStore, SegmentStoreConfig,
-            format::{MANIFEST_0_NAME, MANIFEST_1_NAME, segment_file_name},
-            fs::{
-                StoreFs,
-                mem_fs::{FaultOp, MemStoreFs},
-            },
-        },
-    },
+    AlvarConfig, AlvarStore, MANIFEST_0_NAME, MANIFEST_1_NAME, StoreFile, StoreFs, TableId,
+    format::segment_file_name,
+    fs::mem_fs::{FaultOp, MemStoreFs},
 };
 
-fn test_config() -> SegmentStoreConfig {
-    SegmentStoreConfig {
+const T_NAME: TableId = 0;
+const T_FLAGS: TableId = 1;
+const T_PROPVALUES: TableId = 2;
+const TEST_TABLES: u8 = 3;
+
+fn meta_for(v: u64) -> Vec<u8> {
+    v.to_le_bytes().to_vec()
+}
+
+fn test_config() -> AlvarConfig {
+    AlvarConfig {
+        table_count: TEST_TABLES,
+        schema_version: "3.0.0".to_string(),
+        initial_user_meta: meta_for(0),
         tier_threshold_bytes: 256,
         target_segment_bytes: 32 * 1024,
         pack_size_bytes: 16 * 1024,
@@ -55,7 +57,7 @@ fn test_config() -> SegmentStoreConfig {
     }
 }
 
-fn collect_all(store: &SegmentStore<MemStoreFs>) -> AHashMap<(DatabaseRelation, Vec<u8>), Vec<u8>> {
+fn collect_all(store: &AlvarStore<MemStoreFs>) -> AHashMap<(TableId, Vec<u8>), Vec<u8>> {
     let mut out = AHashMap::new();
     store
         .scan_all(&mut |rel, k, v| {
@@ -73,42 +75,29 @@ fn basic_put_get_overwrite_delete_scan_all_snapshot_and_reopen() {
     let db_dir = Path::new("/db");
     let cfg = test_config();
 
-    let (store, fresh) = SegmentStore::open_with_fs(db_dir, fs.clone(), cfg.clone()).unwrap();
+    let (store, fresh) = AlvarStore::open_with_fs(db_dir, fs.clone(), cfg.clone()).unwrap();
     assert!(fresh);
     let log_id = store.metadata().unwrap().log_id;
 
     // Apply small and large values across multiple relations.
     {
         let mut tx = store.begin_apply().unwrap();
-        tx.put(DatabaseRelation::ObjectName, b"obj1", b"Room One")
-            .unwrap();
-        tx.put(
-            DatabaseRelation::ObjectPropvalues,
-            b"big1",
-            &vec![b'A'; 1024],
-        )
-        .unwrap();
-        tx.put(DatabaseRelation::ObjectFlags, b"obj1", b"\x01\x02")
-            .unwrap();
-        tx.commit_durable(1, &[10; SEQUENCE_COUNT]).unwrap();
+        tx.put(T_NAME, b"obj1", b"Room One").unwrap();
+        tx.put(T_PROPVALUES, b"big1", &vec![b'A'; 1024]).unwrap();
+        tx.put(T_FLAGS, b"obj1", b"\x01\x02").unwrap();
+        tx.commit_durable(1, &meta_for(10)).unwrap();
     }
 
     assert_eq!(
-        store
-            .get(DatabaseRelation::ObjectName, b"obj1")
-            .unwrap()
-            .as_deref(),
+        store.get(T_NAME, b"obj1").unwrap().as_deref(),
         Some(b"Room One".as_slice())
     );
     assert_eq!(
-        store
-            .get(DatabaseRelation::ObjectPropvalues, b"big1")
-            .unwrap()
-            .as_deref(),
+        store.get(T_PROPVALUES, b"big1").unwrap().as_deref(),
         Some(vec![b'A'; 1024].as_slice())
     );
     assert_eq!(store.metadata().unwrap().applied_version, 1);
-    assert_eq!(store.metadata().unwrap().sequences, [10; SEQUENCE_COUNT]);
+    assert_eq!(store.metadata().unwrap().user_meta, meta_for(10));
 
     // Take a snapshot before overwriting and compacting.
     let snap = store.snapshot().unwrap();
@@ -116,57 +105,45 @@ fn basic_put_get_overwrite_delete_scan_all_snapshot_and_reopen() {
     // Overwrite and delete in version 2.
     {
         let mut tx = store.begin_apply().unwrap();
-        tx.put(DatabaseRelation::ObjectName, b"obj1", b"Room Renamed")
-            .unwrap();
-        tx.put(
-            DatabaseRelation::ObjectPropvalues,
-            b"big1",
-            &vec![b'B'; 2048],
-        )
-        .unwrap();
-        tx.delete(DatabaseRelation::ObjectFlags, b"obj1").unwrap();
-        tx.commit_durable(2, &[20; SEQUENCE_COUNT]).unwrap();
+        tx.put(T_NAME, b"obj1", b"Room Renamed").unwrap();
+        tx.put(T_PROPVALUES, b"big1", &vec![b'B'; 2048]).unwrap();
+        tx.delete(T_FLAGS, b"obj1").unwrap();
+        tx.commit_durable(2, &meta_for(20)).unwrap();
     }
     store.compact().unwrap();
 
     // Snapshot still sees version 1 even though old segments were unlinked by compact().
     assert_eq!(
-        snap.get(DatabaseRelation::ObjectName, b"obj1")
-            .unwrap()
-            .as_deref(),
+        snap.get(T_NAME, b"obj1").unwrap().as_deref(),
         Some(b"Room One".as_slice())
     );
     assert_eq!(
-        snap.get(DatabaseRelation::ObjectFlags, b"obj1")
-            .unwrap()
-            .as_deref(),
+        snap.get(T_FLAGS, b"obj1").unwrap().as_deref(),
         Some(b"\x01\x02".as_slice())
     );
     assert_eq!(
-        snap.get(DatabaseRelation::ObjectPropvalues, b"big1")
-            .unwrap()
-            .as_deref(),
+        snap.get(T_PROPVALUES, b"big1").unwrap().as_deref(),
         Some(vec![b'A'; 1024].as_slice())
     );
     drop(snap);
 
     // Reopen and verify full state matches.
     drop(store);
-    let (reopened, fresh2) = SegmentStore::open_with_fs(db_dir, fs, cfg).unwrap();
+    let (reopened, fresh2) = AlvarStore::open_with_fs(db_dir, fs, cfg).unwrap();
     assert!(!fresh2);
     let meta = reopened.metadata().unwrap();
     assert_eq!(meta.log_id, log_id);
     assert_eq!(meta.applied_version, 2);
-    assert_eq!(meta.sequences, [20; SEQUENCE_COUNT]);
+    assert_eq!(meta.user_meta, meta_for(20));
 
     let all = collect_all(&reopened);
     assert_eq!(all.len(), 2);
     assert_eq!(
-        all.get(&(DatabaseRelation::ObjectName, b"obj1".to_vec())),
+        all.get(&(T_NAME, b"obj1".to_vec())),
         Some(&b"Room Renamed".to_vec())
     );
     assert_eq!(
-        all.get(&(DatabaseRelation::ObjectPropvalues, b"big1".to_vec())),
+        all.get(&(T_PROPVALUES, b"big1".to_vec())),
         Some(&vec![b'B'; 2048])
     );
 }
@@ -175,38 +152,31 @@ fn basic_put_get_overwrite_delete_scan_all_snapshot_and_reopen() {
 fn duplicate_key_in_single_apply_is_rejected() {
     let fs = MemStoreFs::new();
     let db_dir = Path::new("/db");
-    let (store, _) = SegmentStore::open_with_fs(db_dir, fs, test_config()).unwrap();
+    let (store, _) = AlvarStore::open_with_fs(db_dir, fs, test_config()).unwrap();
 
     let mut tx = store.begin_apply().unwrap();
-    tx.put(DatabaseRelation::ObjectPropvalues, b"k1", &vec![1u8; 512])
-        .unwrap();
-    let err = tx.delete(DatabaseRelation::ObjectPropvalues, b"k1");
+    tx.put(T_PROPVALUES, b"k1", &vec![1u8; 512]).unwrap();
+    let err = tx.delete(T_PROPVALUES, b"k1");
     assert!(err.is_err(), "duplicate key in one apply must fail");
     drop(tx);
 
     // Store stays clean after aborted transaction.
     assert_eq!(store.metadata().unwrap().applied_version, 0);
-    assert!(
-        store
-            .get(DatabaseRelation::ObjectPropvalues, b"k1")
-            .unwrap()
-            .is_none()
-    );
+    assert!(store.get(T_PROPVALUES, b"k1").unwrap().is_none());
 }
 
 #[test]
 fn dual_manifest_recovers_from_single_corruption_and_fails_when_both_corrupt() {
     let fs = MemStoreFs::new();
     let db_dir = Path::new("/db");
-    let seg_dir = db_dir.join(SEGMENTS_DIR_NAME);
+    let seg_dir = db_dir;
     let cfg = test_config();
 
-    let (store, _) = SegmentStore::open_with_fs(db_dir, fs.clone(), cfg.clone()).unwrap();
+    let (store, _) = AlvarStore::open_with_fs(db_dir, fs.clone(), cfg.clone()).unwrap();
     {
         let mut tx = store.begin_apply().unwrap();
-        tx.put(DatabaseRelation::ObjectName, b"a", b"alpha")
-            .unwrap();
-        tx.commit_durable(1, &[1; SEQUENCE_COUNT]).unwrap();
+        tx.put(T_NAME, b"a", b"alpha").unwrap();
+        tx.commit_durable(1, &meta_for(1)).unwrap();
     }
     drop(store);
 
@@ -215,12 +185,9 @@ fn dual_manifest_recovers_from_single_corruption_and_fails_when_both_corrupt() {
     let m1_path = seg_dir.join(MANIFEST_1_NAME);
     assert!(fs.corrupt_byte(&m0_path, 12));
     {
-        let (reopened, _) = SegmentStore::open_with_fs(db_dir, fs.clone(), cfg.clone()).unwrap();
+        let (reopened, _) = AlvarStore::open_with_fs(db_dir, fs.clone(), cfg.clone()).unwrap();
         assert_eq!(
-            reopened
-                .get(DatabaseRelation::ObjectName, b"a")
-                .unwrap()
-                .as_deref(),
+            reopened.get(T_NAME, b"a").unwrap().as_deref(),
             Some(b"alpha".as_slice())
         );
         // Repair must have made MANIFEST.0 valid again.
@@ -230,7 +197,7 @@ fn dual_manifest_recovers_from_single_corruption_and_fails_when_both_corrupt() {
     // Corrupt MANIFEST.1: reopen must recover from MANIFEST.0 and repair MANIFEST.1.
     assert!(fs.corrupt_byte(&m1_path, 12));
     {
-        let (reopened, _) = SegmentStore::open_with_fs(db_dir, fs.clone(), cfg.clone()).unwrap();
+        let (reopened, _) = AlvarStore::open_with_fs(db_dir, fs.clone(), cfg.clone()).unwrap();
         assert_eq!(reopened.metadata().unwrap().applied_version, 1);
         assert_eq!(fs.read_raw(&m0_path), fs.read_raw(&m1_path));
     }
@@ -238,13 +205,11 @@ fn dual_manifest_recovers_from_single_corruption_and_fails_when_both_corrupt() {
     // Corrupt BOTH manifests: reopen must fail open with an error.
     assert!(fs.corrupt_byte(&m0_path, 12));
     assert!(fs.corrupt_byte(&m1_path, 12));
-    assert!(SegmentStore::open_with_fs(db_dir, fs, cfg).is_err());
+    assert!(AlvarStore::open_with_fs(db_dir, fs, cfg).is_err());
 }
 
 #[test]
 fn mem_fs_crash_drops_unsynced_writes_and_renames() {
-    use crate::provider::segment_store::fs::StoreFile;
-
     let fs = MemStoreFs::new();
     let dir = Path::new("/dir");
     fs.create_dir_all(dir).unwrap();
@@ -288,22 +253,17 @@ fn mem_fs_crash_drops_unsynced_writes_and_renames() {
 #[test]
 fn crash_at_every_apply_and_gc_syscall_recovers_atomically() {
     let db_dir = Path::new("/db");
-    let seg_dir = db_dir.join(SEGMENTS_DIR_NAME);
+    let seg_dir = db_dir;
     let cfg = test_config();
 
     // Build a base DB with version 1 committed.
     let base_fs = MemStoreFs::new();
     {
-        let (store, _) = SegmentStore::open_with_fs(db_dir, base_fs.clone(), cfg.clone()).unwrap();
+        let (store, _) = AlvarStore::open_with_fs(db_dir, base_fs.clone(), cfg.clone()).unwrap();
         let mut tx = store.begin_apply().unwrap();
-        tx.put(DatabaseRelation::ObjectName, b"k1", b"v1").unwrap();
-        tx.put(
-            DatabaseRelation::ObjectPropvalues,
-            b"big",
-            &vec![b'1'; 1024],
-        )
-        .unwrap();
-        tx.commit_durable(1, &[1; SEQUENCE_COUNT]).unwrap();
+        tx.put(T_NAME, b"k1", b"v1").unwrap();
+        tx.put(T_PROPVALUES, b"big", &vec![b'1'; 1024]).unwrap();
+        tx.commit_durable(1, &meta_for(1)).unwrap();
     }
 
     // Dynamically sweep EVERY write/sync/rename/sync_dir syscall of version 2 apply,
@@ -318,18 +278,14 @@ fn crash_at_every_apply_and_gc_syscall_recovers_atomically() {
         let mut countdown = 0usize;
         loop {
             let fs = base_fs.clone_for_crash_recovery();
-            let (store, _) = SegmentStore::open_with_fs(db_dir, fs.clone(), cfg.clone()).unwrap();
+            let (store, _) = AlvarStore::open_with_fs(db_dir, fs.clone(), cfg.clone()).unwrap();
             fs.inject_fault(op, countdown, io::ErrorKind::Other);
 
             let res = (|| -> Result<(), String> {
                 let mut tx = store.begin_apply()?;
-                tx.put(DatabaseRelation::ObjectName, b"k1", b"v2")?;
-                tx.put(
-                    DatabaseRelation::ObjectPropvalues,
-                    b"big",
-                    &vec![b'2'; 1024],
-                )?;
-                tx.commit_durable(2, &[2; SEQUENCE_COUNT])
+                tx.put(T_NAME, b"k1", b"v2")?;
+                tx.put(T_PROPVALUES, b"big", &vec![b'2'; 1024])?;
+                tx.commit_durable(2, &meta_for(2))
             })();
             let hit = fs.take_fault_hit();
             fs.clear_fault();
@@ -339,20 +295,14 @@ fn crash_at_every_apply_and_gc_syscall_recovers_atomically() {
             drop(store);
 
             let (reopened, _) =
-                SegmentStore::open_with_fs(db_dir, crashed_fs.clone(), cfg.clone()).unwrap();
+                AlvarStore::open_with_fs(db_dir, crashed_fs.clone(), cfg.clone()).unwrap();
             let ver = reopened.metadata().unwrap().applied_version;
             assert!(
                 ver == 1 || ver == 2,
                 "unexpected version {ver} after fault {op:?}#{countdown} (res={res:?})"
             );
-            let k1 = reopened
-                .get(DatabaseRelation::ObjectName, b"k1")
-                .unwrap()
-                .unwrap();
-            let big = reopened
-                .get(DatabaseRelation::ObjectPropvalues, b"big")
-                .unwrap()
-                .unwrap();
+            let k1 = reopened.get(T_NAME, b"k1").unwrap().unwrap();
+            let big = reopened.get(T_PROPVALUES, b"big").unwrap().unwrap();
             if ver == 1 {
                 assert_eq!(k1.as_ref(), b"v1");
                 assert_eq!(big.as_ref(), vec![b'1'; 1024].as_slice());
@@ -362,7 +312,7 @@ fn crash_at_every_apply_and_gc_syscall_recovers_atomically() {
             }
 
             // No leftover `.tmp` files remain after reopen.
-            for p in crashed_fs.list_dir(&seg_dir).unwrap() {
+            for p in crashed_fs.list_dir(seg_dir).unwrap() {
                 assert!(
                     !p.to_string_lossy().ends_with(".tmp"),
                     "leftover tmp file after recovery: {}",
@@ -388,23 +338,18 @@ fn crash_at_every_apply_and_gc_syscall_recovers_atomically() {
     // Dynamically sweep EVERY write/sync/rename/sync_dir syscall of a GC compact() pass.
     let gc_base_fs = MemStoreFs::new();
     {
-        let (store, _) =
-            SegmentStore::open_with_fs(db_dir, gc_base_fs.clone(), cfg.clone()).unwrap();
+        let (store, _) = AlvarStore::open_with_fs(db_dir, gc_base_fs.clone(), cfg.clone()).unwrap();
         for v in 1..=3u64 {
             let mut tx = store.begin_apply().unwrap();
+            tx.put(T_NAME, b"hot", format!("val-{v}").as_bytes())
+                .unwrap();
             tx.put(
-                DatabaseRelation::ObjectName,
-                b"hot",
-                format!("val-{v}").as_bytes(),
-            )
-            .unwrap();
-            tx.put(
-                DatabaseRelation::ObjectPropvalues,
+                T_PROPVALUES,
                 format!("keep-{v}").as_bytes(),
                 &vec![v as u8; 512],
             )
             .unwrap();
-            tx.commit_durable(v, &[v as i64; SEQUENCE_COUNT]).unwrap();
+            tx.commit_durable(v, &meta_for(v)).unwrap();
         }
     }
     for op in [
@@ -416,7 +361,7 @@ fn crash_at_every_apply_and_gc_syscall_recovers_atomically() {
         let mut countdown = 0usize;
         loop {
             let fs = gc_base_fs.clone_for_crash_recovery();
-            let (store, _) = SegmentStore::open_with_fs(db_dir, fs.clone(), cfg.clone()).unwrap();
+            let (store, _) = AlvarStore::open_with_fs(db_dir, fs.clone(), cfg.clone()).unwrap();
             fs.inject_fault(op, countdown, io::ErrorKind::Other);
             let _ = store.compact();
             let hit = fs.take_fault_hit();
@@ -425,22 +370,16 @@ fn crash_at_every_apply_and_gc_syscall_recovers_atomically() {
             let crashed_fs = fs.clone_for_crash_recovery();
             drop(store);
             let (reopened, _) =
-                SegmentStore::open_with_fs(db_dir, crashed_fs.clone(), cfg.clone()).unwrap();
+                AlvarStore::open_with_fs(db_dir, crashed_fs.clone(), cfg.clone()).unwrap();
             assert_eq!(reopened.metadata().unwrap().applied_version, 3);
             assert_eq!(
-                reopened
-                    .get(DatabaseRelation::ObjectName, b"hot")
-                    .unwrap()
-                    .as_deref(),
+                reopened.get(T_NAME, b"hot").unwrap().as_deref(),
                 Some(b"val-3".as_slice())
             );
             for v in 1..=3u64 {
                 assert_eq!(
                     reopened
-                        .get(
-                            DatabaseRelation::ObjectPropvalues,
-                            format!("keep-{v}").as_bytes()
-                        )
+                        .get(T_PROPVALUES, format!("keep-{v}").as_bytes())
                         .unwrap()
                         .as_deref(),
                     Some(vec![v as u8; 512].as_slice())
@@ -466,7 +405,7 @@ fn crash_at_every_apply_and_gc_syscall_recovers_atomically() {
 #[test]
 fn partial_manifest_failure_latches_fatal_and_recovers_cleanly() {
     let db_dir = Path::new("/db");
-    let seg_dir = db_dir.join(SEGMENTS_DIR_NAME);
+    let seg_dir = db_dir;
     let cfg = test_config();
 
     for (op, suffix) in [
@@ -474,31 +413,22 @@ fn partial_manifest_failure_latches_fatal_and_recovers_cleanly() {
         (FaultOp::Rename, MANIFEST_1_NAME),
     ] {
         let fs = MemStoreFs::new();
-        let (store, _) = SegmentStore::open_with_fs(db_dir, fs.clone(), cfg.clone()).unwrap();
+        let (store, _) = AlvarStore::open_with_fs(db_dir, fs.clone(), cfg.clone()).unwrap();
 
         {
             let mut tx = store.begin_apply().unwrap();
-            tx.put(DatabaseRelation::ObjectName, b"k1", b"v1").unwrap();
-            tx.put(
-                DatabaseRelation::ObjectPropvalues,
-                b"big",
-                &vec![b'1'; 1024],
-            )
-            .unwrap();
-            tx.commit_durable(1, &[1; SEQUENCE_COUNT]).unwrap();
+            tx.put(T_NAME, b"k1", b"v1").unwrap();
+            tx.put(T_PROPVALUES, b"big", &vec![b'1'; 1024]).unwrap();
+            tx.commit_durable(1, &meta_for(1)).unwrap();
         }
 
         // Fail while writing MANIFEST.1 after MANIFEST.0 has already been synced and renamed.
         fs.inject_fault_on_suffix(op, suffix, io::ErrorKind::Other);
         let err = (|| -> Result<(), String> {
             let mut tx = store.begin_apply()?;
-            tx.put(DatabaseRelation::ObjectName, b"k1", b"v2")?;
-            tx.put(
-                DatabaseRelation::ObjectPropvalues,
-                b"big",
-                &vec![b'2'; 1024],
-            )?;
-            tx.commit_durable(2, &[2; SEQUENCE_COUNT])
+            tx.put(T_NAME, b"k1", b"v2")?;
+            tx.put(T_PROPVALUES, b"big", &vec![b'2'; 1024])?;
+            tx.commit_durable(2, &meta_for(2))
         })();
         assert!(
             err.is_err(),
@@ -522,20 +452,14 @@ fn partial_manifest_failure_latches_fatal_and_recovers_cleanly() {
         let crashed_fs = fs.clone_for_crash_recovery();
         drop(store);
         let (reopened, _) =
-            SegmentStore::open_with_fs(db_dir, crashed_fs.clone(), cfg.clone()).unwrap();
+            AlvarStore::open_with_fs(db_dir, crashed_fs.clone(), cfg.clone()).unwrap();
         assert_eq!(reopened.metadata().unwrap().applied_version, 2);
         assert_eq!(
-            reopened
-                .get(DatabaseRelation::ObjectName, b"k1")
-                .unwrap()
-                .as_deref(),
+            reopened.get(T_NAME, b"k1").unwrap().as_deref(),
             Some(b"v2".as_slice())
         );
         assert_eq!(
-            reopened
-                .get(DatabaseRelation::ObjectPropvalues, b"big")
-                .unwrap()
-                .as_deref(),
+            reopened.get(T_PROPVALUES, b"big").unwrap().as_deref(),
             Some(vec![b'2'; 1024].as_slice())
         );
         // Reopen also repaired MANIFEST.1 so both copies match again.
@@ -546,8 +470,8 @@ fn partial_manifest_failure_latches_fatal_and_recovers_cleanly() {
 
         // Fresh writes after reopen succeed normally.
         let mut tx = reopened.begin_apply().unwrap();
-        tx.put(DatabaseRelation::ObjectName, b"k1", b"v3").unwrap();
-        tx.commit_durable(3, &[3; SEQUENCE_COUNT]).unwrap();
+        tx.put(T_NAME, b"k1", b"v3").unwrap();
+        tx.commit_durable(3, &meta_for(3)).unwrap();
         assert_eq!(reopened.metadata().unwrap().applied_version, 3);
     }
 }
@@ -557,7 +481,7 @@ fn concurrent_get_and_scan_during_gc_never_sees_missing_segment() {
     let fs = MemStoreFs::new();
     let db_dir = Path::new("/db");
     let cfg = test_config();
-    let (store, _) = SegmentStore::open_with_fs(db_dir, fs, cfg).unwrap();
+    let (store, _) = AlvarStore::open_with_fs(db_dir, fs, cfg).unwrap();
     let store = Arc::new(store);
 
     // Seed 24 live keys across small and large tiers.
@@ -565,19 +489,19 @@ fn concurrent_get_and_scan_during_gc_never_sees_missing_segment() {
         let mut tx = store.begin_apply().unwrap();
         for i in 0..12usize {
             tx.put(
-                DatabaseRelation::ObjectName,
+                T_NAME,
                 format!("small-{i}").as_bytes(),
                 format!("v0-{i}").as_bytes(),
             )
             .unwrap();
             tx.put(
-                DatabaseRelation::ObjectPropvalues,
+                T_PROPVALUES,
                 format!("large-{i}").as_bytes(),
                 &vec![i as u8; 512],
             )
             .unwrap();
         }
-        tx.commit_durable(1, &[1; SEQUENCE_COUNT]).unwrap();
+        tx.commit_durable(1, &meta_for(1)).unwrap();
     }
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -591,28 +515,22 @@ fn concurrent_get_and_scan_during_gc_never_sees_missing_segment() {
             while !stop.load(Ordering::Relaxed) {
                 for i in 0..12usize {
                     let s = store
-                        .get(
-                            DatabaseRelation::ObjectName,
-                            format!("small-{i}").as_bytes(),
-                        )
+                        .get(T_NAME, format!("small-{i}").as_bytes())
                         .expect("concurrent get(small) must not fail during GC");
                     assert!(s.is_some(), "live small key vanished during GC");
                     let l = store
-                        .get(
-                            DatabaseRelation::ObjectPropvalues,
-                            format!("large-{i}").as_bytes(),
-                        )
+                        .get(T_PROPVALUES, format!("large-{i}").as_bytes())
                         .expect("concurrent get(large) must not fail during GC");
                     assert!(l.is_some(), "live large key vanished during GC");
                     total_reads.fetch_add(2, Ordering::Relaxed);
                 }
                 let mut scanned = 0usize;
                 store
-                    .scan_relation(DatabaseRelation::ObjectPropvalues, &mut |_, _| {
+                    .scan_table(T_PROPVALUES, &mut |_, _| {
                         scanned += 1;
                         Ok(())
                     })
-                    .expect("concurrent scan_relation must not fail during GC");
+                    .expect("concurrent scan_table must not fail during GC");
                 assert_eq!(scanned, 12);
                 total_reads.fetch_add(1, Ordering::Relaxed);
             }
@@ -626,19 +544,19 @@ fn concurrent_get_and_scan_during_gc_never_sees_missing_segment() {
             for i in 0..6usize {
                 let idx = ((v as usize) + i) % 12;
                 tx.put(
-                    DatabaseRelation::ObjectName,
+                    T_NAME,
                     format!("small-{idx}").as_bytes(),
                     format!("v{v}-{idx}").as_bytes(),
                 )
                 .unwrap();
                 tx.put(
-                    DatabaseRelation::ObjectPropvalues,
+                    T_PROPVALUES,
                     format!("large-{idx}").as_bytes(),
                     &vec![(v % 251) as u8; 512],
                 )
                 .unwrap();
             }
-            tx.commit_durable(v, &[v as i64; SEQUENCE_COUNT]).unwrap();
+            tx.commit_durable(v, &meta_for(v)).unwrap();
         }
         store.compact().unwrap();
     }
@@ -659,23 +577,18 @@ fn enospc_during_gc_leaves_committed_state_intact() {
     let db_dir = Path::new("/db");
     let cfg = test_config();
 
-    let (store, _) = SegmentStore::open_with_fs(db_dir, fs.clone(), cfg.clone()).unwrap();
+    let (store, _) = AlvarStore::open_with_fs(db_dir, fs.clone(), cfg.clone()).unwrap();
     // Create fragmented segments with live + dead data.
     for v in 1..=4u64 {
         let mut tx = store.begin_apply().unwrap();
+        tx.put(T_PROPVALUES, b"hot", &vec![v as u8; 1024]).unwrap();
         tx.put(
-            DatabaseRelation::ObjectPropvalues,
-            b"hot",
-            &vec![v as u8; 1024],
-        )
-        .unwrap();
-        tx.put(
-            DatabaseRelation::ObjectPropvalues,
+            T_PROPVALUES,
             format!("cold-{v}").as_bytes(),
             &vec![b'C'; 512],
         )
         .unwrap();
-        tx.commit_durable(v, &[v as i64; SEQUENCE_COUNT]).unwrap();
+        tx.commit_durable(v, &meta_for(v)).unwrap();
     }
 
     // Inject StorageFull during compact(): must fail cleanly without corrupting state.
@@ -687,22 +600,16 @@ fn enospc_during_gc_leaves_committed_state_intact() {
     let crashed_fs = fs.clone_for_crash_recovery();
     drop(store);
 
-    let (reopened, _) = SegmentStore::open_with_fs(db_dir, crashed_fs, cfg).unwrap();
+    let (reopened, _) = AlvarStore::open_with_fs(db_dir, crashed_fs, cfg).unwrap();
     assert_eq!(reopened.metadata().unwrap().applied_version, 4);
     assert_eq!(
-        reopened
-            .get(DatabaseRelation::ObjectPropvalues, b"hot")
-            .unwrap()
-            .as_deref(),
+        reopened.get(T_PROPVALUES, b"hot").unwrap().as_deref(),
         Some(vec![4u8; 1024].as_slice())
     );
     for v in 1..=4u64 {
         assert_eq!(
             reopened
-                .get(
-                    DatabaseRelation::ObjectPropvalues,
-                    format!("cold-{v}").as_bytes()
-                )
+                .get(T_PROPVALUES, format!("cold-{v}").as_bytes())
                 .unwrap()
                 .as_deref(),
             Some(vec![b'C'; 512].as_slice())
@@ -716,23 +623,19 @@ fn four_bucket_packing_bounds_segments_in_both_small_and_large_tiers() {
     let db_dir = Path::new("/db");
     let cfg = test_config();
 
-    let (store, _) = SegmentStore::open_with_fs(db_dir, fs.clone(), cfg.clone()).unwrap();
+    let (store, _) = AlvarStore::open_with_fs(db_dir, fs.clone(), cfg.clone()).unwrap();
     // 40 single-key Small applies + 40 single-key Large applies (512 B > 256 B threshold).
     for v in 1..=40u64 {
         let mut tx = store.begin_apply().unwrap();
+        tx.put(T_NAME, format!("s-{v}").as_bytes(), b"small-live")
+            .unwrap();
         tx.put(
-            DatabaseRelation::ObjectName,
-            format!("s-{v}").as_bytes(),
-            b"small-live",
-        )
-        .unwrap();
-        tx.put(
-            DatabaseRelation::ObjectPropvalues,
+            T_PROPVALUES,
             format!("l-{v}").as_bytes(),
             &vec![(v % 251) as u8; 512],
         )
         .unwrap();
-        tx.commit_durable(v, &[v as i64; SEQUENCE_COUNT]).unwrap();
+        tx.commit_durable(v, &meta_for(v)).unwrap();
     }
 
     // Without packing across both tiers we would have 80 segment files; 4-bucket packing
@@ -747,7 +650,7 @@ fn four_bucket_packing_bounds_segments_in_both_small_and_large_tiers() {
 
     // Reopen and verify all 80 live entries survived packing.
     drop(store);
-    let (reopened, _) = SegmentStore::open_with_fs(db_dir, fs, cfg).unwrap();
+    let (reopened, _) = AlvarStore::open_with_fs(db_dir, fs, cfg).unwrap();
     let all = collect_all(&reopened);
     assert_eq!(all.len(), 80);
 }
@@ -756,7 +659,10 @@ fn four_bucket_packing_bounds_segments_in_both_small_and_large_tiers() {
 fn tombstone_pruning_prevents_resurrection_and_does_not_thrash() {
     let fs = MemStoreFs::new();
     let db_dir = Path::new("/db");
-    let cfg = SegmentStoreConfig {
+    let cfg = AlvarConfig {
+        table_count: TEST_TABLES,
+        schema_version: "3.0.0".to_string(),
+        initial_user_meta: meta_for(0),
         tier_threshold_bytes: 256,
         target_segment_bytes: 64 * 1024,
         pack_size_bytes: 32 * 1024,
@@ -769,36 +675,27 @@ fn tombstone_pruning_prevents_resurrection_and_does_not_thrash() {
         tombstone_prune_threshold: 4,
     };
 
-    let (store, _) = SegmentStore::open_with_fs(db_dir, fs.clone(), cfg.clone()).unwrap();
+    let (store, _) = AlvarStore::open_with_fs(db_dir, fs.clone(), cfg.clone()).unwrap();
 
     // seg-1: cold keys + key `victim_old` that will later be deleted.
     {
         let mut tx = store.begin_apply().unwrap();
         for i in 0..20 {
-            tx.put(
-                DatabaseRelation::ObjectName,
-                format!("cold-{i}").as_bytes(),
-                b"cold-value",
-            )
-            .unwrap();
+            tx.put(T_NAME, format!("cold-{i}").as_bytes(), b"cold-value")
+                .unwrap();
         }
-        tx.put(DatabaseRelation::ObjectName, b"victim_old", b"old-val")
-            .unwrap();
-        tx.commit_durable(1, &[1; SEQUENCE_COUNT]).unwrap();
+        tx.put(T_NAME, b"victim_old", b"old-val").unwrap();
+        tx.commit_durable(1, &meta_for(1)).unwrap();
     }
 
     // seg-2: temporary keys `tmp-0..tmp-5` that do NOT exist in seg-1.
     {
         let mut tx = store.begin_apply().unwrap();
         for i in 0..6 {
-            tx.put(
-                DatabaseRelation::ObjectName,
-                format!("tmp-{i}").as_bytes(),
-                b"temp-val",
-            )
-            .unwrap();
+            tx.put(T_NAME, format!("tmp-{i}").as_bytes(), b"temp-val")
+                .unwrap();
         }
-        tx.commit_durable(2, &[2; SEQUENCE_COUNT]).unwrap();
+        tx.commit_durable(2, &meta_for(2)).unwrap();
     }
 
     // seg-3: delete `victim_old` (exists in seg-1 -> MUST be retained!) and `tmp-0..tmp-5`
@@ -806,13 +703,11 @@ fn tombstone_pruning_prevents_resurrection_and_does_not_thrash() {
     // in seg-1, so index-assisted pruning MUST drop all 6 while keeping `victim_old`!).
     {
         let mut tx = store.begin_apply().unwrap();
-        tx.delete(DatabaseRelation::ObjectName, b"victim_old")
-            .unwrap();
+        tx.delete(T_NAME, b"victim_old").unwrap();
         for i in 0..6 {
-            tx.delete(DatabaseRelation::ObjectName, format!("tmp-{i}").as_bytes())
-                .unwrap();
+            tx.delete(T_NAME, format!("tmp-{i}").as_bytes()).unwrap();
         }
-        tx.commit_durable(3, &[3; SEQUENCE_COUNT]).unwrap();
+        tx.commit_durable(3, &meta_for(3)).unwrap();
     }
 
     let (_, prunes_after_3) = store.gc_stats();
@@ -825,18 +720,14 @@ fn tombstone_pruning_prevents_resurrection_and_does_not_thrash() {
         "expected only victim_old tombstone retained"
     );
     // Cold seg-1 must still exist untouched on disk!
-    assert!(fs.exists(&db_dir.join(SEGMENTS_DIR_NAME).join(segment_file_name(1))));
+    assert!(fs.exists(&db_dir.join(segment_file_name(1))));
 
     // Subsequent unrelated applies must NOT re-trigger tombstone pruning every cycle.
     for v in 4..=8u64 {
         let mut tx = store.begin_apply().unwrap();
-        tx.put(
-            DatabaseRelation::ObjectName,
-            format!("extra-{v}").as_bytes(),
-            b"ok",
-        )
-        .unwrap();
-        tx.commit_durable(v, &[v as i64; SEQUENCE_COUNT]).unwrap();
+        tx.put(T_NAME, format!("extra-{v}").as_bytes(), b"ok")
+            .unwrap();
+        tx.commit_durable(v, &meta_for(v)).unwrap();
     }
     let (_, prunes_after_8) = store.gc_stats();
     assert_eq!(
@@ -846,18 +737,15 @@ fn tombstone_pruning_prevents_resurrection_and_does_not_thrash() {
 
     // Reopen and verify `victim_old` and `tmp-*` did NOT resurrect!
     drop(store);
-    let (reopened, _) = SegmentStore::open_with_fs(db_dir, fs, cfg).unwrap();
+    let (reopened, _) = AlvarStore::open_with_fs(db_dir, fs, cfg).unwrap();
     assert!(
-        reopened
-            .get(DatabaseRelation::ObjectName, b"victim_old")
-            .unwrap()
-            .is_none(),
+        reopened.get(T_NAME, b"victim_old").unwrap().is_none(),
         "victim_old must not resurrect on reopen"
     );
     for i in 0..6 {
         assert!(
             reopened
-                .get(DatabaseRelation::ObjectName, format!("tmp-{i}").as_bytes())
+                .get(T_NAME, format!("tmp-{i}").as_bytes())
                 .unwrap()
                 .is_none()
         );
@@ -865,7 +753,7 @@ fn tombstone_pruning_prevents_resurrection_and_does_not_thrash() {
     for i in 0..20 {
         assert_eq!(
             reopened
-                .get(DatabaseRelation::ObjectName, format!("cold-{i}").as_bytes())
+                .get(T_NAME, format!("cold-{i}").as_bytes())
                 .unwrap()
                 .as_deref(),
             Some(b"cold-value".as_slice())
@@ -880,54 +768,44 @@ fn hardlink_backup_and_unlink_pin_isolate_from_gc() {
     let backup_db_dir = Path::new("/backup");
     let cfg = test_config();
 
-    let (store, _) = SegmentStore::open_with_fs(db_dir, fs.clone(), cfg.clone()).unwrap();
+    let (store, _) = AlvarStore::open_with_fs(db_dir, fs.clone(), cfg.clone()).unwrap();
     {
         let mut tx = store.begin_apply().unwrap();
-        tx.put(DatabaseRelation::ObjectName, b"k", b"v1").unwrap();
-        tx.put(DatabaseRelation::ObjectPropvalues, b"b", &vec![1u8; 1024])
-            .unwrap();
-        tx.commit_durable(1, &[1; SEQUENCE_COUNT]).unwrap();
+        tx.put(T_NAME, b"k", b"v1").unwrap();
+        tx.put(T_PROPVALUES, b"b", &vec![1u8; 1024]).unwrap();
+        tx.commit_durable(1, &meta_for(1)).unwrap();
     }
 
     // Take hardlink backup at version 1.
-    let backup_ver = store
-        .hardlink_backup(&backup_db_dir.join(SEGMENTS_DIR_NAME))
-        .unwrap();
+    let backup_ver = store.hardlink_backup(backup_db_dir).unwrap();
     assert_eq!(backup_ver, 1);
 
     // Pin unlinks, overwrite everything, compact: old segment files must remain on disk until unpin.
     let pin = store.pin_unlinks();
-    let files_before = fs.file_count_in(&db_dir.join(SEGMENTS_DIR_NAME));
+    let files_before = fs.file_count_in(db_dir);
     {
         let mut tx = store.begin_apply().unwrap();
-        tx.put(DatabaseRelation::ObjectName, b"k", b"v2").unwrap();
-        tx.put(DatabaseRelation::ObjectPropvalues, b"b", &vec![2u8; 1024])
-            .unwrap();
-        tx.commit_durable(2, &[2; SEQUENCE_COUNT]).unwrap();
+        tx.put(T_NAME, b"k", b"v2").unwrap();
+        tx.put(T_PROPVALUES, b"b", &vec![2u8; 1024]).unwrap();
+        tx.commit_durable(2, &meta_for(2)).unwrap();
     }
     store.compact().unwrap();
-    let files_while_pinned = fs.file_count_in(&db_dir.join(SEGMENTS_DIR_NAME));
+    let files_while_pinned = fs.file_count_in(db_dir);
     assert!(files_while_pinned >= files_before);
     drop(pin);
-    let files_after_unpin = fs.file_count_in(&db_dir.join(SEGMENTS_DIR_NAME));
+    let files_after_unpin = fs.file_count_in(db_dir);
     assert!(files_after_unpin < files_while_pinned);
 
     // Backup directory opens cleanly at version 1 with intact data.
-    let (backup_store, fresh) = SegmentStore::open_with_fs(backup_db_dir, fs, cfg).unwrap();
+    let (backup_store, fresh) = AlvarStore::open_with_fs(backup_db_dir, fs, cfg).unwrap();
     assert!(!fresh);
     assert_eq!(backup_store.metadata().unwrap().applied_version, 1);
     assert_eq!(
-        backup_store
-            .get(DatabaseRelation::ObjectName, b"k")
-            .unwrap()
-            .as_deref(),
+        backup_store.get(T_NAME, b"k").unwrap().as_deref(),
         Some(b"v1".as_slice())
     );
     assert_eq!(
-        backup_store
-            .get(DatabaseRelation::ObjectPropvalues, b"b")
-            .unwrap()
-            .as_deref(),
+        backup_store.get(T_PROPVALUES, b"b").unwrap().as_deref(),
         Some(vec![1u8; 1024].as_slice())
     );
 }
@@ -936,11 +814,7 @@ fn hardlink_backup_and_unlink_pin_isolate_from_gc() {
 fn randomized_put_overwrite_delete_gc_reopen_matches_model() {
     let db_dir = Path::new("/db");
     let cfg = test_config();
-    let relations = [
-        DatabaseRelation::ObjectName,
-        DatabaseRelation::ObjectFlags,
-        DatabaseRelation::ObjectPropvalues,
-    ];
+    let relations = [T_NAME, T_FLAGS, T_PROPVALUES];
     let fault_ops = [
         FaultOp::Write,
         FaultOp::SyncData,
@@ -963,23 +837,22 @@ fn randomized_put_overwrite_delete_gc_reopen_matches_model() {
         // Exercise short-write retry loops throughout.
         fs.set_short_write_limit(Some(97));
         let mut rng = StdRng::seed_from_u64(seed);
-        let mut model: AHashMap<(DatabaseRelation, Vec<u8>), Vec<u8>> = AHashMap::new();
+        let mut model: AHashMap<(TableId, Vec<u8>), Vec<u8>> = AHashMap::new();
         let mut current_ver = 0u64;
-        let mut store = SegmentStore::open_with_fs(db_dir, fs.clone(), cfg.clone())
+        let mut store = AlvarStore::open_with_fs(db_dir, fs.clone(), cfg.clone())
             .unwrap()
             .0;
 
         for round in 1..=50u64 {
             let ops_in_tx = rng.random_range(1..=16);
-            let mut chosen: AHashMap<(DatabaseRelation, Vec<u8>), Option<Vec<u8>>> =
-                AHashMap::new();
+            let mut chosen: AHashMap<(TableId, Vec<u8>), Option<Vec<u8>>> = AHashMap::new();
             for _ in 0..ops_in_tx {
                 let rel = relations[rng.random_range(0..relations.len())];
                 let key = format!("key-{:02}", rng.random_range(0..80)).into_bytes();
                 if rng.random_range(0..10) < 3 {
                     chosen.insert((rel, key), None);
                 } else {
-                    let len = if rel == DatabaseRelation::ObjectPropvalues && rng.random_bool(0.5) {
+                    let len = if rel == T_PROPVALUES && rng.random_bool(0.5) {
                         rng.random_range(300..900)
                     } else {
                         rng.random_range(4..120)
@@ -1020,7 +893,7 @@ fn randomized_put_overwrite_delete_gc_reopen_matches_model() {
                         None => tx.delete(*rel, key)?,
                     }
                 }
-                tx.commit_durable(next_ver, &[next_ver as i64; SEQUENCE_COUNT])
+                tx.commit_durable(next_ver, &meta_for(next_ver))
             })();
             let hit = fs.take_fault_hit();
             fs.clear_fault();
@@ -1033,7 +906,7 @@ fn randomized_put_overwrite_delete_gc_reopen_matches_model() {
                 crashed_fs.set_short_write_limit(Some(97));
                 drop(store);
                 fs = crashed_fs;
-                store = SegmentStore::open_with_fs(db_dir, fs.clone(), cfg.clone())
+                store = AlvarStore::open_with_fs(db_dir, fs.clone(), cfg.clone())
                     .unwrap()
                     .0;
                 let recovered_ver = store.metadata().unwrap().applied_version;
@@ -1076,7 +949,7 @@ fn randomized_put_overwrite_delete_gc_reopen_matches_model() {
                     crashed_fs.set_short_write_limit(Some(97));
                     drop(store);
                     fs = crashed_fs;
-                    store = SegmentStore::open_with_fs(db_dir, fs.clone(), cfg.clone())
+                    store = AlvarStore::open_with_fs(db_dir, fs.clone(), cfg.clone())
                         .unwrap()
                         .0;
                     assert_eq!(store.metadata().unwrap().applied_version, current_ver);
@@ -1095,7 +968,7 @@ fn randomized_put_overwrite_delete_gc_reopen_matches_model() {
                 crashed_fs.set_short_write_limit(Some(97));
                 drop(store);
                 fs = crashed_fs;
-                store = SegmentStore::open_with_fs(db_dir, fs.clone(), cfg.clone())
+                store = AlvarStore::open_with_fs(db_dir, fs.clone(), cfg.clone())
                     .unwrap()
                     .0;
                 assert_eq!(store.metadata().unwrap().applied_version, current_ver);
@@ -1131,7 +1004,10 @@ fn randomized_put_overwrite_delete_gc_reopen_matches_model() {
 fn coalesced_reads_batch_small_records_in_scan_and_gc() {
     let fs = MemStoreFs::new();
     let db_dir = Path::new("/db");
-    let cfg = SegmentStoreConfig {
+    let cfg = AlvarConfig {
+        table_count: TEST_TABLES,
+        schema_version: "3.0.0".to_string(),
+        initial_user_meta: meta_for(0),
         tier_threshold_bytes: 4096,
         target_segment_bytes: 8 * 1024 * 1024,
         pack_size_bytes: 4 * 1024 * 1024,
@@ -1144,20 +1020,20 @@ fn coalesced_reads_batch_small_records_in_scan_and_gc() {
         tombstone_prune_threshold: 1000,
     };
 
-    let (store, _) = SegmentStore::open_with_fs(db_dir, fs.clone(), cfg).unwrap();
+    let (store, _) = AlvarStore::open_with_fs(db_dir, fs.clone(), cfg).unwrap();
 
     // Write 400 x 1 KiB small records into one segment (~410 KiB total).
     {
         let mut tx = store.begin_apply().unwrap();
         for i in 0..400u32 {
             tx.put(
-                DatabaseRelation::ObjectPropvalues,
+                T_PROPVALUES,
                 format!("k-{i:04}").as_bytes(),
                 &vec![(i % 251) as u8; 1024],
             )
             .unwrap();
         }
-        tx.commit_durable(1, &[1; SEQUENCE_COUNT]).unwrap();
+        tx.commit_durable(1, &meta_for(1)).unwrap();
     }
 
     // Overwrite every odd key so segment 1 is 50% live with 1 KiB gaps between every surviving key.
@@ -1165,13 +1041,13 @@ fn coalesced_reads_batch_small_records_in_scan_and_gc() {
         let mut tx = store.begin_apply().unwrap();
         for i in (1..400u32).step_by(2) {
             tx.put(
-                DatabaseRelation::ObjectPropvalues,
+                T_PROPVALUES,
                 format!("k-{i:04}").as_bytes(),
                 &vec![((i + 7) % 251) as u8; 1024],
             )
             .unwrap();
         }
-        tx.commit_durable(2, &[2; SEQUENCE_COUNT]).unwrap();
+        tx.commit_durable(2, &meta_for(2)).unwrap();
     }
 
     // Full scan_all of 400 live records across 2 segments must coalesce into a handful of reads

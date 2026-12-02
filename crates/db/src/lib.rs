@@ -87,21 +87,21 @@ pub struct StorageMaintenanceStats {
     pub pending_commits: usize,
     /// Encoded payload bytes currently waiting in the background persistence pipeline.
     pub pending_bytes: u64,
-    /// Number of completed WAL -> backing-store apply cycles (`WalRedb` only).
+    /// Number of completed WAL -> backing-store apply cycles (WAL-backed stores only).
     pub wal_apply_cycles: u64,
-    /// Duration of the most recent WAL -> backing-store apply cycle (`WalRedb` only).
+    /// Duration of the most recent WAL -> backing-store apply cycle (WAL-backed stores only).
     pub wal_last_apply_duration: Duration,
-    /// Maximum duration observed across all WAL -> backing-store apply cycles (`WalRedb` only).
+    /// Maximum duration observed across all WAL -> backing-store apply cycles (WAL-backed stores only).
     pub wal_max_apply_duration: Duration,
-    /// Unique keys applied in the most recent apply cycle (`WalRedb` only).
+    /// Unique keys applied in the most recent apply cycle (WAL-backed stores only).
     pub wal_last_apply_keys: u64,
-    /// Key + value bytes written to the backing store in the most recent apply cycle (`WalRedb` only).
+    /// Key + value bytes written to the backing store in the most recent apply cycle (WAL-backed stores only).
     pub wal_last_apply_bytes: u64,
-    /// Cumulative keys written across all apply cycles (`WalRedb` only).
+    /// Cumulative keys written across all apply cycles (WAL-backed stores only).
     pub wal_total_apply_keys: u64,
-    /// Cumulative key + value bytes written across all apply cycles (`WalRedb` only).
+    /// Cumulative key + value bytes written across all apply cycles (WAL-backed stores only).
     pub wal_total_apply_bytes: u64,
-    /// Current unapplied WAL bytes tracked for backpressure (`WalRedb` only).
+    /// Current unapplied WAL bytes tracked for backpressure (WAL-backed stores only).
     pub wal_unapplied_bytes: u64,
 }
 

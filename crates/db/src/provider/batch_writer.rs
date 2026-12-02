@@ -391,20 +391,20 @@ pub(crate) enum CommitAdmissionError {
 
 pub(crate) struct CommitAdmission {
     return_to: Sender<()>,
-    wal_reservation: Option<crate::provider::wal_coordinator::WalByteReservation>,
+    wal_reservation: Option<crate::provider::wal::coordinator::WalByteReservation>,
 }
 
 impl CommitAdmission {
     pub(crate) fn set_wal_reservation(
         &mut self,
-        reservation: crate::provider::wal_coordinator::WalByteReservation,
+        reservation: crate::provider::wal::coordinator::WalByteReservation,
     ) {
         self.wal_reservation = Some(reservation);
     }
 
     pub(crate) fn take_wal_reservation(
         &mut self,
-    ) -> Option<crate::provider::wal_coordinator::WalByteReservation> {
+    ) -> Option<crate::provider::wal::coordinator::WalByteReservation> {
         self.wal_reservation.take()
     }
 }
@@ -1107,7 +1107,7 @@ impl BatchWriter {
                 }
                 Ok(())
             }
-            KvDatabase::WalRedb(_) | KvDatabase::WalSegment(_) => {
+            KvDatabase::WalRedb(_) | KvDatabase::Alvar(_) => {
                 Err("BatchWriter does not support WAL-backed databases".to_string())
             }
         }

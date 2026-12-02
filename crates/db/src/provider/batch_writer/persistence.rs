@@ -16,7 +16,10 @@
 use super::*;
 use crate::{
     RedbDurability,
-    provider::kv_store::{KvDatabase, KvPartition, RedbDatabase, redb_table},
+    provider::{
+        backends::redb::{RedbDatabase, redb_table},
+        kv_store::{KvDatabase, KvPartition},
+    },
 };
 use byteview::ByteView;
 

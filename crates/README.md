@@ -28,6 +28,8 @@ Libraries:
   backends (`fjall`, `redb`, `wal-redb`, and `alvar`)
 - `wal` - standalone CRC32-framed segmented write-ahead log (`moor-wal`) used by `db`'s WAL-fronted
   storage backends
+- `alvar` - standalone log-structured immutable-segment key-value store (`moor-alvar`) with dual
+  manifests and online GC, used by `db`'s `alvar` backend
 - `compiler` - the MOO language grammar, parser, AST, and codegen, as well as the decompiler &
   unparser
 - `vm` - the VM execution core: stack frames, activations, environment storage, and unwind logic.

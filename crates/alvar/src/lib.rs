@@ -11,7 +11,7 @@
 // You should have received a copy of the GNU Affero General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//! Log-structured, immutable-segment backing store (`SegmentStore`) behind `moor-wal`.
+//! Log-structured, immutable-segment key-value backing store (`alvar`).
 
 pub mod format;
 pub mod fs;
@@ -20,7 +20,9 @@ mod store;
 #[cfg(test)]
 mod tests;
 
-pub use store::{SEGMENTS_DIR_NAME, SegmentStore};
-
-#[cfg(test)]
-pub use store::SegmentStoreConfig;
+pub use format::{MANIFEST_0_NAME, MANIFEST_1_NAME, RecordKind, SegmentTier, TableId};
+pub use fs::{OsStoreFile, OsStoreFs, StoreFile, StoreFs};
+pub use store::{
+    AlvarApplyTx, AlvarConfig, AlvarError, AlvarMeta, AlvarSnapshot, AlvarStore, ScanAllVisitor,
+    ScanVisitor, UnlinkPinGuard,
+};

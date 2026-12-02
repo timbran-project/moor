@@ -51,12 +51,14 @@ use crate::{
     api::world_state::db_counters,
     engine::moor_db::{RelationWorkingSets, SEQUENCE_COUNT, WorldStateSnapshot},
     provider::{
-        backing_store::{BackingApplyTx, BackingStore},
         batch_writer::{
             BatchEncoder, CommitAdmission, CommitAdmissionError, CommitAdmissionGate,
             CommitAdmissionPolicy, ENCODE_QUEUE_CAPACITY,
         },
-        wal_codec::{ChangedKey, encode_wal_commit},
+        wal::{
+            backing_store::{BackingApplyTx, BackingStore},
+            codec::{ChangedKey, encode_wal_commit},
+        },
     },
     tx::Timestamp,
 };
@@ -1326,7 +1328,7 @@ mod tests {
 
     use crate::{
         DatabaseRelation, StringHolder,
-        provider::backing_store::{BackingSnapshot, ScanVisitor, StoreMeta},
+        provider::wal::backing_store::{BackingSnapshot, ScanVisitor, StoreMeta},
     };
 
     const TEST_LOG_ID: [u8; 16] = *b"wal-coord-test01";
@@ -1919,7 +1921,7 @@ mod tests {
         let mut recovered_dirty = Vec::new();
         let (wal_reopened, report) = Wal::open(&wal_dir, wal_cfg, TEST_LOG_ID, 3, |v, payload| {
             replayed_versions.push(v);
-            let commit = crate::provider::wal_codec::decode_wal_commit(payload)?;
+            let commit = crate::provider::wal::codec::decode_wal_commit(payload)?;
             let keys = commit
                 .ops
                 .into_iter()

@@ -4253,6 +4253,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "moor-alvar"
+version = "2.1.0-dev"
+dependencies = [
+ "ahash",
+ "byteview",
+ "crc32fast",
+ "libc",
+ "parking_lot",
+ "rand 0.10.4",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "moor-builtin-docs-macro"
 version = "2.1.0-dev"
 dependencies = [
@@ -4387,14 +4402,13 @@ dependencies = [
  "ahash",
  "arc-swap",
  "byteview",
- "crc32fast",
  "eyre",
  "fast-telemetry",
  "fjall",
  "flume",
  "imbl",
- "libc",
  "micromeasure",
+ "moor-alvar",
  "moor-common",
  "moor-edn",
  "moor-schema",

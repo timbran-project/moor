@@ -11,7 +11,7 @@
 // You should have received a copy of the GNU Affero General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//! Store-neutral backing store trait behind the WAL, plus the chunked `redb` implementation.
+//! Chunked `redb` backing store implementation behind `moor-wal`.
 //!
 //! Values larger than [`BLOB_INLINE_THRESHOLD`] are stored out-of-line in fixed-size
 //! [`BLOB_CHUNK_SIZE`] chunks (60 KiB, fitting cleanly inside a 64 KiB `redb` page with key
@@ -37,8 +37,11 @@ use crate::{
     DatabaseOpenError, DatabaseRelation, RedbConfig,
     engine::moor_db::SEQUENCE_COUNT,
     provider::{
-        fjall_format::{CURRENT_DB_VERSION, VERSION_KEY},
-        kv_store::REDB_FILE_NAME,
+        CURRENT_DB_VERSION, VERSION_KEY,
+        wal::backing_store::{
+            BackingApplyTx, BackingSnapshot, BackingStore, ScanVisitor, StoreMeta,
+            decode_sequences, encode_sequences,
+        },
     },
 };
 
@@ -68,77 +71,6 @@ const META_KEY_SEQUENCES: &[u8] = b"sequences";
 #[inline]
 const fn rel_table(name: &'static str) -> TableDefinition<'static, &'static [u8], &'static [u8]> {
     TableDefinition::new(name)
-}
-
-/// Persistent metadata stored atomically alongside the last durable apply.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct StoreMeta {
-    pub format_version: Version,
-    pub log_id: [u8; 16],
-    pub applied_version: u64,
-    pub sequences: [i64; SEQUENCE_COUNT],
-}
-
-/// Callback invoked for each `(key, value)` pair during a backing-store relation scan.
-pub type ScanVisitor<'a> = &'a mut dyn FnMut(&[u8], &[u8]) -> Result<(), String>;
-
-/// Callback invoked for each `(relation, key, value)` tuple during a single-pass full scan.
-pub type ScanAllVisitor<'a> =
-    &'a mut dyn FnMut(DatabaseRelation, &[u8], &[u8]) -> Result<(), String>;
-
-/// Store-neutral interface for a persistent store updated lazily behind a WAL.
-///
-/// Designed so `redb`, SQLite, PostgreSQL, or immutable run files can fill the same slot.
-pub trait BackingStore: Send + Sync + 'static {
-    type ApplyTx<'a>: BackingApplyTx
-    where
-        Self: 'a;
-    type Snapshot: BackingSnapshot;
-
-    fn metadata(&self) -> Result<StoreMeta, String>;
-
-    fn scan_relation(
-        &self,
-        relation: DatabaseRelation,
-        visit: ScanVisitor<'_>,
-    ) -> Result<(), String>;
-
-    /// Scan all relations in a single pass. Defaults to scanning each relation independently.
-    fn scan_all(&self, visit: ScanAllVisitor<'_>) -> Result<(), String> {
-        for &relation in DatabaseRelation::ALL {
-            self.scan_relation(relation, &mut |k, v| visit(relation, k, v))?;
-        }
-        Ok(())
-    }
-
-    fn get(&self, relation: DatabaseRelation, key: &[u8]) -> Result<Option<ByteView>, String>;
-
-    fn snapshot(&self) -> Result<Self::Snapshot, String>;
-
-    fn begin_apply(&self) -> Result<Self::ApplyTx<'_>, String>;
-
-    fn compact(&self) -> Result<(u64, u64), String>;
-
-    fn disk_bytes(&self) -> u64;
-}
-
-pub trait BackingApplyTx {
-    fn put(&mut self, relation: DatabaseRelation, key: &[u8], value: &[u8]) -> Result<(), String>;
-    fn delete(&mut self, relation: DatabaseRelation, key: &[u8]) -> Result<(), String>;
-    fn commit_durable(
-        self,
-        applied_version: u64,
-        sequences: &[i64; SEQUENCE_COUNT],
-    ) -> Result<(), String>;
-}
-
-pub trait BackingSnapshot: Send + Sync + 'static {
-    fn get(&self, relation: DatabaseRelation, key: &[u8]) -> Result<Option<ByteView>, String>;
-    fn scan_relation(
-        &self,
-        relation: DatabaseRelation,
-        visit: ScanVisitor<'_>,
-    ) -> Result<(), String>;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -175,29 +107,6 @@ fn blob_chunk_key(blob_id: u64, chunk_idx: u32) -> [u8; 12] {
     key[0..8].copy_from_slice(&blob_id.to_be_bytes());
     key[8..12].copy_from_slice(&chunk_idx.to_be_bytes());
     key
-}
-
-fn encode_sequences(sequences: &[i64; SEQUENCE_COUNT]) -> [u8; SEQUENCE_COUNT * 8] {
-    let mut out = [0u8; SEQUENCE_COUNT * 8];
-    for (i, &val) in sequences.iter().enumerate() {
-        out[i * 8..(i + 1) * 8].copy_from_slice(&val.to_le_bytes());
-    }
-    out
-}
-
-fn decode_sequences(bytes: &[u8]) -> Result<[i64; SEQUENCE_COUNT], String> {
-    if bytes.len() != SEQUENCE_COUNT * 8 {
-        return Err(format!(
-            "invalid sequences length: expected {}, got {}",
-            SEQUENCE_COUNT * 8,
-            bytes.len()
-        ));
-    }
-    let mut out = [-1i64; SEQUENCE_COUNT];
-    for (i, slot) in out.iter_mut().enumerate() {
-        *slot = i64::from_le_bytes(bytes[i * 8..(i + 1) * 8].try_into().unwrap());
-    }
-    Ok(out)
 }
 
 fn read_value_with_blobs<T: ReadableTable<&'static [u8], &'static [u8]>>(
@@ -266,31 +175,6 @@ impl RedbBackingStore {
     /// Open or create `<dir>/world.wal.redb`, returning `(store, fresh)`.
     pub fn open(dir: &Path, redb_cfg: &RedbConfig) -> Result<(Self, bool), DatabaseOpenError> {
         let dir_buf = dir.to_path_buf();
-        if dir
-            .join(crate::provider::segment_store::SEGMENTS_DIR_NAME)
-            .exists()
-        {
-            return Err(DatabaseOpenError::Format {
-                path: dir_buf,
-                detail: "database directory contains an alvar database, but backend is configured as wal-redb"
-                    .to_string(),
-            });
-        }
-        if dir.join(REDB_FILE_NAME).exists() {
-            return Err(DatabaseOpenError::Format {
-                path: dir_buf,
-                detail: format!(
-                    "database directory contains a direct redb file ({REDB_FILE_NAME}), but backend is configured as wal-redb"
-                ),
-            });
-        }
-        if dir.join("version").exists() || dir.join("keyspaces").exists() {
-            return Err(DatabaseOpenError::Format {
-                path: dir_buf,
-                detail: "database directory contains a Fjall database, but backend is configured as wal-redb"
-                    .to_string(),
-            });
-        }
 
         std::fs::create_dir_all(dir).map_err(|e| DatabaseOpenError::Open {
             path: dir_buf.clone(),
