@@ -25,6 +25,7 @@ members = [
     "crates/textdump",
     "crates/var",
     "crates/vm",
+    "crates/wal",
     "crates/web-host",
     "crates/zmq-client",
     "tools/moor-emh",
@@ -40,6 +41,7 @@ default-members = [
     "crates/kernel",
     "crates/objdef",
     "crates/db",
+    "crates/wal",
     "crates/textdump",
     "crates/runtime-api",
     "crates/zmq-client",
@@ -218,6 +220,7 @@ tracing-subscriber = "0.3"
 # Utilities & Helpers
 bytes = "1.10"
 byteview = "0.10"
+crc32fast = "1.5"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 hostname = "0.4"
 micromeasure = "0.16"

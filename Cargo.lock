@@ -4793,6 +4793,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "moor-wal"
+version = "2.1.0-dev"
+dependencies = [
+ "crc32fast",
+ "libc",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "moor-web-host"
 version = "2.1.0-dev"
 dependencies = [
