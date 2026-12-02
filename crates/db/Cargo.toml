@@ -58,6 +58,7 @@ serde.workspace = true
 
 # Database & Persistence
 fjall.workspace = true
+redb.workspace = true
 
 # Async Runtime & Concurrency
 arc-swap.workspace = true

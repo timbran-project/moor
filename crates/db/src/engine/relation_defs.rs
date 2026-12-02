@@ -428,29 +428,20 @@ macro_rules! define_relations {
                 /// defined relation, and seeds them by scanning for existing data.
                 ///
                 /// # Parameters
-                /// - `keyspace`: The fjall database to create keyspaces in
-                /// - `config`: Database configuration containing keyspace options
+                /// - `keyspace`: The backing key-value database to open relation partitions in
+                /// - `config`: Database configuration containing per-table options
                 fn init(
-                    keyspace: &fjall::Database,
+                    keyspace: &crate::provider::kv_store::KvDatabase,
                     config: &DatabaseConfig,
                     db_path: &std::path::Path,
                 ) -> Result<Self, crate::DatabaseOpenError> {
                     $(
-                        // Create keyspace using field name as keyspace name
-                        let [<$field _partition>] = keyspace
-                            .keyspace(
-                                stringify!($field),
-                                || config
-                                    .$field
-                                    .clone()
-                                    .unwrap_or_default()
-                                    .keyspace_options(),
-                            )
-                            .map_err(|e| crate::DatabaseOpenError::Keyspace {
-                                path: db_path.to_path_buf(),
-                                keyspace: stringify!($field),
-                                detail: e.to_string(),
-                            })?;
+                        // Create or open partition using field name as partition name
+                        let [<$field _partition>] = keyspace.open_partition(
+                            stringify!($field),
+                            config.$field.as_ref(),
+                            db_path,
+                        )?;
 
                         // Create the provider for this relation keyspace.
                         let [<$field _provider>] = <define_relations!(@provider_type $provider, $domain, $codomain)>::new(
@@ -520,6 +511,7 @@ macro_rules! define_relations {
 
                 fn compact_relations(
                     &self,
+                    keyspace: &crate::provider::kv_store::KvDatabase,
                     relations: &[DatabaseRelation],
                 ) -> Vec<crate::RelationCompactionResult> {
                     relations
@@ -528,7 +520,7 @@ macro_rules! define_relations {
                         .map(|relation| match relation {
                             $(
                                 DatabaseRelation::[<$field:camel>] =>
-                                    crate::provider::fjall_maintenance::major_compact(
+                                    keyspace.compact_partition(
                                         relation,
                                         self.$field.provider().partition(),
                                     ),

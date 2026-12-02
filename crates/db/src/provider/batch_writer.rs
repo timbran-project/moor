@@ -21,19 +21,20 @@
 mod persistence;
 mod workers;
 
-use persistence::PreparedPersistence;
+use persistence::{PreparedPersistence, RedbGroupBuilder};
 use workers::{WorkerGroup, Workers};
 
 use std::{
     collections::BTreeMap,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use ahash::AHashMap;
+use byteview::ByteView;
 use flume::{Receiver, Sender};
 use moor_common::threading::spawn_efficient;
 use moor_var::{Obj, Var};
@@ -43,11 +44,14 @@ use uuid::Uuid;
 
 use crate::{
     DEFAULT_COMMIT_QUEUE_TIMEOUT, DEFAULT_COMMIT_QUEUE_WARN, PropertyKey, db_counters,
-    provider::property_value_store::{
-        PROPERTY_RECORD_KEY_BYTES, PreparedPropertyValueMutation, PreparedPropertyValueOp,
-        PropertyValueChain, PropertyValueChainLimits, encode_full_record,
-        encode_list_append_record, encode_property_value_record_key,
-        property_value_record_payload_bytes,
+    provider::{
+        kv_store::{KvDatabase, KvPartition},
+        property_value_store::{
+            PROPERTY_RECORD_KEY_BYTES, PreparedPropertyValueMutation, PreparedPropertyValueOp,
+            PropertyValueChain, PropertyValueChainLimits, encode_full_record,
+            encode_list_append_record, encode_property_value_record_key,
+            property_value_record_payload_bytes,
+        },
     },
     tx::{Error, Timestamp},
 };
@@ -56,10 +60,10 @@ use moor_common::model::{WorldStateCountOp, WorldStateTimerOp};
 #[cfg(test)]
 use crate::provider::property_value_store::PROPERTY_VALUE_CHAIN_LIMITS;
 
-/// A single operation to be written to fjall.
+/// A single operation to be written to the backing key-value store.
 pub struct BatchOp {
-    /// The fjall partition (keyspace) to write to
-    pub partition: fjall::Keyspace,
+    /// The partition (keyspace/table) to write to
+    pub(crate) partition: KvPartition,
     /// The operation type
     pub op_type: BatchOpType,
     /// Logical source of the operation for slow-write diagnostics.
@@ -93,11 +97,11 @@ impl std::fmt::Display for BatchOpSource {
 
 pub enum BatchOpType {
     Insert {
-        key: fjall::Slice,
+        key: ByteView,
         value: Box<dyn BatchValue>,
     },
     Delete {
-        key: fjall::Slice,
+        key: ByteView,
     },
     PropertyValue(PreparedPropertyValueOp),
 }
@@ -125,17 +129,17 @@ pub trait BatchValue: Send {
         self: Box<Self>,
         timestamp: Timestamp,
         encoder: &mut BatchEncoder,
-    ) -> Result<fjall::Slice, Error>;
+    ) -> Result<ByteView, Error>;
 }
 
-struct EncodedBatchValue(fjall::Slice);
+struct EncodedBatchValue(ByteView);
 
 impl BatchValue for EncodedBatchValue {
     fn encode(
         self: Box<Self>,
         _timestamp: Timestamp,
         _encoder: &mut BatchEncoder,
-    ) -> Result<fjall::Slice, Error> {
+    ) -> Result<ByteView, Error> {
         Ok(self.0)
     }
 }
@@ -149,18 +153,13 @@ pub struct CommitBatch {
 }
 
 struct EncodedBatchOp {
-    partition: fjall::Keyspace,
+    partition: KvPartition,
     op_type: EncodedBatchOpType,
 }
 
 enum EncodedBatchOpType {
-    Insert {
-        key: fjall::Slice,
-        value: fjall::Slice,
-    },
-    Delete {
-        key: fjall::Slice,
-    },
+    Insert { key: ByteView, value: ByteView },
+    Delete { key: ByteView },
     PropertyValue(EncodedPropertyValueOp),
 }
 
@@ -171,10 +170,10 @@ struct EncodedPropertyValueOp {
 
 enum EncodedPropertyValueMutation {
     Replace {
-        record: fjall::Slice,
+        record: ByteView,
     },
     AppendList {
-        record: fjall::Slice,
+        record: ByteView,
         payload_bytes: usize,
         final_value: Var,
     },
@@ -207,9 +206,58 @@ struct EncodedCommitBatch {
     encoding: EncodingStats,
 }
 
+#[derive(Default)]
+struct BacklogTracker {
+    pending_commits: AtomicUsize,
+    pending_bytes: AtomicU64,
+}
+
+impl BacklogTracker {
+    fn acquire(self: &Arc<Self>) -> PendingTicket {
+        self.pending_commits.fetch_add(1, Ordering::Relaxed);
+        PendingTicket {
+            tracker: Arc::clone(self),
+            encoded_bytes: 0,
+        }
+    }
+
+    fn snapshot(&self) -> (usize, u64) {
+        (
+            self.pending_commits.load(Ordering::Relaxed),
+            self.pending_bytes.load(Ordering::Relaxed),
+        )
+    }
+}
+
+struct PendingTicket {
+    tracker: Arc<BacklogTracker>,
+    encoded_bytes: u64,
+}
+
+impl PendingTicket {
+    fn record_encoded_bytes(&mut self, bytes: u64) {
+        self.encoded_bytes = self.encoded_bytes.saturating_add(bytes);
+        self.tracker
+            .pending_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+impl Drop for PendingTicket {
+    fn drop(&mut self) {
+        self.tracker.pending_commits.fetch_sub(1, Ordering::Relaxed);
+        if self.encoded_bytes > 0 {
+            self.tracker
+                .pending_bytes
+                .fetch_sub(self.encoded_bytes, Ordering::Relaxed);
+        }
+    }
+}
+
 struct EncodedBatchResult {
     version: u64,
     result: Result<EncodedCommitBatch, String>,
+    ticket: Option<PendingTicket>,
 }
 
 impl CommitBatch {
@@ -222,10 +270,10 @@ impl CommitBatch {
         }
     }
 
-    pub fn insert(
+    pub(crate) fn insert(
         &mut self,
-        partition: fjall::Keyspace,
-        key: impl Into<fjall::Slice>,
+        partition: KvPartition,
+        key: impl Into<ByteView>,
         value: Box<dyn BatchValue>,
     ) {
         self.operations.push(BatchOp {
@@ -238,11 +286,11 @@ impl CommitBatch {
         });
     }
 
-    pub fn insert_encoded(
+    pub(crate) fn insert_encoded(
         &mut self,
-        partition: fjall::Keyspace,
-        key: impl Into<fjall::Slice>,
-        value: impl Into<fjall::Slice>,
+        partition: KvPartition,
+        key: impl Into<ByteView>,
+        value: impl Into<ByteView>,
     ) {
         self.insert(partition, key, Box::new(EncodedBatchValue(value.into())));
     }
@@ -256,14 +304,21 @@ impl CommitBatch {
     }
 }
 
+type CompactResult = Result<(u64, u64), String>;
+
 /// Message sent to the writer thread.
 enum WriterMsg {
     /// Persist one complete published transaction.
     Commit(EncodedBatchResult),
-    /// Confirm that Fjall has committed through this publication version.
+    /// Confirm that storage has committed through this publication version.
     Barrier {
         through_version: u64,
         reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// Compact the backing redb file after committing through this version.
+    Compact {
+        through_version: u64,
+        reply: oneshot::Sender<CompactResult>,
     },
 }
 
@@ -271,6 +326,7 @@ enum EncoderMsg {
     Commit {
         batch: CommitBatch,
         admission: CommitAdmission,
+        ticket: PendingTicket,
     },
     Stop,
 }
@@ -285,7 +341,7 @@ enum RollupMsg {
 }
 
 struct RollupResult {
-    record: fjall::Slice,
+    record: ByteView,
     elapsed: Duration,
 }
 
@@ -314,6 +370,8 @@ const RECEIVE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const ENCODE_QUEUE_CAPACITY: usize = 1000;
 const WRITER_QUEUE_CAPACITY: usize = 64;
 const MAX_ENCODER_THREADS: usize = 8;
+/// Maximum number of non-durable redb commit groups before promoting a commit to immediate sync.
+const MAX_UNSYNCED_REDB_GROUPS: usize = 64;
 
 #[derive(Clone, Copy, Debug)]
 struct CommitAdmissionPolicy {
@@ -560,12 +618,16 @@ impl CommitAdmissionGate {
 }
 
 struct WriterState {
-    waiting_batches: BTreeMap<u64, Result<EncodedCommitBatch, String>>,
+    waiting_batches: BTreeMap<u64, (Result<EncodedCommitBatch, String>, Option<PendingTicket>)>,
     barrier_waiters: Vec<(u64, oneshot::Sender<Result<(), String>>)>,
+    compact_waiters: Vec<(u64, oneshot::Sender<CompactResult>)>,
     next_version: u64,
     property_value_chains: AHashMap<PropertyKey, PropertyValueChain>,
     property_value_limits: PropertyValueChainLimits,
     next_property_value_record_version: u64,
+    has_unsynced_redb_writes: bool,
+    unsynced_redb_groups: usize,
+    last_redb_sync: Instant,
 }
 
 struct WriterInit {
@@ -587,17 +649,24 @@ impl WriterState {
         Self {
             waiting_batches: BTreeMap::new(),
             barrier_waiters: Vec::new(),
+            compact_waiters: Vec::new(),
             next_version: 1,
             property_value_chains,
             property_value_limits,
             next_property_value_record_version,
+            has_unsynced_redb_writes: false,
+            unsynced_redb_groups: 0,
+            last_redb_sync: Instant::now(),
         }
     }
 
     fn add_batch(&mut self, batch: EncodedBatchResult) -> Result<(), String> {
         let version = batch.version;
         if version < self.next_version
-            || self.waiting_batches.insert(version, batch.result).is_some()
+            || self
+                .waiting_batches
+                .insert(version, (batch.result, batch.ticket))
+                .is_some()
         {
             return Err(format!("duplicate persistence batch for version {version}"));
         }
@@ -605,11 +674,12 @@ impl WriterState {
     }
 }
 
-/// Background writer that commits published transactions to Fjall in version order.
+/// Background writer that commits published transactions to storage in version order.
 pub struct BatchWriter {
     sender: Sender<WriterMsg>,
     encoder_sender: Sender<EncoderMsg>,
     completed_version: Arc<AtomicU64>,
+    backlog: Arc<BacklogTracker>,
     admission: Arc<CommitAdmissionGate>,
     workers: Workers,
 }
@@ -621,12 +691,12 @@ const ENCODE_WARNING_DURATION: Duration = Duration::from_secs(1);
 
 impl BatchWriter {
     #[cfg(test)]
-    pub fn new(db: fjall::Database) -> Self {
+    pub(crate) fn new(db: KvDatabase) -> Self {
         Self::with_property_value_state(db, AHashMap::new(), PROPERTY_VALUE_CHAIN_LIMITS)
     }
 
     pub(crate) fn with_property_value_state(
-        db: fjall::Database,
+        db: KvDatabase,
         property_value_chains: AHashMap<PropertyKey, PropertyValueChain>,
         property_value_limits: PropertyValueChainLimits,
     ) -> Self {
@@ -693,6 +763,7 @@ impl BatchWriter {
             sender,
             encoder_sender,
             completed_version,
+            backlog: Arc::new(BacklogTracker::default()),
             admission,
             workers: Workers::new(workers),
         }
@@ -713,12 +784,21 @@ impl BatchWriter {
             let msg = receiver
                 .recv()
                 .map_err(|_| "batch encoder channel disconnected".to_string())?;
-            let EncoderMsg::Commit { batch, admission } = msg else {
+            let EncoderMsg::Commit {
+                batch,
+                admission,
+                mut ticket,
+            } = msg
+            else {
                 return Ok(());
             };
             drop(admission);
 
-            let encoded = Self::encode_batch(batch, &mut encoder);
+            let mut encoded = Self::encode_batch(batch, &mut encoder);
+            if let Ok(ref ok_batch) = encoded.result {
+                ticket.record_encoded_bytes(ok_batch.encoding.encoded_bytes as u64);
+            }
+            encoded.ticket = Some(ticket);
             sender
                 .send(WriterMsg::Commit(encoded))
                 .map_err(|_| "batch writer channel disconnected".to_string())?;
@@ -752,7 +832,7 @@ impl BatchWriter {
     }
 
     fn writer_loop(
-        db: fjall::Database,
+        db: KvDatabase,
         receiver: Receiver<WriterMsg>,
         kill_switch: Arc<AtomicBool>,
         completed_version: Arc<AtomicU64>,
@@ -768,7 +848,7 @@ impl BatchWriter {
     }
 
     fn run_writer(
-        db: fjall::Database,
+        db: KvDatabase,
         receiver: Receiver<WriterMsg>,
         kill_switch: Arc<AtomicBool>,
         completed_version: Arc<AtomicU64>,
@@ -785,6 +865,7 @@ impl BatchWriter {
             if kill_switch.load(Ordering::Relaxed) {
                 while let Ok(msg) = receiver.try_recv() {
                     Self::handle_message(
+                        &db,
                         msg,
                         &mut state,
                         completed_version.load(Ordering::Acquire),
@@ -793,6 +874,7 @@ impl BatchWriter {
                 }
 
                 if !state.waiting_batches.is_empty() {
+                    let _ = Self::flush_redb_if_unsynced(&db, &mut state);
                     let error = format!(
                         "batch writer stopped with a gap before version {}",
                         state.next_version
@@ -801,21 +883,62 @@ impl BatchWriter {
                     return Err(error);
                 }
 
-                Self::reply_ready_barriers(&mut state, completed_version.load(Ordering::Acquire));
+                if let Err(error) = Self::flush_redb_if_unsynced(&db, &mut state) {
+                    Self::fail_waiters(&mut state, &error);
+                    return Err(error);
+                }
+
+                let done = completed_version.load(Ordering::Acquire);
+                if let Err(error) = Self::reply_ready_barriers(&db, &mut state, done) {
+                    Self::fail_waiters(&mut state, &error);
+                    return Err(error);
+                }
+                Self::reply_ready_compactions(&db, &mut state, done);
                 return Ok(());
             }
 
             match receiver.recv_timeout(RECEIVE_POLL_INTERVAL) {
                 Ok(msg) => {
                     Self::handle_message(
+                        &db,
                         msg,
                         &mut state,
                         completed_version.load(Ordering::Acquire),
                     )?;
+                    // For redb, drain additional already-queued messages before committing so
+                    // consecutive commits can be grouped into a single write transaction.
+                    if let KvDatabase::Redb(redb_db) = &db {
+                        let max_drain = redb_db.max_group_commits().saturating_sub(1);
+                        for _ in 0..max_drain {
+                            let Ok(more) = receiver.try_recv() else {
+                                break;
+                            };
+                            let stop_drain = matches!(more, WriterMsg::Compact { .. });
+                            Self::handle_message(
+                                &db,
+                                more,
+                                &mut state,
+                                completed_version.load(Ordering::Acquire),
+                            )?;
+                            if stop_drain {
+                                break;
+                            }
+                        }
+                    }
                     Self::persist_ready(&db, &mut state, &completed_version, &rollup_encoder)?;
                 }
-                Err(flume::RecvTimeoutError::Timeout) => {}
+                Err(flume::RecvTimeoutError::Timeout) => {
+                    if let KvDatabase::Redb(redb_db) = &db
+                        && state.has_unsynced_redb_writes
+                        && state.last_redb_sync.elapsed() >= redb_db.sync_interval()
+                        && let Err(error) = Self::flush_redb_if_unsynced(&db, &mut state)
+                    {
+                        Self::fail_waiters(&mut state, &error);
+                        return Err(error);
+                    }
+                }
                 Err(flume::RecvTimeoutError::Disconnected) => {
+                    let _ = Self::flush_redb_if_unsynced(&db, &mut state);
                     let error = "batch writer channel disconnected".to_string();
                     Self::fail_waiters(&mut state, &error);
                     return Err(error);
@@ -825,20 +948,44 @@ impl BatchWriter {
     }
 
     fn handle_message(
+        db: &KvDatabase,
         msg: WriterMsg,
         state: &mut WriterState,
         completed_version: u64,
     ) -> Result<(), String> {
         match msg {
-            WriterMsg::Commit(batch) => state.add_batch(batch),
+            WriterMsg::Commit(batch) => {
+                if let Err(error) = state.add_batch(batch) {
+                    let _ = Self::flush_redb_if_unsynced(db, state);
+                    Self::fail_waiters(state, &error);
+                    return Err(error);
+                }
+                Ok(())
+            }
             WriterMsg::Barrier {
                 through_version,
                 reply,
             } => {
                 if through_version <= completed_version {
+                    if let Err(error) = Self::flush_redb_if_unsynced(db, state) {
+                        reply.send(Err(error.clone())).ok();
+                        Self::fail_waiters(state, &error);
+                        return Err(error);
+                    }
                     reply.send(Ok(())).ok();
                 } else {
                     state.barrier_waiters.push((through_version, reply));
+                }
+                Ok(())
+            }
+            WriterMsg::Compact {
+                through_version,
+                reply,
+            } => {
+                if through_version <= completed_version {
+                    reply.send(Self::run_redb_compaction(db, state)).ok();
+                } else {
+                    state.compact_waiters.push((through_version, reply));
                 }
                 Ok(())
             }
@@ -846,28 +993,98 @@ impl BatchWriter {
     }
 
     fn persist_ready(
-        db: &fjall::Database,
+        db: &KvDatabase,
         state: &mut WriterState,
         completed_version: &AtomicU64,
         rollup_encoder: &RollupEncoder,
     ) -> Result<(), String> {
-        while let Some(batch) = state.waiting_batches.remove(&state.next_version) {
-            let batch = match batch {
-                Ok(batch) => batch,
-                Err(error) => {
-                    Self::fail_waiters(state, &error);
-                    return Err(error);
+        match db {
+            KvDatabase::Fjall(fjall_db) => {
+                while let Some((batch, _ticket)) = state.waiting_batches.remove(&state.next_version)
+                {
+                    let batch = match batch {
+                        Ok(batch) => batch,
+                        Err(error) => {
+                            Self::fail_waiters(state, &error);
+                            return Err(error);
+                        }
+                    };
+                    let result =
+                        PreparedPersistence::prepare(fjall_db, db, batch, state, rollup_encoder)
+                            .and_then(PreparedPersistence::commit)
+                            .and_then(|persisted| persisted.complete(completed_version));
+                    if let Err(error) = result {
+                        Self::fail_waiters(state, &error);
+                        return Err(error);
+                    }
                 }
-            };
-            let result = PreparedPersistence::prepare(db, batch, state, rollup_encoder)
-                .and_then(PreparedPersistence::commit)
-                .map(|persisted| persisted.complete(completed_version));
-            if let Err(error) = result {
-                Self::fail_waiters(state, &error);
-                return Err(error);
+                Ok(())
+            }
+            KvDatabase::Redb(redb_db) => {
+                let max_group = redb_db.max_group_commits();
+                while state.waiting_batches.contains_key(&state.next_version) {
+                    let mut candidates = Vec::new();
+                    let mut tickets = Vec::new();
+                    let mut expected = state.next_version;
+                    while candidates.len() < max_group {
+                        let Some((batch, ticket)) = state.waiting_batches.remove(&expected) else {
+                            break;
+                        };
+                        candidates.push(batch);
+                        tickets.push(ticket);
+                        expected += 1;
+                    }
+
+                    let mut builder = RedbGroupBuilder::new(redb_db, db, state);
+                    let mut failed_error: Option<String> = None;
+
+                    for batch_result in candidates {
+                        match batch_result {
+                            Ok(batch) => {
+                                if let Err(error) = builder.try_push_batch(batch, rollup_encoder) {
+                                    failed_error = Some(error);
+                                    break;
+                                }
+                            }
+                            Err(error) => {
+                                failed_error = Some(error);
+                                break;
+                            }
+                        }
+                    }
+
+                    if let Some(error) = failed_error {
+                        if !builder.is_empty() {
+                            if let Err(prefix_error) = builder
+                                .commit(true)
+                                .and_then(|persisted| persisted.complete(completed_version))
+                            {
+                                Self::fail_waiters(state, &prefix_error);
+                                return Err(prefix_error);
+                            }
+                        } else {
+                            drop(builder);
+                            let _ = Self::flush_redb_if_unsynced(db, state);
+                        }
+                        drop(tickets);
+                        Self::fail_waiters(state, &error);
+                        return Err(error);
+                    }
+
+                    if let Err(error) = builder
+                        .commit(false)
+                        .and_then(|persisted| persisted.complete(completed_version))
+                    {
+                        let _ = Self::flush_redb_if_unsynced(db, state);
+                        drop(tickets);
+                        Self::fail_waiters(state, &error);
+                        return Err(error);
+                    }
+                    drop(tickets);
+                }
+                Ok(())
             }
         }
-        Ok(())
     }
 
     fn encode_batch(batch: CommitBatch, encoder: &mut BatchEncoder) -> EncodedBatchResult {
@@ -1003,23 +1220,83 @@ impl BatchWriter {
             })
         })();
 
-        EncodedBatchResult { version, result }
+        EncodedBatchResult {
+            version,
+            result,
+            ticket: None,
+        }
     }
 
-    fn reply_ready_barriers(state: &mut WriterState, completed_version: u64) {
+    fn flush_redb_if_unsynced(db: &KvDatabase, state: &mut WriterState) -> Result<(), String> {
+        if let KvDatabase::Redb(redb_db) = db
+            && state.has_unsynced_redb_writes
+        {
+            redb_db.flush_durable()?;
+            state.has_unsynced_redb_writes = false;
+            state.unsynced_redb_groups = 0;
+            state.last_redb_sync = Instant::now();
+        }
+        Ok(())
+    }
+
+    fn reply_ready_barriers(
+        db: &KvDatabase,
+        state: &mut WriterState,
+        completed_version: u64,
+    ) -> Result<(), String> {
         let mut pending = Vec::with_capacity(state.barrier_waiters.len());
+        let mut ready = Vec::new();
         for (version, reply) in state.barrier_waiters.drain(..) {
             if version <= completed_version {
-                reply.send(Ok(())).ok();
+                ready.push(reply);
             } else {
                 pending.push((version, reply));
             }
         }
         state.barrier_waiters = pending;
+        if !ready.is_empty() {
+            if let Err(error) = Self::flush_redb_if_unsynced(db, state) {
+                for reply in ready {
+                    reply.send(Err(error.clone())).ok();
+                }
+                return Err(error);
+            }
+            for reply in ready {
+                reply.send(Ok(())).ok();
+            }
+        }
+        Ok(())
+    }
+
+    fn run_redb_compaction(db: &KvDatabase, state: &mut WriterState) -> Result<(u64, u64), String> {
+        let KvDatabase::Redb(redb_db) = db else {
+            return Err("redb compaction requested on non-redb database".to_string());
+        };
+        Self::flush_redb_if_unsynced(db, state)?;
+        redb_db.compact()
+    }
+
+    fn reply_ready_compactions(db: &KvDatabase, state: &mut WriterState, completed_version: u64) {
+        let mut pending = Vec::with_capacity(state.compact_waiters.len());
+        let mut ready = Vec::new();
+        for (version, reply) in state.compact_waiters.drain(..) {
+            if version <= completed_version {
+                ready.push(reply);
+            } else {
+                pending.push((version, reply));
+            }
+        }
+        state.compact_waiters = pending;
+        for reply in ready {
+            reply.send(Self::run_redb_compaction(db, state)).ok();
+        }
     }
 
     fn fail_waiters(state: &mut WriterState, detail: &str) {
         for (_, reply) in state.barrier_waiters.drain(..) {
+            reply.send(Err(detail.to_string())).ok();
+        }
+        for (_, reply) in state.compact_waiters.drain(..) {
             reply.send(Err(detail.to_string())).ok();
         }
     }
@@ -1046,8 +1323,13 @@ impl BatchWriter {
     }
 
     pub fn write(&self, batch: CommitBatch, admission: CommitAdmission) -> Result<(), String> {
+        let ticket = self.backlog.acquire();
         self.encoder_sender
-            .try_send(EncoderMsg::Commit { batch, admission })
+            .try_send(EncoderMsg::Commit {
+                batch,
+                admission,
+                ticket,
+            })
             .map_err(|error| match error {
                 flume::TrySendError::Full(_) => {
                     "batch encoder queue full after admission was reserved".to_string()
@@ -1056,6 +1338,10 @@ impl BatchWriter {
                     "batch encoder channel disconnected".to_string()
                 }
             })
+    }
+
+    pub fn backlog_stats(&self) -> (usize, u64) {
+        self.backlog.snapshot()
     }
 
     pub fn completed_version(&self) -> u64 {
@@ -1078,6 +1364,18 @@ impl BatchWriter {
         })?
     }
 
+    pub(crate) fn compact_redb(&self, through_version: u64) -> Result<(u64, u64), String> {
+        let (reply, receiver) = oneshot::channel();
+        self.sender
+            .send(WriterMsg::Compact {
+                through_version,
+                reply,
+            })
+            .map_err(|_| "batch writer channel disconnected".to_string())?;
+        receiver.recv().map_err(|error| {
+            format!("failed waiting for redb compaction through version {through_version}: {error}")
+        })?
+    }
     pub fn stop(&self) -> Result<(), String> {
         self.workers.stop()
     }
@@ -1092,15 +1390,15 @@ mod tests {
     use fjall::KeyspaceCreateOptions;
     use moor_var::{List, v_int, v_list};
 
-    fn test_database() -> (tempfile::TempDir, fjall::Database) {
+    fn test_database() -> (tempfile::TempDir, KvDatabase, fjall::Database) {
         let tempdir = tempfile::tempdir().unwrap();
         let database = fjall::Database::builder(tempdir.path()).open().unwrap();
-        (tempdir, database)
+        (tempdir, KvDatabase::Fjall(database.clone()), database)
     }
 
     fn encoded_batch(
         version: u64,
-        partition: &fjall::Keyspace,
+        partition: &KvPartition,
         key: &[u8],
         value: &[u8],
     ) -> CommitBatch {
@@ -1212,7 +1510,7 @@ mod tests {
 
     fn property_batch(
         version: u64,
-        partition: &fjall::Keyspace,
+        partition: &KvPartition,
         property: &PropertyKey,
         mutation: PreparedPropertyValueMutation,
     ) -> CommitBatch {
@@ -1236,10 +1534,12 @@ mod tests {
 
     #[test]
     fn persistence_barrier_waits_for_transaction() {
-        let (_tempdir, database) = test_database();
-        let partition = database
-            .keyspace("values", KeyspaceCreateOptions::default)
-            .unwrap();
+        let (_tempdir, database, fjall_db) = test_database();
+        let partition = KvPartition::Fjall(
+            fjall_db
+                .keyspace("values", KeyspaceCreateOptions::default)
+                .unwrap(),
+        );
         let writer = BatchWriter::new(database);
 
         write(&writer, encoded_batch(1, &partition, b"key", b"value")).unwrap();
@@ -1254,10 +1554,12 @@ mod tests {
 
     #[test]
     fn publication_versions_are_persisted_in_order() {
-        let (_tempdir, database) = test_database();
-        let partition = database
-            .keyspace("values", KeyspaceCreateOptions::default)
-            .unwrap();
+        let (_tempdir, database, fjall_db) = test_database();
+        let partition = KvPartition::Fjall(
+            fjall_db
+                .keyspace("values", KeyspaceCreateOptions::default)
+                .unwrap(),
+        );
         let writer = BatchWriter::new(database);
 
         write(&writer, encoded_batch(2, &partition, b"key", b"newer")).unwrap();
@@ -1274,10 +1576,12 @@ mod tests {
 
     #[test]
     fn missing_version_fails_shutdown_without_completing_waiters() {
-        let (_tempdir, database) = test_database();
-        let partition = database
-            .keyspace("values", KeyspaceCreateOptions::default)
-            .unwrap();
+        let (_tempdir, database, fjall_db) = test_database();
+        let partition = KvPartition::Fjall(
+            fjall_db
+                .keyspace("values", KeyspaceCreateOptions::default)
+                .unwrap(),
+        );
         let writer = BatchWriter::new(database);
         write(&writer, encoded_batch(2, &partition, b"key", b"later")).unwrap();
         let (reply, receiver) = oneshot::channel();
@@ -1302,10 +1606,12 @@ mod tests {
 
     #[test]
     fn duplicate_batches_are_rejected_before_and_after_persistence() {
-        let (_tempdir, database) = test_database();
-        let partition = database
-            .keyspace("values", KeyspaceCreateOptions::default)
-            .unwrap();
+        let (_tempdir, database, fjall_db) = test_database();
+        let partition = KvPartition::Fjall(
+            fjall_db
+                .keyspace("values", KeyspaceCreateOptions::default)
+                .unwrap(),
+        );
         let mut state = WriterState::new(AHashMap::new(), PROPERTY_VALUE_CHAIN_LIMITS);
         let mut encoder = BatchEncoder::new();
         let batch = || encoded_batch(2, &partition, b"key", b"value");
@@ -1343,10 +1649,12 @@ mod tests {
 
     #[test]
     fn drop_drains_pending_writes_and_stop_is_repeatable() {
-        let (_tempdir, database) = test_database();
-        let partition = database
-            .keyspace("values", KeyspaceCreateOptions::default)
-            .unwrap();
+        let (_tempdir, database, fjall_db) = test_database();
+        let partition = KvPartition::Fjall(
+            fjall_db
+                .keyspace("values", KeyspaceCreateOptions::default)
+                .unwrap(),
+        );
         {
             let writer = BatchWriter::new(database.clone());
             for version in (1..=32).rev() {
@@ -1371,18 +1679,20 @@ mod tests {
 
     #[test]
     fn separate_transactions_use_separate_fjall_batches() {
-        let (_tempdir, database) = test_database();
-        let partition = database
-            .keyspace("values", KeyspaceCreateOptions::default)
-            .unwrap();
-        let writer = BatchWriter::new(database.clone());
-        let initial_seqno = database.visible_seqno();
+        let (_tempdir, database, fjall_db) = test_database();
+        let partition = KvPartition::Fjall(
+            fjall_db
+                .keyspace("values", KeyspaceCreateOptions::default)
+                .unwrap(),
+        );
+        let writer = BatchWriter::new(database);
+        let initial_seqno = fjall_db.visible_seqno();
 
         write(&writer, encoded_batch(1, &partition, b"key", b"first")).unwrap();
         write(&writer, encoded_batch(2, &partition, b"key", b"second")).unwrap();
         writer.wait_for_version(2).unwrap();
 
-        assert_eq!(database.visible_seqno(), initial_seqno + 2);
+        assert_eq!(fjall_db.visible_seqno(), initial_seqno + 2);
         assert_eq!(
             partition.get(b"key").unwrap().as_deref(),
             Some(&b"second"[..])
@@ -1391,14 +1701,18 @@ mod tests {
 
     #[test]
     fn one_batch_updates_multiple_relations_before_barrier() {
-        let (_tempdir, database) = test_database();
-        let first = database
-            .keyspace("first", KeyspaceCreateOptions::default)
-            .unwrap();
-        let second = database
-            .keyspace("second", KeyspaceCreateOptions::default)
-            .unwrap();
-        let writer = BatchWriter::new(database.clone());
+        let (_tempdir, database, fjall_db) = test_database();
+        let first = KvPartition::Fjall(
+            fjall_db
+                .keyspace("first", KeyspaceCreateOptions::default)
+                .unwrap(),
+        );
+        let second = KvPartition::Fjall(
+            fjall_db
+                .keyspace("second", KeyspaceCreateOptions::default)
+                .unwrap(),
+        );
+        let writer = BatchWriter::new(database);
         let mut batch = CommitBatch::with_capacity(1, Timestamp(1), 2);
         batch.insert_encoded(first.clone(), b"key".to_vec(), b"first".to_vec());
         batch.insert_encoded(second.clone(), b"key".to_vec(), b"second".to_vec());
@@ -1412,10 +1726,12 @@ mod tests {
 
     #[test]
     fn property_appends_roll_up_in_publication_order() {
-        let (_tempdir, database) = test_database();
-        let partition = database
-            .keyspace("object_propvalues", KeyspaceCreateOptions::default)
-            .unwrap();
+        let (_tempdir, database, fjall_db) = test_database();
+        let partition = KvPartition::Fjall(
+            fjall_db
+                .keyspace("object_propvalues", KeyspaceCreateOptions::default)
+                .unwrap(),
+        );
         let limits = PropertyValueChainLimits::new(2, usize::MAX);
         let writer = BatchWriter::with_property_value_state(database, AHashMap::new(), limits);
         let property = PropertyKey::new(&Obj::mk_id(42), Uuid::from_u128(7));
@@ -1448,11 +1764,11 @@ mod tests {
 
         writer.wait_for_version(2).unwrap();
         let full_record = partition
-            .get(encode_property_value_record_key(&property, 1))
+            .get(&encode_property_value_record_key(&property, 1))
             .unwrap()
             .expect("complete record");
         let append_record = partition
-            .get(encode_property_value_record_key(&property, 2))
+            .get(&encode_property_value_record_key(&property, 2))
             .unwrap()
             .expect("append record");
         let mut reconstructor = PropertyValueReconstructor::new(limits);
@@ -1463,7 +1779,7 @@ mod tests {
         assert_eq!(reconstructed.chain.append_count(), 1);
         assert_eq!(
             partition
-                .get(encode_property_value_record_key(&property, 3))
+                .get(&encode_property_value_record_key(&property, 3))
                 .unwrap(),
             None
         );
@@ -1484,18 +1800,18 @@ mod tests {
         writer.wait_for_version(3).unwrap();
         assert_eq!(
             partition
-                .get(encode_property_value_record_key(&property, 1))
+                .get(&encode_property_value_record_key(&property, 1))
                 .unwrap(),
             None
         );
         assert_eq!(
             partition
-                .get(encode_property_value_record_key(&property, 2))
+                .get(&encode_property_value_record_key(&property, 2))
                 .unwrap(),
             None
         );
         let record = partition
-            .get(encode_property_value_record_key(&property, 3))
+            .get(&encode_property_value_record_key(&property, 3))
             .unwrap()
             .expect("rollup record");
         let mut reconstructor = PropertyValueReconstructor::new(limits);
@@ -1540,17 +1856,19 @@ mod tests {
             self: Box<Self>,
             _timestamp: Timestamp,
             _encoder: &mut BatchEncoder,
-        ) -> Result<fjall::Slice, Error> {
+        ) -> Result<ByteView, Error> {
             Err(Error::EncodingFailure)
         }
     }
 
     #[test]
     fn failed_encoding_does_not_complete_barrier_boundary() {
-        let (_tempdir, database) = test_database();
-        let partition = database
-            .keyspace("values", KeyspaceCreateOptions::default)
-            .unwrap();
+        let (_tempdir, database, fjall_db) = test_database();
+        let partition = KvPartition::Fjall(
+            fjall_db
+                .keyspace("values", KeyspaceCreateOptions::default)
+                .unwrap(),
+        );
         let writer = BatchWriter::new(database);
         let mut batch = CommitBatch::with_capacity(2, Timestamp(2), 1);
         batch.insert(partition.clone(), b"key".to_vec(), Box::new(FailingValue));
@@ -1575,5 +1893,241 @@ mod tests {
         assert!(error.contains("failed to encode batch value"));
         assert_eq!(writer.completed_version(), 1);
         assert_eq!(partition.get(b"key").unwrap(), None);
+    }
+
+    #[test]
+    fn redb_grouped_commits_apply_property_chains_and_rollups_in_order() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let config = crate::DatabaseConfig {
+            backend: crate::DatabaseBackend::Redb,
+            redb: crate::RedbConfig {
+                cache_size_bytes: 4 * 1024 * 1024,
+                durability: crate::RedbDurability::Immediate,
+                max_group_commits: 8,
+                ..crate::RedbConfig::default()
+            },
+            ..crate::DatabaseConfig::default()
+        };
+        let (database, _) = KvDatabase::open(tempdir.path(), &config).unwrap();
+        let partition = database
+            .open_partition("object_propvalues", None, tempdir.path())
+            .unwrap();
+        let limits = PropertyValueChainLimits::new(2, usize::MAX);
+        let property = PropertyKey::new(&Obj::mk_id(99), Uuid::from_u128(11));
+
+        let mut state = WriterState::new(AHashMap::new(), limits);
+        let mut encoder = BatchEncoder::new();
+        let (rollup_sender, rollup_receiver) = flume::bounded(1);
+        let rollup_handle =
+            std::thread::spawn(move || BatchWriter::rollup_encoder_loop(rollup_receiver));
+        let rollup = RollupEncoder {
+            sender: rollup_sender.clone(),
+        };
+
+        // Queue 3 consecutive commits into waiting_batches so persist_ready commits all 3
+        // inside a single grouped redb WriteTransaction:
+        //   v1: Replace [1]
+        //   v2: AppendList [2]
+        //   v3: AppendList [3] (exceeds max_records=2 -> foreground rollup to full [1, 2, 3])
+        let batches = [
+            property_batch(
+                1,
+                &partition,
+                &property,
+                PreparedPropertyValueMutation::Replace {
+                    value: v_list(&[v_int(1)]),
+                },
+            ),
+            property_batch(
+                2,
+                &partition,
+                &property,
+                PreparedPropertyValueMutation::AppendList {
+                    suffix: List::mk_list(&[v_int(2)]),
+                    final_value: v_list(&[v_int(1), v_int(2)]),
+                },
+            ),
+            property_batch(
+                3,
+                &partition,
+                &property,
+                PreparedPropertyValueMutation::AppendList {
+                    suffix: List::mk_list(&[v_int(3)]),
+                    final_value: v_list(&[v_int(1), v_int(2), v_int(3)]),
+                },
+            ),
+        ];
+        for batch in batches {
+            state
+                .add_batch(BatchWriter::encode_batch(batch, &mut encoder))
+                .unwrap();
+        }
+
+        let completed = AtomicU64::new(0);
+        BatchWriter::persist_ready(&database, &mut state, &completed, &rollup).unwrap();
+
+        assert_eq!(completed.load(Ordering::Acquire), 3);
+        assert_eq!(state.next_version, 4);
+        assert_eq!(
+            state.property_value_chains[&property],
+            PropertyValueChain::full(3)
+        );
+        // Old versions 1 and 2 were deleted by the rollup in the same group; only version 3 exists.
+        assert_eq!(
+            partition
+                .get(&encode_property_value_record_key(&property, 1))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            partition
+                .get(&encode_property_value_record_key(&property, 2))
+                .unwrap(),
+            None
+        );
+        let record = partition
+            .get(&encode_property_value_record_key(&property, 3))
+            .unwrap()
+            .expect("rolled-up record");
+        let mut reconstructor = PropertyValueReconstructor::new(limits);
+        reconstructor.push(3, &record).unwrap();
+        let reconstructed = reconstructor.finish().unwrap();
+        assert_eq!(reconstructed.logical_timestamp, Timestamp(3));
+        assert_eq!(reconstructed.value, v_list(&[v_int(1), v_int(2), v_int(3)]));
+
+        rollup_sender.send(RollupMsg::Stop).unwrap();
+        rollup_handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn redb_prepare_failure_commits_valid_prefix_before_failing() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let config = crate::DatabaseConfig {
+            backend: crate::DatabaseBackend::Redb,
+            redb: crate::RedbConfig {
+                cache_size_bytes: 4 * 1024 * 1024,
+                durability: crate::RedbDurability::Immediate,
+                max_group_commits: 8,
+                sync_interval_ms: 1_000,
+            },
+            ..crate::DatabaseConfig::default()
+        };
+        let (database, _) = KvDatabase::open(tempdir.path(), &config).unwrap();
+        let values = database
+            .open_partition("object_name", None, tempdir.path())
+            .unwrap();
+        let propvalues = database
+            .open_partition("object_propvalues", None, tempdir.path())
+            .unwrap();
+        let missing_property = PropertyKey::new(&Obj::mk_id(77), Uuid::from_u128(99));
+
+        let mut state = WriterState::new(AHashMap::new(), PROPERTY_VALUE_CHAIN_LIMITS);
+        let mut encoder = BatchEncoder::new();
+        let (rollup_sender, _rollup_receiver) = flume::bounded(1);
+        let rollup = RollupEncoder {
+            sender: rollup_sender,
+        };
+
+        // Batches 1 and 2 are valid; batch 3 appends to a property with no base full record,
+        // which fails during RedbGroupBuilder::try_push_batch.
+        state
+            .add_batch(BatchWriter::encode_batch(
+                encoded_batch(1, &values, b"k1", b"v1"),
+                &mut encoder,
+            ))
+            .unwrap();
+        state
+            .add_batch(BatchWriter::encode_batch(
+                encoded_batch(2, &values, b"k2", b"v2"),
+                &mut encoder,
+            ))
+            .unwrap();
+        state
+            .add_batch(BatchWriter::encode_batch(
+                property_batch(
+                    3,
+                    &propvalues,
+                    &missing_property,
+                    PreparedPropertyValueMutation::AppendList {
+                        suffix: List::mk_list(&[v_int(1)]),
+                        final_value: v_list(&[v_int(1)]),
+                    },
+                ),
+                &mut encoder,
+            ))
+            .unwrap();
+
+        let completed = AtomicU64::new(0);
+        let err =
+            BatchWriter::persist_ready(&database, &mut state, &completed, &rollup).unwrap_err();
+        assert!(err.contains("has no complete record"));
+        assert_eq!(completed.load(Ordering::Acquire), 2);
+        assert_eq!(values.get(b"k1").unwrap().as_deref(), Some(&b"v1"[..]));
+        assert_eq!(values.get(b"k2").unwrap().as_deref(), Some(&b"v2"[..]));
+    }
+
+    #[test]
+    fn redb_durability_none_syncs_on_barrier_and_interval() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let config = crate::DatabaseConfig {
+            backend: crate::DatabaseBackend::Redb,
+            redb: crate::RedbConfig {
+                cache_size_bytes: 4 * 1024 * 1024,
+                durability: crate::RedbDurability::None,
+                max_group_commits: 8,
+                sync_interval_ms: 25,
+            },
+            ..crate::DatabaseConfig::default()
+        };
+        let (database, _) = KvDatabase::open(tempdir.path(), &config).unwrap();
+        let values = database
+            .open_partition("object_name", None, tempdir.path())
+            .unwrap();
+        let mut state = WriterState::new(AHashMap::new(), PROPERTY_VALUE_CHAIN_LIMITS);
+        let mut encoder = BatchEncoder::new();
+        let (rollup_sender, _rollup_receiver) = flume::bounded(1);
+        let rollup = RollupEncoder {
+            sender: rollup_sender,
+        };
+        let completed = AtomicU64::new(0);
+
+        // First commit within sync_interval stays unsynced.
+        state
+            .add_batch(BatchWriter::encode_batch(
+                encoded_batch(1, &values, b"k", b"v1"),
+                &mut encoder,
+            ))
+            .unwrap();
+        BatchWriter::persist_ready(&database, &mut state, &completed, &rollup).unwrap();
+        assert!(state.has_unsynced_redb_writes);
+        assert_eq!(state.unsynced_redb_groups, 1);
+
+        // A barrier forces a durable sync.
+        let (reply, barrier_rx) = oneshot::channel();
+        BatchWriter::handle_message(
+            &database,
+            WriterMsg::Barrier {
+                through_version: 1,
+                reply,
+            },
+            &mut state,
+            completed.load(Ordering::Acquire),
+        )
+        .unwrap();
+        barrier_rx.recv().unwrap().unwrap();
+        assert!(!state.has_unsynced_redb_writes);
+        assert_eq!(state.unsynced_redb_groups, 0);
+
+        // Another commit after sleeping past sync_interval promotes directly to durable.
+        std::thread::sleep(Duration::from_millis(35));
+        state
+            .add_batch(BatchWriter::encode_batch(
+                encoded_batch(2, &values, b"k", b"v2"),
+                &mut encoder,
+            ))
+            .unwrap();
+        BatchWriter::persist_ready(&database, &mut state, &completed, &rollup).unwrap();
+        assert!(!state.has_unsynced_redb_writes);
+        assert_eq!(state.unsynced_redb_groups, 0);
     }
 }

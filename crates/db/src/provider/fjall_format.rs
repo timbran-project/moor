@@ -24,10 +24,10 @@ use std::path::Path;
 use tracing::info;
 
 /// Current database format version. This version is independent of the mooR release version.
-const CURRENT_DB_VERSION: &str = "3.0.0";
+pub(crate) const CURRENT_DB_VERSION: &str = "3.0.0";
 
 /// Database version marker key in sequences partition
-const VERSION_KEY: &[u8] = b"__db_version__";
+pub(crate) const VERSION_KEY: &[u8] = b"__db_version__";
 
 /// Check the database-format marker before opening the database for normal use.
 pub fn fjall_check_format(db_path: &Path) -> Result<(), String> {

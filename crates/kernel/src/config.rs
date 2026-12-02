@@ -161,6 +161,9 @@ impl Config {
 
     /// Check settings that only make sense within a range, whatever source they came from.
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(database) = &self.database {
+            database.validate()?;
+        }
         self.import_export.validate()?;
         self.runtime.validate()
     }

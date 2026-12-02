@@ -15,8 +15,10 @@
 
 use crate::{
     PropertyKey, db_counters,
+    provider::kv_store::KvIter,
     tx::{OpType, Timestamp, WorkingSet},
 };
+use byteview::ByteView;
 use moor_common::{
     model::{WorldStateCountOp, WorldStateTimerOp},
     util::Instant,
@@ -550,14 +552,14 @@ enum PropertyScanState {
 }
 
 pub(crate) struct PropertyValueScan {
-    records: fjall::Iter,
+    records: KvIter,
     limits: PropertyValueChainLimits,
     state: PropertyScanState,
-    pending: Option<(fjall::Slice, fjall::Slice)>,
+    pending: Option<(ByteView, ByteView)>,
 }
 
 impl PropertyValueScan {
-    pub fn new(records: fjall::Iter, limits: PropertyValueChainLimits) -> Self {
+    pub fn new(records: KvIter, limits: PropertyValueChainLimits) -> Self {
         Self {
             records,
             limits,
@@ -594,10 +596,10 @@ impl Iterator for PropertyValueScan {
                         PropertyScanState::Idle | PropertyScanState::Terminal => None,
                     };
                 };
-                match record.into_inner() {
+                match record {
                     Ok(record) => record,
                     Err(error) => {
-                        return self.fail(PropertyValueRecordError::Storage(error.to_string()));
+                        return self.fail(PropertyValueRecordError::Storage(error));
                     }
                 }
             };
@@ -638,7 +640,7 @@ impl Iterator for PropertyValueScan {
 impl std::iter::FusedIterator for PropertyValueScan {}
 
 pub(crate) fn reconstruct_property_value(
-    records: fjall::Iter,
+    records: KvIter,
     limits: PropertyValueChainLimits,
 ) -> Result<Option<(PropertyKey, ReconstructedPropertyValue)>, PropertyValueRecordError> {
     let mut scan = PropertyValueScan::new(records, limits);
@@ -667,19 +669,27 @@ mod tests {
         PropertyKey::new(&Obj::mk_id(42), Uuid::from_u128(0x1234))
     }
 
-    fn scan_partition() -> (tempfile::TempDir, fjall::Database, fjall::Keyspace) {
+    fn scan_partition() -> (
+        tempfile::TempDir,
+        fjall::Database,
+        crate::provider::kv_store::KvPartition,
+    ) {
         let directory = tempfile::tempdir().unwrap();
         let db = fjall::Database::builder(directory.path()).open().unwrap();
         let partition = db
             .keyspace("values", fjall::KeyspaceCreateOptions::default)
             .unwrap();
-        (directory, db, partition)
+        (
+            directory,
+            db,
+            crate::provider::kv_store::KvPartition::Fjall(partition),
+        )
     }
 
     #[test]
     fn scan_finishes_empty_single_and_multiple_properties_once() {
         let (_directory, _db, partition) = scan_partition();
-        let mut empty = PropertyValueScan::new(partition.iter(), LIMITS);
+        let mut empty = PropertyValueScan::new(partition.iter().unwrap(), LIMITS);
         assert!(empty.next().is_none());
         assert!(empty.next().is_none());
 
@@ -688,15 +698,15 @@ mod tests {
         let mut builder = planus::Builder::new();
         let full = encode_full_record(&mut builder, &v_list(&[v_int(1)]), Timestamp(1)).unwrap();
         partition
-            .insert(encode_property_value_record_key(&first, 1), full)
+            .insert(&encode_property_value_record_key(&first, 1), &full)
             .unwrap();
         let append =
             encode_list_append_record(&mut builder, &List::mk_list(&[v_int(2)]), Timestamp(2))
                 .unwrap();
         partition
-            .insert(encode_property_value_record_key(&first, 2), append)
+            .insert(&encode_property_value_record_key(&first, 2), &append)
             .unwrap();
-        let mut single = PropertyValueScan::new(partition.iter(), LIMITS);
+        let mut single = PropertyValueScan::new(partition.iter().unwrap(), LIMITS);
         let (property, value) = single.next().unwrap().unwrap();
         assert_eq!(property, first);
         assert_eq!(value.value, v_list(&[v_int(1), v_int(2)]));
@@ -710,9 +720,9 @@ mod tests {
 
         let full = encode_full_record(&mut builder, &v_int(3), Timestamp(3)).unwrap();
         partition
-            .insert(encode_property_value_record_key(&second, 3), full)
+            .insert(&encode_property_value_record_key(&second, 3), &full)
             .unwrap();
-        let mut scan = PropertyValueScan::new(partition.iter(), LIMITS);
+        let mut scan = PropertyValueScan::new(partition.iter().unwrap(), LIMITS);
         assert_eq!(scan.next().unwrap().unwrap().0, first);
         let (property, value) = scan.next().unwrap().unwrap();
         assert_eq!(property, second);
@@ -726,7 +736,7 @@ mod tests {
     fn scan_terminates_after_key_or_pending_record_decode_error() {
         let (_directory, _db, partition) = scan_partition();
         partition.insert(b"bad", b"record").unwrap();
-        let mut scan = PropertyValueScan::new(partition.iter(), LIMITS);
+        let mut scan = PropertyValueScan::new(partition.iter().unwrap(), LIMITS);
         assert_eq!(
             scan.next(),
             Some(Err(PropertyValueRecordError::InvalidKeyLength))
@@ -741,15 +751,15 @@ mod tests {
         let full =
             encode_full_record(&mut planus::Builder::new(), &v_int(1), Timestamp(1)).unwrap();
         partition
-            .insert(encode_property_value_record_key(&first, 1), full.clone())
+            .insert(&encode_property_value_record_key(&first, 1), &full)
             .unwrap();
         partition
-            .insert(encode_property_value_record_key(&second, 2), b"bad")
+            .insert(&encode_property_value_record_key(&second, 2), b"bad")
             .unwrap();
         partition
-            .insert(encode_property_value_record_key(&third, 3), full)
+            .insert(&encode_property_value_record_key(&third, 3), &full)
             .unwrap();
-        let mut scan = PropertyValueScan::new(partition.iter(), LIMITS);
+        let mut scan = PropertyValueScan::new(partition.iter().unwrap(), LIMITS);
         assert_eq!(scan.next().unwrap().unwrap().0, first);
         assert_eq!(
             scan.next(),

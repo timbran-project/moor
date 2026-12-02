@@ -13,10 +13,10 @@
 
 use crate::feature_args::FeatureArgs;
 use clap::builder::ValueHint;
-use clap_derive::{Parser, ValueEnum};
+use clap_derive::{Args as ClapArgs, Parser, ValueEnum};
 use moor_common::threading::TaskPoolPinningMode;
 use moor_common::util::config_path;
-use moor_db::DatabaseConfig;
+use moor_db::{DatabaseBackend, DatabaseConfig, DatabaseConfigOverrides, RedbDurability};
 use moor_kernel::config::{Config, ImportExportConfig, ImportFormat, RuntimeConfig};
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc};
@@ -440,6 +440,91 @@ impl RuntimeArgs {
         Ok(())
     }
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, ValueEnum)]
+pub enum DatabaseBackendArg {
+    Fjall,
+    Redb,
+}
+
+impl From<DatabaseBackendArg> for DatabaseBackend {
+    fn from(value: DatabaseBackendArg) -> Self {
+        match value {
+            DatabaseBackendArg::Fjall => DatabaseBackend::Fjall,
+            DatabaseBackendArg::Redb => DatabaseBackend::Redb,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, ValueEnum)]
+pub enum RedbDurabilityArg {
+    Immediate,
+    None,
+}
+
+impl From<RedbDurabilityArg> for RedbDurability {
+    fn from(value: RedbDurabilityArg) -> Self {
+        match value {
+            RedbDurabilityArg::Immediate => RedbDurability::Immediate,
+            RedbDurabilityArg::None => RedbDurability::None,
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(ClapArgs, Clone, Debug, Default, Serialize, Deserialize)]
+pub struct DatabaseBackendArgs {
+    #[arg(
+        long = "db-backend",
+        value_name = "BACKEND",
+        value_enum,
+        help = "Storage backend for the world database (fjall or redb)"
+    )]
+    pub db_backend: Option<DatabaseBackendArg>,
+
+    #[arg(
+        long = "redb-cache-size-mb",
+        value_name = "MIB",
+        help = "Page cache size in MiB when using the redb backend (default: 32)"
+    )]
+    pub redb_cache_size_mb: Option<usize>,
+
+    #[arg(
+        long = "redb-durability",
+        value_name = "MODE",
+        value_enum,
+        help = "Write transaction durability mode when using the redb backend (immediate or none)"
+    )]
+    pub redb_durability: Option<RedbDurabilityArg>,
+
+    #[arg(
+        long = "redb-max-group-commits",
+        value_name = "COUNT",
+        value_parser = clap::value_parser!(u64).range(1..),
+        help = "Maximum consecutive commits grouped per redb write transaction (default: 64)"
+    )]
+    pub redb_max_group_commits: Option<u64>,
+
+    #[arg(
+        long = "redb-sync-interval-ms",
+        value_name = "MS",
+        value_parser = clap::value_parser!(u64).range(1..),
+        help = "Maximum interval in ms between durable syncs when --redb-durability=none (default: 1000)"
+    )]
+    pub redb_sync_interval_ms: Option<u64>,
+}
+
+impl DatabaseBackendArgs {
+    pub(crate) fn overrides(&self) -> DatabaseConfigOverrides {
+        DatabaseConfigOverrides {
+            backend: self.db_backend.map(Into::into),
+            redb_cache_size_mb: self.redb_cache_size_mb,
+            redb_durability: self.redb_durability.map(Into::into),
+            redb_max_group_commits: self.redb_max_group_commits.map(|n| n as usize),
+            redb_sync_interval_ms: self.redb_sync_interval_ms,
+        }
+    }
+}
+
 #[allow(dead_code)]
 #[derive(Parser, Debug, Serialize, Deserialize)]
 pub struct DatabaseArgs {
@@ -451,12 +536,14 @@ pub struct DatabaseArgs {
         default_value = "world.db"
     )]
     pub db: PathBuf,
+
+    #[command(flatten)]
+    pub backend: DatabaseBackendArgs,
 }
 
 impl DatabaseArgs {
-    pub(crate) fn merge_config(&self, _db_config: &mut DatabaseConfig) -> Result<(), eyre::Report> {
-        // Noop for now
-        Ok(())
+    pub(crate) fn overrides(&self) -> DatabaseConfigOverrides {
+        self.backend.overrides()
     }
 }
 
@@ -478,8 +565,12 @@ impl Args {
         features.normalize_deprecated_flags();
         config.features = Arc::new(features);
 
-        if let Some(database_config) = config.database.as_mut() {
-            self.db_args.merge_config(database_config)?;
+        let db_overrides = self.db_args.overrides();
+        if config.database.is_some() || !db_overrides.is_empty() {
+            let database_config = config.database.get_or_insert_with(DatabaseConfig::default);
+            db_overrides
+                .apply(database_config)
+                .map_err(|e| eyre::eyre!(e))?;
         }
 
         Ok(config)

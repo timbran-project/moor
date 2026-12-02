@@ -42,17 +42,19 @@
 
 use crate::{
     db_counters,
-    provider::batch_writer::{BatchEncoder, BatchValue},
+    provider::{
+        batch_writer::{BatchEncoder, BatchValue},
+        kv_store::KvPartition,
+    },
     tx::{EncodeFor, Error, RelationCodomain, RelationDomain, Timestamp},
 };
 use byteview::ByteView;
-use fjall::Slice;
 use moor_common::model::WorldStateTimerOp;
 use moor_var::Var;
 use planus::{ReadAsRoot, WriteAsOffset};
 use std::marker::PhantomData;
 
-/// Fjall backing provider used for startup reads and encoding transaction writes.
+/// Key-value backing provider used for startup reads and encoding transaction writes.
 #[derive(Clone)]
 pub(crate) struct FjallProvider<Domain, Codomain>
 where
@@ -60,21 +62,21 @@ where
     Codomain: RelationCodomain,
 {
     relation_name: &'static str,
-    fjall_keyspace: fjall::Keyspace,
+    partition: KvPartition,
     marker: PhantomData<fn() -> (Domain, Codomain)>,
 }
 
 const TIMESTAMP_BYTES: usize = std::mem::size_of::<u64>();
 
-fn frame_value(payload: &[u8], timestamp: Timestamp) -> Slice {
+fn frame_value(payload: &[u8], timestamp: Timestamp) -> ByteView {
     let mut framed = Vec::with_capacity(payload.len() + TIMESTAMP_BYTES);
     framed.extend_from_slice(payload);
     framed.extend_from_slice(&timestamp.0.to_le_bytes());
-    framed.into()
+    ByteView::from(framed)
 }
 
 pub(crate) fn decode_fjall_value<Codomain>(
-    user_value: Slice,
+    user_value: ByteView,
 ) -> Result<(Timestamp, Codomain), Error>
 where
     FjallCodec: EncodeFor<Codomain, Stored = ByteView>,
@@ -84,8 +86,7 @@ where
     Ok((timestamp, codomain))
 }
 
-pub(crate) fn split_fjall_value(user_value: Slice) -> Result<(Timestamp, ByteView), Error> {
-    let stored = ByteView::from(user_value);
+pub(crate) fn split_fjall_value(stored: ByteView) -> Result<(Timestamp, ByteView), Error> {
     let Some(payload_len) = stored.len().checked_sub(TIMESTAMP_BYTES) else {
         return Err(Error::EncodingFailure);
     };
@@ -104,7 +105,7 @@ pub(crate) trait EncodeFjallValue<T>: EncodeFor<T, Stored = ByteView> {
         value: &T,
         timestamp: Timestamp,
         encoder: &mut BatchEncoder,
-    ) -> Result<Slice, Error>;
+    ) -> Result<ByteView, Error>;
 }
 
 fn encode_flatbuffer<T>(root: impl WriteAsOffset<T>) -> ByteView {
@@ -113,7 +114,7 @@ fn encode_flatbuffer<T>(root: impl WriteAsOffset<T>) -> ByteView {
     ByteView::from(bytes)
 }
 
-fn frame_flatbuffer<T>(root: impl WriteAsOffset<T>, timestamp: Timestamp) -> Slice {
+fn frame_flatbuffer<T>(root: impl WriteAsOffset<T>, timestamp: Timestamp) -> ByteView {
     let mut builder = planus::Builder::new();
     let bytes = builder.finish(root, None);
     frame_value(bytes, timestamp)
@@ -135,7 +136,7 @@ where
         self: Box<Self>,
         timestamp: Timestamp,
         encoder: &mut BatchEncoder,
-    ) -> Result<Slice, Error> {
+    ) -> Result<ByteView, Error> {
         FjallCodec.encode_fjall_value(&self.codomain, timestamp, encoder)
     }
 }
@@ -145,16 +146,16 @@ where
     Domain: RelationDomain,
     Codomain: RelationCodomain,
 {
-    pub fn new(relation_name: &'static str, fjall_keyspace: fjall::Keyspace) -> Self {
+    pub fn new(relation_name: &'static str, partition: KvPartition) -> Self {
         Self {
             relation_name,
-            fjall_keyspace,
+            partition,
             marker: PhantomData,
         }
     }
 
-    pub fn partition(&self) -> &fjall::Keyspace {
-        &self.fjall_keyspace
+    pub fn partition(&self) -> &KvPartition {
+        &self.partition
     }
 }
 
@@ -181,9 +182,9 @@ where
                     let batch_value: Box<dyn super::batch_writer::BatchValue> =
                         Box::new(FjallBatchValue { codomain });
                     batch_ops.push(BatchOp {
-                        partition: self.fjall_keyspace.clone(),
+                        partition: self.partition.clone(),
                         op_type: BatchOpType::Insert {
-                            key: key_bytes.into(),
+                            key: key_bytes,
                             value: batch_value,
                         },
                         source,
@@ -192,10 +193,8 @@ where
                 OpType::Delete => {
                     let key_bytes = <Self as EncodeFor<Domain>>::encode(self, &domain)?;
                     batch_ops.push(BatchOp {
-                        partition: self.fjall_keyspace.clone(),
-                        op_type: BatchOpType::Delete {
-                            key: key_bytes.into(),
-                        },
+                        partition: self.partition.clone(),
+                        op_type: BatchOpType::Delete { key: key_bytes },
                         source: self.batch_op_source(&domain),
                     });
                 }
@@ -244,9 +243,9 @@ where
             .start(WorldStateTimerOp::ProviderTupleLoad);
         let key_stored = <Self as EncodeFor<Domain>>::encode(self, domain)?;
         let Some(result) = self
-            .fjall_keyspace
-            .get(key_stored)
-            .map_err(|e| Error::RetrievalFailure(e.to_string()))?
+            .partition
+            .get(&key_stored)
+            .map_err(Error::RetrievalFailure)?
         else {
             return Ok(None);
         };
@@ -256,16 +255,16 @@ where
     fn put(&self, timestamp: Timestamp, domain: &Domain, codomain: &Codomain) -> Result<(), Error> {
         let key_bytes = <Self as EncodeFor<Domain>>::encode(self, domain)?;
         let value = FjallCodec.encode_fjall_value(codomain, timestamp, &mut BatchEncoder::new())?;
-        self.fjall_keyspace
-            .insert(key_bytes, value)
-            .map_err(|error| Error::StorageFailure(error.to_string()))
+        self.partition
+            .insert(&key_bytes, &value)
+            .map_err(Error::StorageFailure)
     }
 
     fn del(&self, _timestamp: Timestamp, domain: &Domain) -> Result<(), Error> {
         let key_bytes = <Self as EncodeFor<Domain>>::encode(self, domain)?;
-        self.fjall_keyspace
-            .remove(key_bytes)
-            .map_err(|error| Error::StorageFailure(error.to_string()))
+        self.partition
+            .remove(&key_bytes)
+            .map_err(Error::StorageFailure)
     }
 
     fn scan<F>(&self, predicate: &F) -> Result<Vec<(Timestamp, Domain, Codomain)>, Error>
@@ -275,11 +274,9 @@ where
         let mut result = Vec::new();
 
         // Scan backing store
-        for entry in self.fjall_keyspace.iter() {
-            let (key, value) = entry
-                .into_inner()
-                .map_err(|e| Error::RetrievalFailure(e.to_string()))?;
-            let domain = <Self as EncodeFor<Domain>>::decode(self, ByteView::from(key))?;
+        for entry in self.partition.iter().map_err(Error::RetrievalFailure)? {
+            let (key, value) = entry.map_err(Error::RetrievalFailure)?;
+            let domain = <Self as EncodeFor<Domain>>::decode(self, key)?;
 
             let (timestamp, codomain) = decode_fjall_value(value)?;
             if predicate(&domain, &codomain) {
@@ -547,7 +544,7 @@ macro_rules! impl_fjall_value_from_bytes {
                 value: &$type,
                 timestamp: Timestamp,
                 _encoder: &mut BatchEncoder,
-            ) -> Result<Slice, Error> {
+            ) -> Result<ByteView, Error> {
                 use zerocopy::IntoBytes;
                 Ok(frame_value(IntoBytes::as_bytes(value), timestamp))
             }
@@ -563,7 +560,7 @@ macro_rules! impl_fjall_value_from_byteview {
                 value: &$type,
                 timestamp: Timestamp,
                 _encoder: &mut BatchEncoder,
-            ) -> Result<Slice, Error> {
+            ) -> Result<ByteView, Error> {
                 Ok(frame_value(AsRef::<ByteView>::as_ref(value), timestamp))
             }
         }
@@ -582,7 +579,7 @@ impl EncodeFjallValue<StringHolder> for FjallCodec {
         value: &StringHolder,
         timestamp: Timestamp,
         _encoder: &mut BatchEncoder,
-    ) -> Result<Slice, Error> {
+    ) -> Result<ByteView, Error> {
         Ok(frame_value(value.0.as_bytes(), timestamp))
     }
 }
@@ -593,7 +590,7 @@ impl EncodeFjallValue<Var> for FjallCodec {
         value: &Var,
         timestamp: Timestamp,
         encoder: &mut BatchEncoder,
-    ) -> Result<Slice, Error> {
+    ) -> Result<ByteView, Error> {
         let encoded =
             encode_db_var(encoder.var_builder(), value).map_err(|_| Error::EncodingFailure)?;
         Ok(frame_value(encoded, timestamp))
@@ -606,7 +603,7 @@ impl EncodeFjallValue<VerbDefs> for FjallCodec {
         value: &VerbDefs,
         timestamp: Timestamp,
         _encoder: &mut BatchEncoder,
-    ) -> Result<Slice, Error> {
+    ) -> Result<ByteView, Error> {
         let fb_verbdefs = moor_schema::convert::verbdefs_to_flatbuffer(value)
             .map_err(|_| Error::EncodingFailure)?;
         Ok(frame_flatbuffer(fb_verbdefs, timestamp))
@@ -619,7 +616,7 @@ impl EncodeFjallValue<PropDefs> for FjallCodec {
         value: &PropDefs,
         timestamp: Timestamp,
         _encoder: &mut BatchEncoder,
-    ) -> Result<Slice, Error> {
+    ) -> Result<ByteView, Error> {
         let fb_propdefs = moor_schema::convert::propdefs_to_flatbuffer(value)
             .map_err(|_| Error::EncodingFailure)?;
         Ok(frame_flatbuffer(fb_propdefs, timestamp))
@@ -632,7 +629,7 @@ impl EncodeFjallValue<ProgramType> for FjallCodec {
         program: &ProgramType,
         timestamp: Timestamp,
         _encoder: &mut BatchEncoder,
-    ) -> Result<Slice, Error> {
+    ) -> Result<ByteView, Error> {
         let stored = encode_program_type_to_fb(program)
             .map_err(|error| Error::StorageFailure(format!("Failed to encode program: {error}")))?;
         Ok(frame_flatbuffer(stored, timestamp))
@@ -779,9 +776,11 @@ mod tests {
         let database = fjall::Database::builder(std::env::var_os(PATH_ENV).unwrap())
             .open()
             .unwrap();
-        let partition = database
-            .keyspace("metadata", KeyspaceCreateOptions::default)
-            .unwrap();
+        let partition = KvPartition::Fjall(
+            database
+                .keyspace("metadata", KeyspaceCreateOptions::default)
+                .unwrap(),
+        );
         let provider = FjallProvider::<EntityMetadataKey, Var>::new("metadata", partition);
         let keys = metadata_keys(phase == 1 || phase == 3);
         let initial = v_str("release:one");
@@ -823,10 +822,12 @@ mod tests {
     fn a_previous_miss_does_not_mask_a_later_value() {
         let tempdir = tempfile::tempdir().unwrap();
         let database = fjall::Database::builder(tempdir.path()).open().unwrap();
-        let partition = database
-            .keyspace("values", KeyspaceCreateOptions::default)
-            .unwrap();
-        let provider = FjallProvider::<Obj, Obj>::new("values", partition.clone());
+        let partition = KvPartition::Fjall(
+            database
+                .keyspace("values", KeyspaceCreateOptions::default)
+                .unwrap(),
+        );
+        let provider = FjallProvider::<Obj, Obj>::new("values", partition);
         let key = Obj::mk_id(7);
         let value = Obj::mk_id(8);
 
@@ -841,9 +842,11 @@ mod tests {
     fn stored_values_suffix_the_timestamp_outside_the_codec_payload() {
         let tempdir = tempfile::tempdir().unwrap();
         let database = fjall::Database::builder(tempdir.path()).open().unwrap();
-        let partition = database
-            .keyspace("values", KeyspaceCreateOptions::default)
-            .unwrap();
+        let partition = KvPartition::Fjall(
+            database
+                .keyspace("values", KeyspaceCreateOptions::default)
+                .unwrap(),
+        );
         let provider = FjallProvider::<Obj, Obj>::new("values", partition.clone());
         let key = Obj::mk_id(7);
         let value = Obj::mk_id(8);
@@ -852,7 +855,7 @@ mod tests {
 
         let encoded_key = FjallCodec.encode(&key).unwrap();
         let encoded_value = FjallCodec.encode(&value).unwrap();
-        let stored = partition.get(encoded_key).unwrap().unwrap();
+        let stored = partition.get(&encoded_key).unwrap().unwrap();
         let payload_len = stored.len() - TIMESTAMP_BYTES;
         assert_eq!(&stored[..payload_len], &*encoded_value);
         assert_eq!(&stored[payload_len..], &123_u64.to_le_bytes());
@@ -863,9 +866,11 @@ mod tests {
     fn flatbuffer_payload_remains_valid_inside_timestamp_frame() {
         let tempdir = tempfile::tempdir().unwrap();
         let database = fjall::Database::builder(tempdir.path()).open().unwrap();
-        let partition = database
-            .keyspace("values", KeyspaceCreateOptions::default)
-            .unwrap();
+        let partition = KvPartition::Fjall(
+            database
+                .keyspace("values", KeyspaceCreateOptions::default)
+                .unwrap(),
+        );
         let provider = FjallProvider::<Obj, Var>::new("values", partition.clone());
         let key = Obj::mk_id(7);
         let value = v_str(&"context".repeat(1_024));
@@ -874,7 +879,7 @@ mod tests {
 
         let encoded_key = FjallCodec.encode(&key).unwrap();
         let encoded_value = FjallCodec.encode(&value).unwrap();
-        let stored = partition.get(encoded_key).unwrap().unwrap();
+        let stored = partition.get(&encoded_key).unwrap().unwrap();
         let payload_len = stored.len() - TIMESTAMP_BYTES;
         assert_eq!(&stored[..payload_len], &*encoded_value);
         assert_eq!(&stored[payload_len..], &456_u64.to_le_bytes());
