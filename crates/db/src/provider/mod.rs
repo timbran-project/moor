@@ -13,6 +13,7 @@
 
 use crate::{Error, RelationIndex, Timestamp, WorkingSet};
 
+pub(crate) mod backing_store;
 pub mod batch_writer;
 pub mod fjall_format;
 pub(crate) mod fjall_maintenance;
@@ -21,6 +22,8 @@ pub mod in_memory_snapshot_loader;
 pub(crate) mod kv_store;
 pub(crate) mod property_value_provider;
 pub(crate) mod property_value_store;
+pub(crate) mod wal_codec;
+pub(crate) mod wal_coordinator;
 
 /// The `Provider` trait is a generic interface for a value store that backs the transactional
 /// front.

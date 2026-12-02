@@ -21,6 +21,79 @@ pub enum DatabaseBackend {
     #[default]
     Fjall,
     Redb,
+    /// Write-ahead log in front of a lazily applied, chunked redb store.
+    WalRedb,
+}
+
+/// Commit acknowledgment policy for WAL-backed storage.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WalCommitAck {
+    /// Return immediately after publishing in memory and enqueuing to the WAL pipeline.
+    /// The WAL writer drains and fsyncs according to `sync_interval_ms`, avoiding per-commit
+    /// sync latency on every MOO task commit.
+    #[default]
+    Async,
+    /// Block `tx.commit()` until the WAL group fdatasync covering this commit completes.
+    Durable,
+}
+
+pub const DEFAULT_WAL_SEGMENT_SIZE_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
+pub const DEFAULT_WAL_APPLY_INTERVAL_SECS: u64 = 30;
+pub const DEFAULT_WAL_APPLY_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
+pub const DEFAULT_WAL_APPLY_DIRTY_KEYS: usize = 50_000;
+pub const DEFAULT_WAL_MAX_UNAPPLIED_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
+pub const DEFAULT_WAL_SYNC_INTERVAL_MS: u64 = 100; // 0 = sync after every drained batch
+
+/// Tuning options for the write-ahead log and lazy backing-store applier.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WalConfig {
+    /// Target maximum byte size per WAL segment file before rotating.
+    pub segment_size_bytes: u64,
+    /// Maximum seconds between background apply cycles into the backing store.
+    pub apply_interval_secs: u64,
+    /// Trigger an apply cycle once this many unapplied WAL bytes accumulate.
+    pub apply_wal_bytes: u64,
+    /// Trigger an apply cycle once this many dirty key records accumulate.
+    pub apply_dirty_keys: usize,
+    /// Maximum unapplied WAL bytes permitted before commit admission applies backpressure.
+    ///
+    /// Once unapplied plus in-flight WAL bytes reach this limit, new commits wait (up to the
+    /// commit queue timeout) for the background applier to catch up before rejecting with
+    /// overload. The applier is woken early once unapplied bytes reach half this limit (or
+    /// `apply_wal_bytes`, whichever is smaller). This limit simultaneously bounds:
+    /// 1. unapplied WAL disk usage,
+    /// 2. worst-case restart replay time, and
+    /// 3. memory held by in-flight commits and the per-version changed-key map (`dirty_log`).
+    pub max_unapplied_wal_bytes: u64,
+    /// Commit acknowledgment mode (`async` default, or `durable`).
+    pub commit_ack: WalCommitAck,
+    /// Longest time, in milliseconds, that a commit may sit in the log unsynced when
+    /// `commit_ack` is `async`.
+    ///
+    /// Records are written to the log file at once and synced at most once per interval, so one
+    /// sync covers every commit that arrived during it. A power loss or kernel crash can lose up
+    /// to this much of the most recent activity; a crash of the server process alone loses
+    /// nothing that was written. A larger value means fewer syncs and fewer disk writes for
+    /// small commits. `0` syncs after every drained batch.
+    ///
+    /// Ignored when `commit_ack` is `durable`: those commits always wait for their own sync.
+    pub sync_interval_ms: u64,
+}
+
+impl Default for WalConfig {
+    fn default() -> Self {
+        Self {
+            segment_size_bytes: DEFAULT_WAL_SEGMENT_SIZE_BYTES,
+            apply_interval_secs: DEFAULT_WAL_APPLY_INTERVAL_SECS,
+            apply_wal_bytes: DEFAULT_WAL_APPLY_BYTES,
+            apply_dirty_keys: DEFAULT_WAL_APPLY_DIRTY_KEYS,
+            max_unapplied_wal_bytes: DEFAULT_WAL_MAX_UNAPPLIED_BYTES,
+            commit_ack: WalCommitAck::Async,
+            sync_interval_ms: DEFAULT_WAL_SYNC_INTERVAL_MS,
+        }
+    }
 }
 
 /// Commit durability policy for redb write transactions.
@@ -68,8 +141,10 @@ impl Default for RedbConfig {
 pub struct DatabaseConfig {
     /// Storage backend to open or create.
     pub backend: DatabaseBackend,
-    /// Options used when `backend` is `DatabaseBackend::Redb`.
+    /// Options used when `backend` is `DatabaseBackend::Redb` or `DatabaseBackend::WalRedb`.
     pub redb: RedbConfig,
+    /// Options used when `backend` is `DatabaseBackend::WalRedb`.
+    pub wal: WalConfig,
     /// Per-table configurations (Fjall only)
     pub object_location: Option<TableConfig>,
     pub object_contents: Option<TableConfig>,
@@ -95,6 +170,7 @@ impl Default for DatabaseConfig {
         Self {
             backend: DatabaseBackend::Fjall,
             redb: RedbConfig::default(),
+            wal: WalConfig::default(),
             object_location: None,
             object_contents: None,
             object_flags: None,
@@ -125,15 +201,27 @@ impl DatabaseConfig {
     pub fn validate(&self) -> Result<(), String> {
         if self.backend == DatabaseBackend::Fjall && self.redb != RedbConfig::default() {
             return Err(
-                "database.redb options cannot be set when database.backend is fjall; set database.backend to redb"
+                "database.redb options cannot be set when database.backend is fjall; set database.backend to redb or wal-redb"
                     .to_string(),
             );
+        }
+        if self.backend != DatabaseBackend::WalRedb && self.wal != WalConfig::default() {
+            return Err("database.wal options require database.backend to be wal-redb".to_string());
         }
         if self.redb.max_group_commits == 0 {
             return Err("database.redb.max_group_commits must be at least 1".to_string());
         }
         if self.redb.sync_interval_ms == 0 {
             return Err("database.redb.sync_interval_ms must be at least 1".to_string());
+        }
+        if self.wal.segment_size_bytes < 4096 {
+            return Err("database.wal.segment_size_bytes must be at least 4096".to_string());
+        }
+        if self.wal.apply_interval_secs == 0 {
+            return Err("database.wal.apply_interval_secs must be at least 1".to_string());
+        }
+        if self.wal.max_unapplied_wal_bytes == 0 {
+            return Err("database.wal.max_unapplied_wal_bytes must be at least 1".to_string());
         }
         Ok(())
     }
@@ -184,9 +272,14 @@ impl DatabaseConfigOverrides {
         if let Some(backend) = self.backend {
             db_config.backend = backend;
         }
-        if self.has_redb_overrides() && db_config.backend != DatabaseBackend::Redb {
+        if self.has_redb_overrides()
+            && !matches!(
+                db_config.backend,
+                DatabaseBackend::Redb | DatabaseBackend::WalRedb
+            )
+        {
             return Err(
-                "--redb-* flags require --db-backend redb (or database.backend: redb in config)"
+                "--redb-* flags require --db-backend redb or wal-redb (or database.backend in config)"
                     .to_string(),
             );
         }

@@ -4397,6 +4397,7 @@ dependencies = [
  "moor-edn",
  "moor-schema",
  "moor-var",
+ "moor-wal",
  "oneshot",
  "parking_lot",
  "pastey",

@@ -77,6 +77,7 @@ impl From<Format> for ImportFormat {
 enum DatabaseBackendArg {
     Fjall,
     Redb,
+    WalRedb,
 }
 
 impl From<DatabaseBackendArg> for DatabaseBackend {
@@ -84,6 +85,7 @@ impl From<DatabaseBackendArg> for DatabaseBackend {
         match value {
             DatabaseBackendArg::Fjall => DatabaseBackend::Fjall,
             DatabaseBackendArg::Redb => DatabaseBackend::Redb,
+            DatabaseBackendArg::WalRedb => DatabaseBackend::WalRedb,
         }
     }
 }
@@ -109,7 +111,7 @@ struct DatabaseBackendArgs {
         long = "db-backend",
         value_name = "BACKEND",
         value_enum,
-        help = "Storage backend for the world database (fjall or redb)"
+        help = "Storage backend for the world database (fjall, redb, or wal-redb)"
     )]
     db_backend: Option<DatabaseBackendArg>,
 

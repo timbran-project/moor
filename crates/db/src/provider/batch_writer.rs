@@ -367,16 +367,16 @@ impl RollupEncoder {
 }
 
 const RECEIVE_POLL_INTERVAL: Duration = Duration::from_millis(10);
-const ENCODE_QUEUE_CAPACITY: usize = 1000;
+pub(crate) const ENCODE_QUEUE_CAPACITY: usize = 1000;
 const WRITER_QUEUE_CAPACITY: usize = 64;
 const MAX_ENCODER_THREADS: usize = 8;
 /// Maximum number of non-durable redb commit groups before promoting a commit to immediate sync.
 const MAX_UNSYNCED_REDB_GROUPS: usize = 64;
 
 #[derive(Clone, Copy, Debug)]
-struct CommitAdmissionPolicy {
-    warn_after: Duration,
-    timeout: Duration,
+pub(crate) struct CommitAdmissionPolicy {
+    pub(crate) warn_after: Duration,
+    pub(crate) timeout: Duration,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -385,10 +385,28 @@ pub(crate) enum CommitAdmissionError {
     Timeout { waited: Duration },
     #[error("database commit queue admission is unavailable")]
     Unavailable,
+    #[error("commit payload ({bytes} bytes) exceeds maximum WAL record size ({max_bytes} bytes)")]
+    TooLarge { bytes: u64, max_bytes: u64 },
 }
 
 pub(crate) struct CommitAdmission {
     return_to: Sender<()>,
+    wal_reservation: Option<crate::provider::wal_coordinator::WalByteReservation>,
+}
+
+impl CommitAdmission {
+    pub(crate) fn set_wal_reservation(
+        &mut self,
+        reservation: crate::provider::wal_coordinator::WalByteReservation,
+    ) {
+        self.wal_reservation = Some(reservation);
+    }
+
+    pub(crate) fn take_wal_reservation(
+        &mut self,
+    ) -> Option<crate::provider::wal_coordinator::WalByteReservation> {
+        self.wal_reservation.take()
+    }
 }
 
 impl Drop for CommitAdmission {
@@ -405,10 +423,11 @@ struct BackpressureEpisode {
     warned: bool,
 }
 
-struct CommitAdmissionGate {
+pub(crate) struct CommitAdmissionGate {
     available: Receiver<()>,
     return_to: Sender<()>,
-    capacity: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) capacity: usize,
     warn_after_nanos: AtomicU64,
     timeout_nanos: AtomicU64,
     episode: Mutex<BackpressureEpisode>,
@@ -468,7 +487,7 @@ impl Drop for AdmissionWait<'_> {
 }
 
 impl CommitAdmissionGate {
-    fn new(capacity: usize, policy: CommitAdmissionPolicy) -> Self {
+    pub(crate) fn new(capacity: usize, policy: CommitAdmissionPolicy) -> Self {
         let (return_to, available) = flume::bounded(capacity);
         for _ in 0..capacity {
             return_to
@@ -493,14 +512,14 @@ impl CommitAdmissionGate {
         Duration::from_nanos(nanos)
     }
 
-    fn set_policy(&self, warn_after: Duration, timeout: Duration) {
+    pub(crate) fn set_policy(&self, warn_after: Duration, timeout: Duration) {
         self.warn_after_nanos
             .store(Self::duration_nanos(warn_after), Ordering::Release);
         self.timeout_nanos
             .store(Self::duration_nanos(timeout), Ordering::Release);
     }
 
-    fn policy(&self) -> CommitAdmissionPolicy {
+    pub(crate) fn policy(&self) -> CommitAdmissionPolicy {
         CommitAdmissionPolicy {
             warn_after: Self::duration_from_nanos(self.warn_after_nanos.load(Ordering::Acquire)),
             timeout: Self::duration_from_nanos(self.timeout_nanos.load(Ordering::Acquire)),
@@ -510,6 +529,7 @@ impl CommitAdmissionGate {
     fn permit(&self) -> CommitAdmission {
         CommitAdmission {
             return_to: self.return_to.clone(),
+            wal_reservation: None,
         }
     }
 
@@ -568,7 +588,10 @@ impl CommitAdmissionGate {
         }
     }
 
-    fn acquire(&self, transaction: Timestamp) -> Result<CommitAdmission, CommitAdmissionError> {
+    pub(crate) fn acquire(
+        &self,
+        transaction: Timestamp,
+    ) -> Result<CommitAdmission, CommitAdmissionError> {
         match self.available.try_recv() {
             Ok(()) => return Ok(self.permit()),
             Err(flume::TryRecvError::Disconnected) => {
@@ -1083,6 +1106,9 @@ impl BatchWriter {
                     drop(tickets);
                 }
                 Ok(())
+            }
+            KvDatabase::WalRedb(_) => {
+                Err("BatchWriter does not support WalRedb databases".to_string())
             }
         }
     }

@@ -13,6 +13,7 @@
 
 use super::commit_pipeline::RootPublication;
 use super::{Caches, Relations, WorldStateSnapshot};
+use crate::provider::wal_coordinator::SnapshotRootSource;
 use crate::tx::Tx;
 use arc_swap::ArcSwap;
 use std::sync::Arc;
@@ -114,7 +115,15 @@ impl SnapshotPlanes {
     pub(super) fn load_root(&self) -> Arc<WorldStateSnapshot> {
         self.root_state.load_full()
     }
+}
 
+impl SnapshotRootSource for SnapshotPlanes {
+    fn load_root(&self) -> Arc<WorldStateSnapshot> {
+        self.root_state.load_full()
+    }
+}
+
+impl SnapshotPlanes {
     /// Update only provider-loading metadata, preserving the published world state.
     pub(super) fn mark_all_fully_loaded(&self, relations: &Relations) {
         self.root_state

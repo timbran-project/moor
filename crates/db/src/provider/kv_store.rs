@@ -17,6 +17,7 @@ use crate::{
     DatabaseBackend, DatabaseConfig, DatabaseOpenError, DatabaseRelation, RedbConfig,
     RelationCompactionResult, StorageMaintenanceStats, TableConfig,
     provider::{
+        backing_store::{BackingStore, RedbBackingStore, WAL_REDB_FILE_NAME},
         fjall_format::{self, CURRENT_DB_VERSION, VERSION_KEY},
         fjall_maintenance,
     },
@@ -133,6 +134,7 @@ impl RedbDatabase {
 pub(crate) enum KvDatabase {
     Fjall(fjall::Database),
     Redb(RedbDatabase),
+    WalRedb(RedbBackingStore),
 }
 
 impl KvDatabase {
@@ -152,11 +154,23 @@ impl KvDatabase {
         match config.backend {
             DatabaseBackend::Fjall => Self::open_fjall(path),
             DatabaseBackend::Redb => Self::open_redb(path, &config.redb),
+            DatabaseBackend::WalRedb => {
+                let (store, fresh) = RedbBackingStore::open(path, &config.redb)?;
+                Ok((Self::WalRedb(store), fresh))
+            }
         }
     }
 
     fn open_fjall(path: &Path) -> Result<(Self, bool), DatabaseOpenError> {
         let path_buf = path.to_path_buf();
+        if path.join(WAL_REDB_FILE_NAME).exists() {
+            return Err(DatabaseOpenError::Format {
+                path: path_buf,
+                detail: format!(
+                    "Directory contains a wal-redb database ({WAL_REDB_FILE_NAME}); open it with backend=wal-redb"
+                ),
+            });
+        }
         if path.join(REDB_FILE_NAME).exists() {
             return Err(DatabaseOpenError::Format {
                 path: path_buf,
@@ -189,6 +203,14 @@ impl KvDatabase {
             return Err(DatabaseOpenError::Open {
                 path: path_buf,
                 detail: "Database path exists and is not a directory".to_string(),
+            });
+        }
+        if path.join(WAL_REDB_FILE_NAME).exists() {
+            return Err(DatabaseOpenError::Format {
+                path: path_buf,
+                detail: format!(
+                    "Directory contains a wal-redb database ({WAL_REDB_FILE_NAME}); open it with backend=wal-redb"
+                ),
             });
         }
         if path.join("version").exists() && !path.join(REDB_FILE_NAME).exists() {
@@ -292,6 +314,18 @@ impl KvDatabase {
                     name,
                 })
             }
+            Self::WalRedb(store) => {
+                let relation =
+                    DatabaseRelation::named(name).ok_or_else(|| DatabaseOpenError::Keyspace {
+                        path: db_path.to_path_buf(),
+                        keyspace: name,
+                        detail: format!("unknown relation '{name}' for wal-redb"),
+                    })?;
+                Ok(KvPartition::WalBacking {
+                    store: store.clone(),
+                    relation,
+                })
+            }
         }
     }
 
@@ -311,6 +345,10 @@ impl KvDatabase {
                 Ok(KvPartition::Fjall(keyspace))
             }
             Self::Redb(_) => self.open_partition("sequences", None, db_path),
+            Self::WalRedb(store) => Ok(KvPartition::WalBacking {
+                store: store.clone(),
+                relation: DatabaseRelation::ObjectLocation,
+            }),
         }
     }
 
@@ -318,6 +356,7 @@ impl KvDatabase {
         match self {
             Self::Fjall(db) => db.disk_space().unwrap_or_default(),
             Self::Redb(redb) => redb.disk_space(),
+            Self::WalRedb(store) => store.disk_bytes(),
         }
     }
 
@@ -336,6 +375,10 @@ impl KvDatabase {
             },
             Self::Redb(redb) => StorageMaintenanceStats {
                 disk_bytes: redb.disk_space(),
+                ..StorageMaintenanceStats::default()
+            },
+            Self::WalRedb(store) => StorageMaintenanceStats {
+                disk_bytes: store.disk_bytes(),
                 ..StorageMaintenanceStats::default()
             },
         }
@@ -477,6 +520,10 @@ pub(crate) enum KvPartition {
         db: Arc<RwLock<redb::Database>>,
         name: &'static str,
     },
+    WalBacking {
+        store: RedbBackingStore,
+        relation: DatabaseRelation,
+    },
 }
 
 impl KvPartition {
@@ -496,6 +543,7 @@ impl KvPartition {
                     .map_err(|e| e.to_string())?
                     .map(|guard| ByteView::from(guard.value())))
             }
+            Self::WalBacking { store, relation } => store.get(*relation, key),
         }
     }
 
@@ -511,6 +559,9 @@ impl KvPartition {
                     table.insert(key, value).map_err(|e| e.to_string())?;
                 }
                 write_txn.commit().map_err(|e| e.to_string())
+            }
+            Self::WalBacking { .. } => {
+                Err("direct partition insert is unsupported on wal-redb".to_string())
             }
         }
     }
@@ -528,6 +579,9 @@ impl KvPartition {
                 }
                 write_txn.commit().map_err(|e| e.to_string())
             }
+            Self::WalBacking { .. } => {
+                Err("direct partition remove is unsupported on wal-redb".to_string())
+            }
         }
     }
 
@@ -542,6 +596,10 @@ impl KvPartition {
                 let range = table.range_owned(..).map_err(|e| e.to_string())?;
                 Ok(KvIter::Redb(Box::new(range)))
             }
+            Self::WalBacking { .. } => Err(
+                "direct partition iter is unsupported on wal-redb (uses BackingStore::scan_relation)"
+                    .to_string(),
+            ),
         }
     }
 
@@ -556,6 +614,9 @@ impl KvPartition {
                 let range = table.range_owned(start..=end).map_err(|e| e.to_string())?;
                 Ok(KvIter::Redb(Box::new(range)))
             }
+            Self::WalBacking { .. } => {
+                Err("direct partition range is unsupported on wal-redb".to_string())
+            }
         }
     }
 
@@ -563,7 +624,7 @@ impl KvPartition {
     pub(crate) fn as_fjall(&self) -> Option<&fjall::Keyspace> {
         match self {
             Self::Fjall(keyspace) => Some(keyspace),
-            Self::Redb { .. } => None,
+            Self::Redb { .. } | Self::WalBacking { .. } => None,
         }
     }
 }

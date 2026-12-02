@@ -164,19 +164,29 @@ impl<'db> PreparedCommit<'db> {
             checkers.build_snapshot(&current_root, tx_timestamp, combined_caches, bloom.clone());
         drop(_t);
 
-        let admission =
-            db.batch_writer
-                .admit_commit(tx_timestamp)
-                .map_err(|error| match error {
-                    CommitAdmissionError::Timeout { waited } => {
-                        PrepareError::Database(WorldStateError::DatabaseOverloaded(waited))
-                    }
-                    CommitAdmissionError::Unavailable => {
-                        PrepareError::Database(WorldStateError::DatabaseError(
-                            "Database commit queue admission is unavailable".to_string(),
-                        ))
-                    }
-                })?;
+        let estimated_bytes = if db.batch_writer.is_wal_backed() {
+            relation_ws.estimated_wal_bytes()
+        } else {
+            0
+        };
+        let admission = db
+            .batch_writer
+            .admit_commit(tx_timestamp, estimated_bytes)
+            .map_err(|error| match error {
+                CommitAdmissionError::Timeout { waited } => {
+                    PrepareError::Database(WorldStateError::DatabaseOverloaded(waited))
+                }
+                CommitAdmissionError::Unavailable => {
+                    PrepareError::Database(WorldStateError::DatabaseError(
+                        "Database commit queue admission is unavailable".to_string(),
+                    ))
+                }
+                CommitAdmissionError::TooLarge { bytes, max_bytes } => {
+                    PrepareError::Database(WorldStateError::DatabaseError(format!(
+                        "Commit payload ({bytes} bytes) exceeds maximum WAL record size ({max_bytes} bytes)"
+                    )))
+                }
+            })?;
 
         Ok(Self {
             data: CommitData {
@@ -265,34 +275,58 @@ impl PublishedCommit<'_> {
             mutations_made: true,
             timestamp: tx_timestamp.0,
         };
-        let mut batch = match db.relations.working_sets_to_batch(
-            working_sets,
-            publication_version,
-            tx_timestamp,
-        ) {
-            Ok(batch) => batch,
-            Err(error) => {
-                report_persistence_failure(&format!(
-                    "failed to encode transaction {publication_version}: {error}"
-                ));
-                return result;
-            }
-        };
         let dirty_sequences = db.sequences.claim_dirty();
-        for i in 0_usize..super::super::SEQUENCE_COUNT {
-            if dirty_sequences & (1_u16 << i) == 0 {
-                continue;
+        match &db.batch_writer {
+            super::super::PersistencePipeline::Direct(bw) => {
+                let mut batch = match db.relations.working_sets_to_batch(
+                    working_sets,
+                    publication_version,
+                    tx_timestamp,
+                ) {
+                    Ok(batch) => batch,
+                    Err(error) => {
+                        report_persistence_failure(&format!(
+                            "failed to encode transaction {publication_version}: {error}"
+                        ));
+                        return result;
+                    }
+                };
+                for i in 0_usize..super::super::SEQUENCE_COUNT {
+                    if dirty_sequences & (1_u16 << i) == 0 {
+                        continue;
+                    }
+                    batch.insert_encoded(
+                        db.sequences_partition.clone(),
+                        i.to_le_bytes().as_slice(),
+                        db.sequences.load(i).to_le_bytes().as_slice(),
+                    );
+                }
+                if let Err(error) = bw.write(batch, admission) {
+                    report_persistence_failure(&format!(
+                        "failed to enqueue transaction {publication_version}: {error}"
+                    ));
+                }
             }
-            batch.insert_encoded(
-                db.sequences_partition.clone(),
-                i.to_le_bytes().as_slice(),
-                db.sequences.load(i).to_le_bytes().as_slice(),
-            );
-        }
-        if let Err(error) = db.batch_writer.write(batch, admission) {
-            report_persistence_failure(&format!(
-                "failed to enqueue transaction {publication_version}: {error}"
-            ));
+            super::super::PersistencePipeline::WalBacked(wal) => {
+                let mut seqs = Vec::new();
+                for i in 0_usize..super::super::SEQUENCE_COUNT {
+                    if dirty_sequences & (1_u16 << i) == 0 {
+                        continue;
+                    }
+                    seqs.push((i as u8, db.sequences.load(i)));
+                }
+                if let Err(error) = wal.write(
+                    publication_version,
+                    tx_timestamp,
+                    working_sets,
+                    seqs,
+                    admission,
+                ) {
+                    report_persistence_failure(&format!(
+                        "failed to enqueue WAL transaction {publication_version}: {error}"
+                    ));
+                }
+            }
         }
         result
     }
