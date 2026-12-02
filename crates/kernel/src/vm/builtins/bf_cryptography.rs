@@ -15,6 +15,7 @@
 
 use std::{io::Write, str::FromStr};
 
+#[allow(deprecated)]
 use age::{
     Decryptor, Encryptor, Recipient as AgeRecipient,
     secrecy::{ExposeSecret, SecretString},
@@ -84,6 +85,7 @@ fn bf_age_generate_keypair(bf_args: &mut BfCallState<'_>) -> Result<BfRet, BfErr
     };
 
     // Generate a new X25519 identity (keypair)
+    #[allow(deprecated)]
     let identity = Identity::generate();
     let public_key = identity.to_public().to_string();
     let private_key = identity.to_string().expose_secret().to_string();
@@ -170,10 +172,12 @@ fn bf_age_encrypt(bf_args: &mut BfCallState<'_>) -> Result<BfRet, BfErr> {
             }
         };
 
+        #[allow(deprecated)]
         if let Ok(x25519_recipient) = recipient_str.parse::<Recipient>() {
             recipients.push(Box::new(x25519_recipient) as Box<dyn AgeRecipient>);
             continue;
         }
+        #[allow(deprecated)]
         let ssh_recipient = age::ssh::Recipient::from_str(&recipient_str).map_err(|_| {
             warn!("Failed to create age recipient from SSH key");
             BfErr::ErrValue(
@@ -1350,6 +1354,7 @@ mod tests {
 -----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABDKNfdyqN\nYBiR8uz5QO7qiYAAAAGAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAII6YG6rm97XEljMO\nTBd4OfRaKu3RZHqrShXmbiBuJ7sgAAAAkBdGhO7K8eEAmoayaMXrJDI4xpD3bAHpZNHsv3\nQSUJm0hTZ8G41XhEn66Njnr6Wv85p/iDAbPuCBxfXGViJA3oI6jJQftQBKsugPJJng8BCZ\nZkDu+VQn0oVh1lvTG/3AlROH7+pqCqQTELwJ1IOrcC+9LEdaKlNmG+oTW5oESkyOj0oV7M\nMmgNk1u9oUfyXsgg==\n-----END OPENSSH PRIVATE KEY-----";
 
     fn encrypt_to(recipient: &str, message: &str) -> Vec<u8> {
+        #[allow(deprecated)]
         let recipient = age::ssh::Recipient::from_str(recipient).expect("recipient parses");
         let encryptor =
             Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient)).unwrap();
@@ -1364,6 +1369,7 @@ mod tests {
     fn a_public_key_goes_to_age_unchanged() {
         // The builtin no longer rewrites the key before handing it over. A key
         // with a comment part parses, as it did through ssh-key's round trip.
+        #[allow(deprecated)]
         let recipient = age::ssh::Recipient::from_str(ED25519_PUBLIC).expect("key parses");
         assert_eq!(
             recipient.to_string(),
@@ -1403,10 +1409,9 @@ mod tests {
 
     #[test]
     fn invalid_key_text_is_refused() {
-        assert!(
-            age::ssh::Recipient::from_str("not a key").is_err(),
-            "garbage must not parse as a recipient"
-        );
+        #[allow(deprecated)]
+        let parsed = age::ssh::Recipient::from_str("not a key");
+        assert!(parsed.is_err(), "garbage must not parse as a recipient");
         let mut buffer =
             std::io::Cursor::new("-----BEGIN OPENSSH PRIVATE KEY-----\nzzz".as_bytes());
         assert!(age::ssh::Identity::from_buffer(&mut buffer, None).is_err());

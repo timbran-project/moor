@@ -1192,6 +1192,7 @@ mod tests {
         event_id: Uuid,
     ) -> LoggedNarrativeEvent {
         // Generate a test key for encryption (all events must be encrypted)
+        #[allow(deprecated)]
         let identity = age::x25519::Identity::generate();
         let pubkey = identity.to_public().to_string();
 
@@ -1342,6 +1343,7 @@ mod tests {
     #[test]
     fn test_encryption_roundtrip() {
         // Generate a key pair
+        #[allow(deprecated)]
         let identity = age::x25519::Identity::generate();
         let pubkey = identity.to_public().to_string();
         let seckey = identity.to_string();

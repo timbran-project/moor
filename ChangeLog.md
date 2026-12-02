@@ -71,6 +71,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ``No enclosing loop named `outer` @ 1/25``. It was `Could not find loop with id @ 1/25: outer`,
   and the telnet and web clients each worded it differently. Code that matches on the old text of
   the error from `eval()` or `set_verb_code()` needs updating.
+- `age_encrypt()` and `age_decrypt()` now reject a key whose prefix is in the wrong case: an `age1`
+  public key written in capital letters, or an `AGE-SECRET-KEY-1` private key written in lower case.
+  Such a key counts as an invalid key. Keys from `age_generate_keypair()` are not affected.
 
 ### Fixed
 
