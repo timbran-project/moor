@@ -20,9 +20,9 @@ use thiserror::Error;
 
 use crate::{
     format::{
-        HeaderDecode, RECORD_HEADER_LEN, RecordHeader, RecordKind, SEGMENT_HEADER_LEN,
-        SegmentHeader, is_temp_segment_file, parse_segment_file_name, segment_file_name,
-        segment_tmp_file_name,
+        HeaderDecode, RECORD_HEADER_LEN, RECORD_MAGIC_COMMIT, RECORD_MAGIC_SEGMENT_END,
+        RecordHeader, RecordKind, SEGMENT_HEADER_LEN, SegmentHeader, is_temp_segment_file,
+        parse_segment_file_name, segment_file_name, segment_tmp_file_name,
     },
     fs::{OsWalFs, WalFile, WalFs, read_exact_or_eof, write_all_at},
 };
@@ -194,6 +194,7 @@ impl<FS: WalFs> Wal<FS> {
         let mut prev_seg_last_version: Option<u64> = None;
 
         let total_segments = segment_files.len();
+        let had_existing_segments = total_segments > 0;
         for (idx, (filename_first_ver, path)) in segment_files.into_iter().enumerate() {
             let is_last = idx + 1 == total_segments;
             let mut file = fs.open_read_write(&path, false)?;
@@ -233,33 +234,58 @@ impl<FS: WalFs> Wal<FS> {
                     ),
                 });
             }
-            if let Some(prev_last) = prev_seg_last_version
-                && (seg_hdr.prev_last_version != prev_last
-                    || seg_hdr.first_version != prev_last + 1)
-            {
+            if seg_hdr.prev_last_version.saturating_add(1) != seg_hdr.first_version {
                 return Err(WalError::Corruption {
                     path,
                     detail: format!(
-                        "segment discontinuity: previous ended at {prev_last}, this starts at {} (prev_last={})",
+                        "segment header version mismatch: first_version {} != prev_last_version {} + 1",
                         seg_hdr.first_version, seg_hdr.prev_last_version
                     ),
                 });
+            }
+            if let Some(prev_last) = prev_seg_last_version {
+                if seg_hdr.first_version <= prev_last {
+                    return Err(WalError::Corruption {
+                        path,
+                        detail: format!(
+                            "overlapping segments: previous ended at {prev_last}, this starts at {}",
+                            seg_hdr.first_version
+                        ),
+                    });
+                }
+                // A gap strictly at or below `store_applied_version` can occur when a crash
+                // interrupts `trim_below` before `sync_dir` persists all unlinks. Any gap above
+                // `store_applied_version` means unapplied history is missing.
+                if seg_hdr.first_version != prev_last + 1
+                    && seg_hdr.prev_last_version > store_applied_version
+                {
+                    return Err(WalError::Corruption {
+                        path,
+                        detail: format!(
+                            "segment discontinuity: previous ended at {prev_last}, this starts at {} (prev_last={})",
+                            seg_hdr.first_version, seg_hdr.prev_last_version
+                        ),
+                    });
+                }
             }
 
             let mut offset = SEGMENT_HEADER_LEN as u64;
             let mut seg_last_version = seg_hdr.prev_last_version;
             let mut seg_has_records = false;
             let mut seg_sealed = false;
+            // Defer on-disk truncation until validation succeeds so failed opens never mutate the WAL.
+            let mut pending_truncate: Option<(u64, bool)> = None;
 
             while offset < file_len {
                 let mut rec_hdr_bytes = [0u8; RECORD_HEADER_LEN];
                 let n = read_exact_or_eof(&file, offset, &mut rec_hdr_bytes)?;
                 if n < RECORD_HEADER_LEN {
+                    // Fewer than `RECORD_HEADER_LEN` bytes remain. On the final segment, all-zero
+                    // bytes can come from clean preallocation clamped to `max_segment_bytes`; any
+                    // non-zero byte indicates a torn header write.
+                    let is_torn_tail = rec_hdr_bytes[..n].iter().any(|&b| b != 0);
                     if is_last {
-                        // Torn header on final segment -> truncate tail cleanly.
-                        truncated_tail_bytes += file_len - offset;
-                        file.set_len(offset)?;
-                        file.sync_data()?;
+                        pending_truncate = Some((offset, is_torn_tail));
                         break;
                     }
                     return Err(WalError::Corruption {
@@ -278,20 +304,38 @@ impl<FS: WalFs> Wal<FS> {
                                 ),
                             });
                         }
-                        // A zeroed header ends the log. Everything before it was synced in
-                        // order, so anything after it was never reported durable: it is either
-                        // the zero-filled tail, or blocks of unsynced records that reached the
-                        // disk without the blocks before them.
-                        truncated_tail_bytes += file_len - offset;
-                        file.set_len(offset)?;
-                        file.sync_data()?;
+                        // A zeroed header ends the log unless a valid later commit or segment seal
+                        // survives after it (which indicates interior damage rather than an
+                        // unsynced tail). Clean zero-filled preallocation is not a torn tail.
+                        let is_torn_tail = !is_all_zeros(&file, offset, file_len)?;
+                        if is_torn_tail
+                            && has_surviving_later_record_or_seal(
+                                &file,
+                                offset + RECORD_HEADER_LEN as u64,
+                                file_len,
+                                seg_last_version,
+                            )?
+                        {
+                            return Err(WalError::Corruption {
+                                path,
+                                detail: format!(
+                                    "zeroed record header at offset {offset} precedes surviving later commit or seal"
+                                ),
+                            });
+                        }
+                        pending_truncate = Some((offset, is_torn_tail));
                         break;
                     }
                     HeaderDecode::Corrupt => {
-                        if is_last {
-                            truncated_tail_bytes += file_len - offset;
-                            file.set_len(offset)?;
-                            file.sync_data()?;
+                        if is_last
+                            && !has_surviving_later_record_or_seal(
+                                &file,
+                                offset + 1,
+                                file_len,
+                                seg_last_version,
+                            )?
+                        {
+                            pending_truncate = Some((offset, true));
                             break;
                         }
                         return Err(WalError::Corruption {
@@ -314,9 +358,7 @@ impl<FS: WalFs> Wal<FS> {
                             if offset < file_len {
                                 if is_last {
                                     verify_all_zeros(&file, offset, file_len, &path)?;
-                                    truncated_tail_bytes += file_len - offset;
-                                    file.set_len(offset)?;
-                                    file.sync_data()?;
+                                    pending_truncate = Some((offset, false));
                                 } else {
                                     return Err(WalError::Corruption {
                                         path,
@@ -349,10 +391,15 @@ impl<FS: WalFs> Wal<FS> {
                             let payload_offset = offset + RECORD_HEADER_LEN as u64;
                             let end_offset = payload_offset + payload_len as u64;
                             if end_offset > file_len {
-                                if is_last {
-                                    truncated_tail_bytes += file_len - offset;
-                                    file.set_len(offset)?;
-                                    file.sync_data()?;
+                                if is_last
+                                    && !has_surviving_later_record_or_seal(
+                                        &file,
+                                        payload_offset,
+                                        file_len,
+                                        seg_last_version,
+                                    )?
+                                {
+                                    pending_truncate = Some((offset, true));
                                     break;
                                 }
                                 return Err(WalError::Corruption {
@@ -367,10 +414,15 @@ impl<FS: WalFs> Wal<FS> {
                             let read_payload =
                                 read_exact_or_eof(&file, payload_offset, &mut payload)?;
                             if read_payload != payload_len {
-                                if is_last {
-                                    truncated_tail_bytes += file_len - offset;
-                                    file.set_len(offset)?;
-                                    file.sync_data()?;
+                                if is_last
+                                    && !has_surviving_later_record_or_seal(
+                                        &file,
+                                        payload_offset,
+                                        file_len,
+                                        seg_last_version,
+                                    )?
+                                {
+                                    pending_truncate = Some((offset, true));
                                     break;
                                 }
                                 return Err(WalError::Corruption {
@@ -381,10 +433,15 @@ impl<FS: WalFs> Wal<FS> {
 
                             let actual_crc = crc32fast::hash(&payload);
                             if actual_crc != rec_hdr.payload_crc32 {
-                                if is_last {
-                                    truncated_tail_bytes += file_len - offset;
-                                    file.set_len(offset)?;
-                                    file.sync_data()?;
+                                if is_last
+                                    && !has_surviving_later_record_or_seal(
+                                        &file,
+                                        end_offset,
+                                        file_len,
+                                        seg_last_version,
+                                    )?
+                                {
+                                    pending_truncate = Some((offset, true));
                                     break;
                                 }
                                 return Err(WalError::Corruption {
@@ -427,8 +484,9 @@ impl<FS: WalFs> Wal<FS> {
                 }
             }
 
+            let has_torn_tail = pending_truncate.is_some_and(|(_, torn)| torn);
             if seg_has_records {
-                if is_last && truncated_tail_bytes > 0 && seg_last_version < store_applied_version {
+                if is_last && has_torn_tail && seg_last_version < store_applied_version {
                     return Err(WalError::Corruption {
                         path,
                         detail: format!(
@@ -438,11 +496,20 @@ impl<FS: WalFs> Wal<FS> {
                 }
                 prev_seg_last_version = Some(seg_last_version);
             } else if is_last {
-                if truncated_tail_bytes > 0 && seg_hdr.first_version <= store_applied_version {
+                if has_torn_tail && seg_hdr.first_version <= store_applied_version {
                     return Err(WalError::Corruption {
                         path,
                         detail: format!(
                             "corrupt first record at version {} <= store_applied_version {store_applied_version}",
+                            seg_hdr.first_version
+                        ),
+                    });
+                }
+                if seg_hdr.first_version > last_version + 1 {
+                    return Err(WalError::Corruption {
+                        path,
+                        detail: format!(
+                            "empty WAL segment starts at version {}, leaving a gap after version {last_version}",
                             seg_hdr.first_version
                         ),
                     });
@@ -455,15 +522,35 @@ impl<FS: WalFs> Wal<FS> {
                 });
             }
 
+            if let Some((trunc_offset, is_torn_tail)) = pending_truncate {
+                if is_torn_tail {
+                    truncated_tail_bytes += file_len - trunc_offset;
+                }
+                file.set_len(trunc_offset)?;
+            }
+
+            // Ensure any dirty bytes or seals left in the OS page cache by a crashed process are
+            // durable before open returns `last_version` or subsequent appends advance past them.
+            file.sync_data()?;
+
             if is_last && !seg_sealed {
-                active = Some(ActiveSegment {
-                    last_version: seg_last_version,
-                    has_records: seg_has_records,
-                    path,
-                    file,
-                    write_offset: offset,
-                    zeroed_until: offset,
-                });
+                if seg_last_version < store_applied_version {
+                    // This unsealed segment is strictly behind `store_applied_version`, so future
+                    // appends (`store_applied_version + 1`) cannot be written directly after it
+                    // without creating an internal version gap. Drop it so the next append opens a
+                    // fresh segment starting at `store_applied_version + 1`.
+                    drop(file);
+                    fs.remove_file(&path)?;
+                } else {
+                    active = Some(ActiveSegment {
+                        last_version: seg_last_version,
+                        has_records: seg_has_records,
+                        path,
+                        file,
+                        write_offset: offset,
+                        zeroed_until: offset,
+                    });
+                }
             } else {
                 sealed_segments.push(SealedSegment {
                     last_version: seg_last_version,
@@ -471,6 +558,12 @@ impl<FS: WalFs> Wal<FS> {
                     size_bytes: offset,
                 });
             }
+        }
+
+        // Persist directory entries for any recovered segment names (e.g., if a prior process
+        // crashed after renaming `.wal.tmp` -> `.wal` before `sync_dir`) and any cleanup unlinks.
+        if had_existing_segments {
+            fs.sync_dir(&dir)?;
         }
 
         let segment_count = sealed_segments.len() + usize::from(active.is_some());
@@ -513,7 +606,10 @@ impl<FS: WalFs> Wal<FS> {
 
     pub fn total_bytes(&self) -> u64 {
         let sealed: u64 = self.sealed_segments.iter().map(|s| s.size_bytes).sum();
-        let active = self.active.as_ref().map_or(0, |a| a.write_offset);
+        let active = self
+            .active
+            .as_ref()
+            .map_or(0, |a| a.zeroed_until.max(a.write_offset));
         sealed.saturating_add(active)
     }
 
@@ -541,7 +637,7 @@ impl<FS: WalFs> Wal<FS> {
         }
 
         // Validate contiguous monotonic versions before touching disk.
-        let mut batch_bytes = 0usize;
+        let mut total_batch_bytes = 0usize;
         for (expected, &(version, payload)) in (self.last_version + 1..).zip(records.iter()) {
             if version != expected {
                 return Err(WalError::Version(format!(
@@ -550,62 +646,93 @@ impl<FS: WalFs> Wal<FS> {
             }
             // Validate payload size up front.
             let _ = RecordHeader::commit(version, payload).map_err(WalError::Version)?;
-            batch_bytes = batch_bytes
+            total_batch_bytes = total_batch_bytes
                 .checked_add(RECORD_HEADER_LEN + payload.len())
                 .ok_or_else(|| WalError::Version("WAL batch byte size overflow".to_string()))?;
         }
 
-        // Rotate BEFORE writing if the current segment already has records and adding this batch
-        // would push it past `max_segment_bytes`.
-        let should_rotate_before = self.active.as_ref().is_some_and(|a| {
-            a.has_records
-                && a.write_offset.saturating_add(batch_bytes as u64) > self.config.max_segment_bytes
-        });
-        if should_rotate_before {
-            self.seal_active_segment()?;
+        let mut total_written = 0u64;
+        let mut cursor = 0usize;
+        while cursor < records.len() {
+            let first_rec_bytes = (RECORD_HEADER_LEN + records[cursor].1.len()) as u64;
+
+            // Rotate BEFORE writing if the current segment already has records and adding the
+            // next record would push it past `max_segment_bytes`.
+            let should_rotate_before = self.active.as_ref().is_some_and(|a| {
+                a.has_records
+                    && a.write_offset.saturating_add(first_rec_bytes)
+                        > self.config.max_segment_bytes
+            });
+            if should_rotate_before {
+                self.seal_active_segment()?;
+                self.has_unsynced_writes = false;
+            }
+
+            if self.active.is_none() {
+                let first_version = records[cursor].0;
+                self.open_new_segment(first_version, self.last_version)?;
+            }
+
+            // Pack as many consecutive records as fit inside `max_segment_bytes`, always taking at
+            // least one record so a single oversized record still fits whole in one segment.
+            let start_offset = self
+                .active
+                .as_ref()
+                .expect("active segment opened")
+                .write_offset;
+            let mut end = cursor + 1;
+            let mut chunk_bytes = first_rec_bytes as usize;
+            while end < records.len() {
+                let next_bytes = RECORD_HEADER_LEN + records[end].1.len();
+                if start_offset.saturating_add((chunk_bytes + next_bytes) as u64)
+                    > self.config.max_segment_bytes
+                {
+                    break;
+                }
+                chunk_bytes += next_bytes;
+                end += 1;
+            }
+
+            self.write_buf.clear();
+            self.write_buf.reserve(chunk_bytes);
+            for &(version, payload) in &records[cursor..end] {
+                let hdr = RecordHeader::commit(version, payload).map_err(WalError::Version)?;
+                self.write_buf.extend_from_slice(&hdr.encode());
+                self.write_buf.extend_from_slice(payload);
+            }
+
+            let active = self.active.as_mut().expect("active segment opened");
+            if let Err(err) = write_all_at(&mut active.file, active.write_offset, &self.write_buf) {
+                let msg = err.to_string();
+                self.failed = Some(msg);
+                return Err(WalError::Io(err));
+            }
+
+            let new_last = records[end - 1].0;
+            let chunk_len = self.write_buf.len() as u64;
+            active.write_offset += chunk_len;
+            active.zeroed_until = active.zeroed_until.max(active.write_offset);
+            active.last_version = new_last;
+            active.has_records = true;
+            self.last_version = new_last;
+            self.has_unsynced_writes = true;
+            total_written = total_written.saturating_add(chunk_len);
+
+            let has_more = end < records.len();
+            // If this write filled (or exceeded) max_segment_bytes, or more records remain in this
+            // batch for the next segment, seal it now (which syncs it) so future trims can unlink
+            // it immediately once applied.
+            if active.write_offset >= self.config.max_segment_bytes || has_more {
+                self.seal_active_segment()?;
+                self.has_unsynced_writes = false;
+            } else {
+                self.zero_fill_ahead(chunk_len)?;
+            }
+
+            cursor = end;
         }
 
-        if self.active.is_none() {
-            let first_version = records[0].0;
-            self.open_new_segment(first_version, self.last_version)?;
-        }
-
-        self.write_buf.clear();
-        self.write_buf.reserve(batch_bytes);
-        for &(version, payload) in records {
-            let hdr = RecordHeader::commit(version, payload).map_err(WalError::Version)?;
-            self.write_buf.extend_from_slice(&hdr.encode());
-            self.write_buf.extend_from_slice(payload);
-        }
-
-        let active = self.active.as_mut().expect("active segment opened");
-        if let Err(err) = write_all_at(&mut active.file, active.write_offset, &self.write_buf) {
-            let msg = err.to_string();
-            self.failed = Some(msg);
-            return Err(WalError::Io(err));
-        }
-
-        let new_last = records.last().expect("non-empty").0;
-        let batch_len = self.write_buf.len() as u64;
-        active.write_offset += batch_len;
-        active.zeroed_until = active.zeroed_until.max(active.write_offset);
-        active.last_version = new_last;
-        active.has_records = true;
-        self.last_version = new_last;
-        self.has_unsynced_writes = true;
-
-        let written = self.write_buf.len() as u64;
-
-        // If this write filled (or exceeded) max_segment_bytes, seal it now (which syncs it)
-        // so future trims can unlink it immediately once applied.
-        if active.write_offset >= self.config.max_segment_bytes {
-            self.seal_active_segment()?;
-            self.has_unsynced_writes = false;
-        } else {
-            self.zero_fill_ahead(batch_len)?;
-        }
-
-        Ok(written)
+        Ok(total_written)
     }
 
     /// Flush any unsynced writes on the active segment via `sync_data`.
@@ -637,16 +764,6 @@ impl<FS: WalFs> Wal<FS> {
             return Err(WalError::Failed(msg.clone()));
         }
 
-        // If the active segment contains only records <= through_version and has records, seal it
-        // so it can be reclaimed too (keeps disk usage flat after an apply catches up).
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|a| a.has_records && a.last_version <= through_version)
-        {
-            self.seal_active_segment()?;
-        }
-
         let mut deleted = 0usize;
         let mut keep = Vec::with_capacity(self.sealed_segments.len());
         for seg in self.sealed_segments.drain(..) {
@@ -662,6 +779,25 @@ impl<FS: WalFs> Wal<FS> {
             }
         }
         self.sealed_segments = keep;
+
+        // If the active segment contains only records <= through_version, unlink it directly
+        // without writing a seal record so space can still be reclaimed when the disk is full.
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.has_records && a.last_version <= through_version)
+        {
+            let active = self.active.take().expect("checked active");
+            let path = active.path;
+            drop(active.file);
+            self.has_unsynced_writes = false;
+            if let Err(err) = self.fs.remove_file(&path) {
+                let msg = err.to_string();
+                self.failed = Some(msg);
+                return Err(WalError::Io(err));
+            }
+            deleted += 1;
+        }
 
         if deleted > 0
             && let Err(err) = self.fs.sync_dir(&self.dir)
@@ -779,12 +915,95 @@ impl<FS: WalFs> Wal<FS> {
     }
 }
 
-fn verify_all_zeros<F: WalFile>(
+/// Scan `search_from..file_len` for any surviving valid `SegmentEnd` seal or intact `Commit`
+/// record with `version > after_version`. Used before allowing tail truncation so interior
+/// damage preceding an acknowledged later commit or seal is never silently truncated away.
+fn has_surviving_later_record_or_seal<F: WalFile>(
+    file: &F,
+    search_from: u64,
+    file_len: u64,
+    after_version: u64,
+) -> io::Result<bool> {
+    if file_len.saturating_sub(search_from) < RECORD_HEADER_LEN as u64 {
+        return Ok(false);
+    }
+    const CHUNK_SIZE: usize = 64 * 1024;
+    let commit_magic = RECORD_MAGIC_COMMIT.to_le_bytes();
+    let end_magic = RECORD_MAGIC_SEGMENT_END.to_le_bytes();
+    let mut buf = vec![0u8; CHUNK_SIZE + RECORD_HEADER_LEN];
+    let mut pos = search_from;
+
+    while pos + RECORD_HEADER_LEN as u64 <= file_len {
+        let to_read = ((file_len - pos) as usize).min(buf.len());
+        let n = read_exact_or_eof(file, pos, &mut buf[..to_read])?;
+        if n < RECORD_HEADER_LEN {
+            break;
+        }
+        let scan_limit = n - RECORD_HEADER_LEN;
+        for i in 0..=scan_limit {
+            let magic = &buf[i..i + 4];
+            if magic != commit_magic && magic != end_magic {
+                continue;
+            }
+            let hdr_slice: [u8; RECORD_HEADER_LEN] =
+                buf[i..i + RECORD_HEADER_LEN].try_into().unwrap();
+            let HeaderDecode::Header(hdr) = RecordHeader::decode(&hdr_slice) else {
+                continue;
+            };
+            if hdr.version <= after_version {
+                continue;
+            }
+            match hdr.kind {
+                RecordKind::SegmentEnd => return Ok(true),
+                RecordKind::Commit => {
+                    let payload_off = pos + i as u64 + RECORD_HEADER_LEN as u64;
+                    let Some(payload_end) = payload_off.checked_add(hdr.payload_len as u64) else {
+                        continue;
+                    };
+                    if payload_end > file_len {
+                        continue;
+                    }
+                    if verify_payload_crc(
+                        file,
+                        payload_off,
+                        hdr.payload_len as u64,
+                        hdr.payload_crc32,
+                    )? {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        if pos + n as u64 >= file_len {
+            break;
+        }
+        pos += (scan_limit + 1) as u64;
+    }
+    Ok(false)
+}
+
+fn verify_payload_crc<F: WalFile>(
     file: &F,
     mut offset: u64,
-    file_len: u64,
-    path: &Path,
-) -> Result<(), WalError> {
+    mut remaining: u64,
+    expected_crc: u32,
+) -> io::Result<bool> {
+    let mut hasher = crc32fast::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(buf.len());
+        let n = read_exact_or_eof(file, offset, &mut buf[..to_read])?;
+        if n == 0 {
+            return Ok(false);
+        }
+        hasher.update(&buf[..n]);
+        offset += n as u64;
+        remaining -= n as u64;
+    }
+    Ok(hasher.finalize() == expected_crc)
+}
+
+fn is_all_zeros<F: WalFile>(file: &F, mut offset: u64, file_len: u64) -> io::Result<bool> {
     let mut buf = [0u8; 4096];
     while offset < file_len {
         let to_read = ((file_len - offset) as usize).min(buf.len());
@@ -793,14 +1012,24 @@ fn verify_all_zeros<F: WalFile>(
             break;
         }
         if buf[..n].iter().any(|&b| b != 0) {
-            return Err(WalError::Corruption {
-                path: path.to_path_buf(),
-                detail: format!(
-                    "non-zero bytes found after zeroed end-of-log header near offset {offset}"
-                ),
-            });
+            return Ok(false);
         }
         offset += n as u64;
+    }
+    Ok(true)
+}
+
+fn verify_all_zeros<F: WalFile>(
+    file: &F,
+    offset: u64,
+    file_len: u64,
+    path: &Path,
+) -> Result<(), WalError> {
+    if !is_all_zeros(file, offset, file_len)? {
+        return Err(WalError::Corruption {
+            path: path.to_path_buf(),
+            detail: format!("non-zero bytes found after end-of-log header near offset {offset}"),
+        });
     }
     Ok(())
 }

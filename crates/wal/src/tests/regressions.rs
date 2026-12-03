@@ -16,7 +16,7 @@ use std::{fs, path::Path};
 use super::{LOG_ID, MemWalFs};
 use crate::{
     RecoveryReport, Wal, WalConfig, WalError,
-    format::{RECORD_HEADER_LEN, SEGMENT_HEADER_LEN, segment_file_name},
+    format::{RECORD_HEADER_LEN, SEGMENT_HEADER_LEN, SegmentHeader, segment_file_name},
     fs::{WalFile, WalFs, write_all_at},
 };
 
@@ -318,4 +318,146 @@ fn clean_preallocation_is_not_reported_as_a_torn_tail() {
         report.truncated_tail_bytes, 0,
         "a clean padded segment triggered the torn-tail warning"
     );
+}
+
+#[test]
+fn interior_corruption_in_active_segment_preserves_later_commits() {
+    let config = unpadded(4096);
+
+    // 1. Damaged payload on v2 while v3 remains intact.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let damaged = damage_second_payload(dir.path(), config);
+        let result = Wal::open(dir.path(), config, LOG_ID, 0, |_, _| Ok(()));
+        assert!(
+            matches!(result, Err(WalError::Corruption { .. })),
+            "recovery silently truncated intact v3 after damaged v2 payload"
+        );
+        assert_eq!(
+            fs::read(dir.path().join(segment_file_name(1))).unwrap(),
+            damaged
+        );
+    }
+
+    // 2. Damaged record header on v2 while v3 remains intact.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut wal, _) = Wal::open(dir.path(), config, LOG_ID, 0, |_, _| Ok(())).unwrap();
+        wal.append_batch(&[(1, b"a"), (2, b"b"), (3, b"c")])
+            .unwrap();
+        drop(wal);
+        let path = dir.path().join(segment_file_name(1));
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[ONE_RECORD as usize] ^= 1;
+        fs::write(&path, &bytes).unwrap();
+        let result = Wal::open(dir.path(), config, LOG_ID, 0, |_, _| Ok(()));
+        assert!(
+            matches!(result, Err(WalError::Corruption { .. })),
+            "recovery silently truncated intact v3 after damaged v2 header"
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    // 3. Zeroed record header on v2 while v3 remains intact.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut wal, _) = Wal::open(dir.path(), config, LOG_ID, 0, |_, _| Ok(())).unwrap();
+        wal.append_batch(&[(1, b"a"), (2, b"b"), (3, b"c")])
+            .unwrap();
+        drop(wal);
+        let path = dir.path().join(segment_file_name(1));
+        let mut bytes = fs::read(&path).unwrap();
+        let start = ONE_RECORD as usize;
+        bytes[start..start + RECORD_HEADER_LEN].fill(0);
+        fs::write(&path, &bytes).unwrap();
+        let result = Wal::open(dir.path(), config, LOG_ID, 0, |_, _| Ok(()));
+        assert!(
+            matches!(result, Err(WalError::Corruption { .. })),
+            "recovery silently truncated intact v3 after zeroed v2 header"
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn interior_corruption_in_padded_sealed_segment_preserves_later_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = unpadded(THREE_RECORDS);
+    let mut damaged = damage_second_payload(dir.path(), config);
+    // Append legal zero padding after the SegmentEnd seal.
+    damaged.extend_from_slice(&[0u8; 128]);
+    let path = dir.path().join(segment_file_name(1));
+    fs::write(&path, &damaged).unwrap();
+
+    let result = Wal::open(dir.path(), config, LOG_ID, 0, |_, _| Ok(()));
+    assert!(
+        matches!(result, Err(WalError::Corruption { .. })),
+        "recovery silently truncated a padded sealed segment with interior damage"
+    );
+    assert_eq!(fs::read(&path).unwrap(), damaged);
+}
+
+#[test]
+fn empty_segment_with_version_gap_is_rejected_without_reusing_it() {
+    let config = unpadded(4096);
+    let hdr = SegmentHeader::new(LOG_ID, 3, 2).encode().to_vec();
+    let seg3_path = Path::new(DIR).join(segment_file_name(3));
+
+    // At checkpoint 0, an empty segment starting at version 3 leaves a gap and must not be reused.
+    let fs = MemWalFs::from_files([(seg3_path.clone(), hdr.clone())].into_iter().collect());
+    assert!(matches!(
+        open(&fs, config, 0),
+        Err(WalError::Corruption { .. })
+    ));
+
+    // At checkpoint 2, the same empty segment matches the next append (version 3) and is reusable.
+    let fs_ok = MemWalFs::from_files([(seg3_path.clone(), hdr.clone())].into_iter().collect());
+    let (mut wal, report) = open(&fs_ok, config, 2).unwrap();
+    assert_eq!(report.last_version, 2);
+    wal.append_batch(&[(3, b"c")]).unwrap();
+    drop(wal);
+    assert_eq!(replay(fs_ok, config, 2).unwrap(), [(3, b"c".to_vec())]);
+
+    // At checkpoint 5, an empty stale segment starting at version 3 is removed so v6 succeeds.
+    let fs_stale = MemWalFs::from_files([(seg3_path, hdr)].into_iter().collect());
+    let (mut wal, report) = open(&fs_stale, config, 5).unwrap();
+    assert_eq!(report.last_version, 5);
+    wal.append_batch(&[(6, b"f")]).unwrap();
+    drop(wal);
+    assert_eq!(replay(fs_stale, config, 5).unwrap(), [(6, b"f".to_vec())]);
+}
+
+#[test]
+fn short_zero_padding_on_stale_segment_is_not_treated_as_torn_tail() {
+    let config = WalConfig {
+        max_segment_bytes: ONE_RECORD + 7,
+        prealloc_step_bytes: 4096,
+    };
+    let fs = MemWalFs::default();
+    let (mut wal, _) = open(&fs, config, 0).unwrap();
+    wal.append_batch(&[(1, b"a")]).unwrap();
+    drop(wal);
+
+    let seg_path = Path::new(DIR).join(segment_file_name(1));
+    assert_eq!(fs.snapshot_files()[&seg_path].len() as u64, ONE_RECORD + 7);
+
+    // Checkpoint is ahead of the clean, short-padded stale segment: recovery must succeed.
+    let (mut recovered, report) = open(&fs, config, 2).unwrap();
+    assert_eq!(report.truncated_tail_bytes, 0);
+    recovered.append_batch(&[(3, b"c")]).unwrap();
+    drop(recovered);
+    assert_eq!(replay(fs, config, 2).unwrap(), [(3, b"c".to_vec())]);
+
+    // Contrast: a non-zero byte in that 7-byte tail is still a torn header and fails open.
+    let fs_torn = MemWalFs::default();
+    let (mut wal, _) = open(&fs_torn, config, 0).unwrap();
+    wal.append_batch(&[(1, b"a")]).unwrap();
+    drop(wal);
+    let mut files = fs_torn.snapshot_files();
+    *files.get_mut(&seg_path).unwrap().last_mut().unwrap() = 0xFF;
+    let fs_torn = MemWalFs::from_files(files);
+    assert!(matches!(
+        open(&fs_torn, config, 2),
+        Err(WalError::Corruption { .. })
+    ));
 }
