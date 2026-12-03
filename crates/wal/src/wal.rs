@@ -20,9 +20,9 @@ use thiserror::Error;
 
 use crate::{
     format::{
-        HeaderDecode, RECORD_HEADER_LEN, RECORD_MAGIC_COMMIT, RECORD_MAGIC_SEGMENT_END,
-        RecordHeader, RecordKind, SEGMENT_HEADER_LEN, SegmentHeader, is_temp_segment_file,
-        parse_segment_file_name, segment_file_name, segment_tmp_file_name,
+        HeaderDecode, MAX_RECORD_PAYLOAD_BYTES, RECORD_HEADER_LEN, RECORD_MAGIC_COMMIT,
+        RECORD_MAGIC_SEGMENT_END, RecordHeader, RecordKind, SEGMENT_HEADER_LEN, SegmentHeader,
+        is_temp_segment_file, parse_segment_file_name, segment_file_name, segment_tmp_file_name,
     },
     fs::{OsWalFs, WalFile, WalFs, read_exact_or_eof, write_all_at},
 };
@@ -30,9 +30,21 @@ use crate::{
 pub const DEFAULT_MAX_SEGMENT_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
 pub const DEFAULT_PREALLOC_STEP_BYTES: u64 = 1024 * 1024; // 1 MiB
 
+/// Initial zero-fill preallocation step for newly opened segments (clamped to
+/// `WalConfig::prealloc_step_bytes`), doubling as the active segment grows so short-lived
+/// frequently-trimmed segments do not zero-fill a full 1 MiB immediately.
+const MIN_PREALLOC_STEP_BYTES: u64 = 64 * 1024; // 64 KiB
+
 /// Batches at least this large extend the file themselves, so zero-filling ahead of them would
 /// only add writes.
 const PREALLOC_MAX_BATCH_DIVISOR: u64 = 4;
+
+/// Sequential read buffer size used during WAL recovery for small headers and payloads.
+const RECOVERY_READ_BUF_BYTES: usize = 64 * 1024;
+
+/// Singleton records at or above this payload size bypass `write_buf` and write header + payload
+/// directly to avoid a full payload copy and permanent `write_buf` capacity retention.
+const DIRECT_WRITE_THRESHOLD_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WalConfig {
@@ -275,10 +287,12 @@ impl<FS: WalFs> Wal<FS> {
             let mut seg_sealed = false;
             // Defer on-disk truncation until validation succeeds so failed opens never mutate the WAL.
             let mut pending_truncate: Option<(u64, bool)> = None;
+            let mut reader = SeqReader::new(&file);
+            let mut payload_buf = Vec::new();
 
             while offset < file_len {
                 let mut rec_hdr_bytes = [0u8; RECORD_HEADER_LEN];
-                let n = read_exact_or_eof(&file, offset, &mut rec_hdr_bytes)?;
+                let n = reader.read_exact_or_eof(offset, &mut rec_hdr_bytes)?;
                 if n < RECORD_HEADER_LEN {
                     // Fewer than `RECORD_HEADER_LEN` bytes remain. On the final segment, all-zero
                     // bytes can come from clean preallocation clamped to `max_segment_bytes`; any
@@ -410,9 +424,9 @@ impl<FS: WalFs> Wal<FS> {
                                 });
                             }
 
-                            let mut payload = vec![0u8; payload_len];
+                            payload_buf.resize(payload_len, 0);
                             let read_payload =
-                                read_exact_or_eof(&file, payload_offset, &mut payload)?;
+                                reader.read_exact_or_eof(payload_offset, &mut payload_buf)?;
                             if read_payload != payload_len {
                                 if is_last
                                     && !has_surviving_later_record_or_seal(
@@ -431,7 +445,7 @@ impl<FS: WalFs> Wal<FS> {
                                 });
                             }
 
-                            let actual_crc = crc32fast::hash(&payload);
+                            let actual_crc = crc32fast::hash(&payload_buf);
                             if actual_crc != rec_hdr.payload_crc32 {
                                 if is_last
                                     && !has_surviving_later_record_or_seal(
@@ -470,7 +484,7 @@ impl<FS: WalFs> Wal<FS> {
                                         ),
                                     });
                                 }
-                                visitor(rec_hdr.version, &payload).map_err(|detail| {
+                                visitor(rec_hdr.version, &payload_buf).map_err(|detail| {
                                     WalError::Replay {
                                         version: rec_hdr.version,
                                         detail,
@@ -613,6 +627,11 @@ impl<FS: WalFs> Wal<FS> {
         sealed.saturating_add(active)
     }
 
+    #[cfg(test)]
+    pub(crate) fn write_buf_capacity(&self) -> usize {
+        self.write_buf.capacity()
+    }
+
     /// Append a contiguous batch of `(version, payload)` commit records in one write + `sync_data`.
     ///
     /// Returns the total framed bytes written (including headers).
@@ -636,7 +655,7 @@ impl<FS: WalFs> Wal<FS> {
             return Ok(0);
         }
 
-        // Validate contiguous monotonic versions before touching disk.
+        // Validate contiguous monotonic versions and payload lengths before touching disk.
         let mut total_batch_bytes = 0usize;
         for (expected, &(version, payload)) in (self.last_version + 1..).zip(records.iter()) {
             if version != expected {
@@ -644,8 +663,13 @@ impl<FS: WalFs> Wal<FS> {
                     "expected next WAL version {expected}, got {version}"
                 )));
             }
-            // Validate payload size up front.
-            let _ = RecordHeader::commit(version, payload).map_err(WalError::Version)?;
+            if payload.len() > MAX_RECORD_PAYLOAD_BYTES as usize {
+                return Err(WalError::Version(format!(
+                    "WAL record payload {} bytes exceeds max {}",
+                    payload.len(),
+                    MAX_RECORD_PAYLOAD_BYTES
+                )));
+            }
             total_batch_bytes = total_batch_bytes
                 .checked_add(RECORD_HEADER_LEN + payload.len())
                 .ok_or_else(|| WalError::Version("WAL batch byte size overflow".to_string()))?;
@@ -693,23 +717,52 @@ impl<FS: WalFs> Wal<FS> {
                 end += 1;
             }
 
-            self.write_buf.clear();
-            self.write_buf.reserve(chunk_bytes);
-            for &(version, payload) in &records[cursor..end] {
-                let hdr = RecordHeader::commit(version, payload).map_err(WalError::Version)?;
-                self.write_buf.extend_from_slice(&hdr.encode());
-                self.write_buf.extend_from_slice(payload);
-            }
+            let chunk_len = if end == cursor + 1
+                && records[cursor].1.len() >= DIRECT_WRITE_THRESHOLD_BYTES
+            {
+                // Write oversized singletons directly (24-byte header + payload) without staging
+                // into `self.write_buf`, avoiding a full payload copy and permanent heap retention.
+                let (version, payload) = records[cursor];
+                let hdr_bytes = RecordHeader::commit(version, payload)
+                    .map_err(WalError::Version)?
+                    .encode();
+                let active = self.active.as_mut().expect("active segment opened");
+                let write_res = write_all_at(&mut active.file, active.write_offset, &hdr_bytes)
+                    .and_then(|()| {
+                        write_all_at(
+                            &mut active.file,
+                            active.write_offset + RECORD_HEADER_LEN as u64,
+                            payload,
+                        )
+                    });
+                if let Err(err) = write_res {
+                    let msg = err.to_string();
+                    self.failed = Some(msg);
+                    return Err(WalError::Io(err));
+                }
+                (RECORD_HEADER_LEN + payload.len()) as u64
+            } else {
+                self.write_buf.clear();
+                self.write_buf.reserve(chunk_bytes);
+                for &(version, payload) in &records[cursor..end] {
+                    let hdr = RecordHeader::commit(version, payload).map_err(WalError::Version)?;
+                    self.write_buf.extend_from_slice(&hdr.encode());
+                    self.write_buf.extend_from_slice(payload);
+                }
+
+                let active = self.active.as_mut().expect("active segment opened");
+                if let Err(err) =
+                    write_all_at(&mut active.file, active.write_offset, &self.write_buf)
+                {
+                    let msg = err.to_string();
+                    self.failed = Some(msg);
+                    return Err(WalError::Io(err));
+                }
+                self.write_buf.len() as u64
+            };
 
             let active = self.active.as_mut().expect("active segment opened");
-            if let Err(err) = write_all_at(&mut active.file, active.write_offset, &self.write_buf) {
-                let msg = err.to_string();
-                self.failed = Some(msg);
-                return Err(WalError::Io(err));
-            }
-
             let new_last = records[end - 1].0;
-            let chunk_len = self.write_buf.len() as u64;
             active.write_offset += chunk_len;
             active.zeroed_until = active.zeroed_until.max(active.write_offset);
             active.last_version = new_last;
@@ -811,16 +864,25 @@ impl<FS: WalFs> Wal<FS> {
     }
 
     /// Zero-fill the next step of the active segment once the write position has used up the
-    /// previous one. The next `sync` makes the new length durable along with the records.
+    /// previous one. The step starts small (`MIN_PREALLOC_STEP_BYTES`) and doubles up to
+    /// `config.prealloc_step_bytes` as the segment grows so short-lived trimmed segments avoid
+    /// unnecessary preallocation writes while active segments retain large-step sync speed.
     fn zero_fill_ahead(&mut self, batch_len: u64) -> Result<(), WalError> {
-        let step = self.config.prealloc_step_bytes;
-        if step == 0 || batch_len >= step / PREALLOC_MAX_BATCH_DIVISOR {
+        let max_step = self.config.prealloc_step_bytes;
+        if max_step == 0 {
             return Ok(());
         }
         let Some(active) = self.active.as_mut() else {
             return Ok(());
         };
         if active.write_offset < active.zeroed_until {
+            return Ok(());
+        }
+        let mut step = MIN_PREALLOC_STEP_BYTES.min(max_step);
+        while step < max_step && active.write_offset >= step {
+            step = step.saturating_mul(2).min(max_step);
+        }
+        if batch_len >= step / PREALLOC_MAX_BATCH_DIVISOR {
             return Ok(());
         }
         let target = (active.write_offset / step + 1)
@@ -1032,4 +1094,58 @@ fn verify_all_zeros<F: WalFile>(
         });
     }
     Ok(())
+}
+
+/// Sequential buffered reader for WAL recovery.
+///
+/// Serves small headers and payloads from a 64 KiB buffer to avoid issuing two `pread` syscalls
+/// per record, while reading large payloads (`>= RECOVERY_READ_BUF_BYTES`) directly.
+struct SeqReader<'a, F: WalFile> {
+    file: &'a F,
+    buf: Vec<u8>,
+    buf_offset: u64,
+    buf_len: usize,
+}
+
+impl<'a, F: WalFile> SeqReader<'a, F> {
+    fn new(file: &'a F) -> Self {
+        Self {
+            file,
+            buf: vec![0u8; RECOVERY_READ_BUF_BYTES],
+            buf_offset: 0,
+            buf_len: 0,
+        }
+    }
+
+    fn read_exact_or_eof(&mut self, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        let mut copied = 0usize;
+        let buf_end = self.buf_offset.saturating_add(self.buf_len as u64);
+        if offset >= self.buf_offset && offset < buf_end {
+            let start = (offset - self.buf_offset) as usize;
+            let avail = self.buf_len - start;
+            let take = avail.min(dst.len());
+            dst[..take].copy_from_slice(&self.buf[start..start + take]);
+            copied = take;
+            if copied == dst.len() {
+                return Ok(copied);
+            }
+        }
+
+        let rem_offset = offset.saturating_add(copied as u64);
+        let rem = &mut dst[copied..];
+        if rem.len() >= RECOVERY_READ_BUF_BYTES {
+            let n = read_exact_or_eof(self.file, rem_offset, rem)?;
+            return Ok(copied + n);
+        }
+
+        let filled = read_exact_or_eof(self.file, rem_offset, &mut self.buf)?;
+        self.buf_offset = rem_offset;
+        self.buf_len = filled;
+        let take = filled.min(rem.len());
+        rem[..take].copy_from_slice(&self.buf[..take]);
+        Ok(copied + take)
+    }
 }

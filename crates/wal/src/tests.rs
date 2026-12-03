@@ -47,6 +47,7 @@ struct MemFsState {
     fail_write_after: Option<usize>,
     fail_sync_after: Option<usize>,
     fail_dir_sync: bool,
+    read_calls: usize,
     write_calls: usize,
     sync_calls: usize,
 }
@@ -111,6 +112,13 @@ impl MemWalFs {
     fn fail_next_dir_sync(&self) {
         self.inner.lock().unwrap().fail_dir_sync = true;
     }
+
+    fn take_read_calls(&self) -> usize {
+        let mut s = self.inner.lock().unwrap();
+        let n = s.read_calls;
+        s.read_calls = 0;
+        n
+    }
 }
 
 struct MemDirLock {
@@ -134,6 +142,7 @@ impl WalFile for MemWalFile {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.lock().unwrap().read_calls += 1;
         let data = &self.data.lock().unwrap().bytes;
         let off = offset as usize;
         if off >= data.len() {
@@ -773,4 +782,118 @@ fn append_batch_unsynced_and_sync_batches_durability_and_latches_sync_errors() {
         wal.append_batch_unsynced(&[(4, b"fourth")]),
         Err(WalError::Failed(_))
     ));
+}
+
+#[test]
+fn buffered_recovery_reads_coalesce_small_records_and_read_large_directly() {
+    let dir = Path::new("/wal-buf-recover");
+    let fs = MemWalFs::default();
+    let cfg = WalConfig {
+        max_segment_bytes: 4 * 1024 * 1024,
+        prealloc_step_bytes: 0,
+    };
+
+    let (mut wal, _) = Wal::open_with_fs(dir, fs.clone(), cfg, LOG_ID, 0, |_, _| Ok(())).unwrap();
+    let small = vec![0xABu8; 150];
+    for v in 1..=500u64 {
+        wal.append_batch_unsynced(&[(v, small.as_slice())]).unwrap();
+    }
+    let large = vec![0xCDu8; 128 * 1024];
+    wal.append_batch(&[(501, large.as_slice())]).unwrap();
+    drop(wal);
+
+    let _ = fs.take_read_calls();
+    let mut replayed = Vec::new();
+    let (_, report) = Wal::open_with_fs(dir, fs.clone(), cfg, LOG_ID, 0, |v, p| {
+        replayed.push((v, p.len(), p[0]));
+        Ok(())
+    })
+    .unwrap();
+    let reads = fs.take_read_calls();
+
+    assert_eq!(report.last_version, 501);
+    assert_eq!(report.replayed_records, 501);
+    assert_eq!(replayed.len(), 501);
+    assert_eq!(replayed[0], (1, 150, 0xAB));
+    assert_eq!(replayed[500], (501, 128 * 1024, 0xCD));
+    // 500 small records (~87 KiB) + 1 large record (128 KiB) must read in a handful of buffered
+    // reads rather than 1,002 individual per-header/per-payload reads.
+    assert!(
+        reads <= 16,
+        "expected <= 16 buffered read calls for 501 records, got {reads}"
+    );
+}
+
+#[test]
+fn oversized_singleton_record_bypasses_write_buf_and_recovers() {
+    let dir = Path::new("/wal-direct-large");
+    let fs = MemWalFs::default();
+    let cfg = WalConfig {
+        max_segment_bytes: 4 * 1024 * 1024,
+        prealloc_step_bytes: 0,
+    };
+
+    let (mut wal, _) = Wal::open_with_fs(dir, fs.clone(), cfg, LOG_ID, 0, |_, _| Ok(())).unwrap();
+    let big: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 251) as u8).collect();
+    wal.append_batch(&[(1, big.as_slice())]).unwrap();
+
+    // Direct write path must never copy the 512 KiB payload into `write_buf`.
+    assert!(
+        wal.write_buf_capacity() < 256 * 1024,
+        "write_buf should not allocate for oversized singletons (cap={})",
+        wal.write_buf_capacity()
+    );
+    drop(wal);
+
+    let mut got = Vec::new();
+    let (_, report) = Wal::open_with_fs(dir, fs, cfg, LOG_ID, 0, |v, p| {
+        got.push((v, p.to_vec()));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(report.last_version, 1);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].0, 1);
+    assert_eq!(got[0].1, big);
+}
+
+#[test]
+fn progressive_preallocation_starts_small_and_grows_with_active_segment() {
+    let dir = Path::new("/wal-prog-prealloc");
+    let fs = MemWalFs::default();
+    let cfg = WalConfig::default(); // max_segment=64 MiB, prealloc_step=1 MiB
+
+    let (mut wal, _) = Wal::open_with_fs(dir, fs.clone(), cfg, LOG_ID, 0, |_, _| Ok(())).unwrap();
+    let payload = [0x5Au8; 187];
+
+    // First small append on a fresh segment preallocates only 64 KiB, not a full 1 MiB.
+    wal.append_batch(&[(1, &payload)]).unwrap();
+    assert_eq!(wal.total_bytes(), 64 * 1024);
+
+    // Writing past 64 KiB steps up to 128 KiB, then 256 KiB past 128 KiB.
+    let mut ver = 2u64;
+    while wal.total_bytes() == 64 * 1024 {
+        wal.append_batch_unsynced(&[(ver, &payload)]).unwrap();
+        ver += 1;
+    }
+    assert_eq!(wal.total_bytes(), 128 * 1024);
+
+    while wal.total_bytes() == 128 * 1024 {
+        wal.append_batch_unsynced(&[(ver, &payload)]).unwrap();
+        ver += 1;
+    }
+    assert_eq!(wal.total_bytes(), 256 * 1024);
+    wal.sync().unwrap();
+    drop(wal);
+
+    // Reopen must replay every committed record cleanly with zero torn tail.
+    let mut count = 0u64;
+    let (_, report) = Wal::open_with_fs(dir, fs, cfg, LOG_ID, 0, |_, _| {
+        count += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(report.last_version, ver - 1);
+    assert_eq!(count, ver - 1);
+    assert_eq!(report.truncated_tail_bytes, 0);
 }
