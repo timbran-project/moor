@@ -261,7 +261,7 @@ impl StoreFs for OsStoreFs {
 #[cfg(test)]
 pub(crate) mod mem_fs {
     use std::{
-        collections::{BTreeMap, BTreeSet},
+        collections::{BTreeMap, BTreeSet, VecDeque},
         io,
         path::{Path, PathBuf},
         sync::Arc,
@@ -273,6 +273,7 @@ pub(crate) mod mem_fs {
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(crate) enum FaultOp {
+        Read,
         Write,
         SyncData,
         Rename,
@@ -302,7 +303,7 @@ pub(crate) mod mem_fs {
         /// Directory entries persisted by `sync_dir`, surviving `clone_for_crash_recovery`.
         durable_files: BTreeMap<PathBuf, Arc<Mutex<MemInode>>>,
         locked_dirs: BTreeSet<PathBuf>,
-        fault: Option<FaultSpec>,
+        faults: VecDeque<FaultSpec>,
         fault_hit: bool,
         short_write_limit: Option<usize>,
         read_calls: usize,
@@ -310,7 +311,7 @@ pub(crate) mod mem_fs {
 
     impl MemFsInner {
         fn check_fault(&mut self, op: FaultOp, path: &Path) -> io::Result<()> {
-            if let Some(ref mut f) = self.fault
+            if let Some(f) = self.faults.front_mut()
                 && f.op == op
                 && f.path_suffix
                     .as_deref()
@@ -318,7 +319,7 @@ pub(crate) mod mem_fs {
             {
                 if f.countdown == 0 {
                     let kind = f.kind;
-                    self.fault = None;
+                    self.faults.pop_front();
                     self.fault_hit = true;
                     return Err(io::Error::new(
                         kind,
@@ -362,14 +363,12 @@ pub(crate) mod mem_fs {
         }
 
         pub(crate) fn inject_fault(&self, op: FaultOp, countdown: usize, kind: io::ErrorKind) {
-            let mut guard = self.inner.lock();
-            guard.fault_hit = false;
-            guard.fault = Some(FaultSpec {
+            self.inject_fault_sequence([FaultSpec {
                 op,
                 countdown,
                 path_suffix: None,
                 kind,
-            });
+            }]);
         }
 
         pub(crate) fn inject_fault_on_suffix(
@@ -378,14 +377,19 @@ pub(crate) mod mem_fs {
             suffix: &str,
             kind: io::ErrorKind,
         ) {
-            let mut guard = self.inner.lock();
-            guard.fault_hit = false;
-            guard.fault = Some(FaultSpec {
+            self.inject_fault_sequence([FaultSpec {
                 op,
                 countdown: 0,
                 path_suffix: Some(suffix.to_string()),
                 kind,
-            });
+            }]);
+        }
+
+        /// Arm each fault only after the preceding one has fired.
+        pub(crate) fn inject_fault_sequence(&self, faults: impl IntoIterator<Item = FaultSpec>) {
+            let mut guard = self.inner.lock();
+            guard.fault_hit = false;
+            guard.faults = faults.into_iter().collect();
         }
 
         pub(crate) fn take_fault_hit(&self) -> bool {
@@ -396,7 +400,7 @@ pub(crate) mod mem_fs {
         }
 
         pub(crate) fn clear_fault(&self) {
-            self.inner.lock().fault = None;
+            self.inner.lock().faults.clear();
         }
 
         pub(crate) fn set_short_write_limit(&self, limit: Option<usize>) {
@@ -479,7 +483,11 @@ pub(crate) mod mem_fs {
         }
 
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-            self.fs.lock().read_calls += 1;
+            {
+                let mut guard = self.fs.lock();
+                guard.read_calls += 1;
+                guard.check_fault(FaultOp::Read, &self.path)?;
+            }
             let data = self.inode.lock();
             let off = offset as usize;
             if off >= data.dirty.len() {

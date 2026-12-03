@@ -30,6 +30,8 @@ use crate::{
     fs::mem_fs::{FaultOp, MemStoreFs},
 };
 
+mod regressions;
+
 const T_NAME: TableId = 0;
 const T_FLAGS: TableId = 1;
 const T_PROPVALUES: TableId = 2;
@@ -296,7 +298,12 @@ fn crash_at_every_apply_and_gc_syscall_recovers_atomically() {
 
             let (reopened, _) =
                 AlvarStore::open_with_fs(db_dir, crashed_fs.clone(), cfg.clone()).unwrap();
-            let ver = reopened.metadata().unwrap().applied_version;
+            let meta = reopened.metadata().unwrap();
+            let ver = meta.applied_version;
+            if res.is_ok() {
+                assert_eq!(ver, 2, "acknowledged apply lost after {op:?}#{countdown}");
+            }
+            assert_eq!(meta.user_meta, meta_for(ver));
             assert!(
                 ver == 1 || ver == 2,
                 "unexpected version {ver} after fault {op:?}#{countdown} (res={res:?})"
