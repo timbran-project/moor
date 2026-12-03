@@ -27,17 +27,17 @@
 //!   - Runtime writes go through `BatchWriter`, which dispatches on [`KvDatabase`] once per
 //!     commit batch and applies directly to a Fjall `Persistable` batch or a grouped `redb`
 //!     `WriteTransaction`.
-//!   - Snapshot exports read the published in-memory snapshot via `InMemorySnapshotLoader`.
 //! - **WAL-fronted backends (`wal-redb`, `alvar`):**
 //!   - Startup seeding calls `BackingStore::scan_all` directly (monomorphized on `S: BackingStore`)
 //!     and replays the WAL; it does not iterate through [`KvPartition`].
 //!   - Runtime writes flow through `WalCoordinator`, whose applier thread is monomorphized on
 //!     `S: BackingStore`.
-//!   - Snapshot exports read the published in-memory snapshot via `InMemorySnapshotLoader`.
 //!   - `KvPartition::{WalRedb, Alvar}` exist so `Relations` and `MoorDB` can share uniform
 //!     initialization and maintenance stats across backends; direct write/iter methods on those
 //!     variants return an error because WAL-backed stores are never mutated or scanned through
 //!     `KvPartition`.
+//! - **Snapshots (all backends):** Checkpoint exports read the published in-memory
+//!   `WorldStateSnapshot` via `InMemorySnapshotLoader` without pinning storage snapshots.
 
 use std::{path::Path, sync::Arc};
 

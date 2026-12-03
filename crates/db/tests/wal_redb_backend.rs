@@ -200,8 +200,7 @@ fn dump_snapshot(snap: &dyn SnapshotInterface) -> ExportDump {
 
 #[test]
 fn wal_redb_full_lifecycle_snapshot_equivalence_and_multi_restart() {
-    // Populate identical Fjall reference DB to verify InMemorySnapshotLoader matches
-    // KvSnapshotLoader identically.
+    // Populate identical Fjall reference DB to verify identical snapshot export across backends.
     let fjall_dir = tempfile::tempdir().unwrap();
     let (fjall_db, _) = TxDB::try_open(Some(fjall_dir.path()), DatabaseConfig::default()).unwrap();
     let _ = populate_sample_world(&fjall_db);
@@ -219,7 +218,7 @@ fn wal_redb_full_lifecycle_snapshot_equivalence_and_multi_restart() {
 
         let (parent, child) = populate_sample_world(&db);
 
-        // Zero-disk InMemorySnapshotLoader must match KvSnapshotLoader identically.
+        // Snapshot exports must match the Fjall reference DB identically.
         let wal_snap = db.create_snapshot().unwrap();
         let wal_dump = dump_snapshot(wal_snap.as_ref());
         assert_eq!(wal_dump, fjall_dump);

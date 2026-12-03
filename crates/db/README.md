@@ -36,9 +36,10 @@ opening a database directory with the wrong backend fails cleanly with `Database
 
 - `src/provider/codec.rs`: Shared `ValueCodec` / `EncodeValue` key and value serialization used by
   every storage backend.
-- `src/provider/kv_store.rs`, `kv_provider.rs`, `kv_snapshot_loader.rs`: Backend-neutral
-  `KvDatabase` / `KvPartition` / `KvSnapshot` dispatch, generic `KvProvider`, and direct-backend
-  snapshot loader.
+- `src/provider/kv_store.rs`, `kv_provider.rs`: Backend-neutral `KvDatabase` / `KvPartition`
+  dispatch and generic `KvProvider` for startup relation seeding and maintenance.
+- `src/provider/in_memory_snapshot_loader.rs`: Zero-disk `SnapshotInterface` exporting checkpoints
+  directly from the published in-memory `WorldStateSnapshot` across all storage backends.
 - `src/provider/batch_writer/`: Async background encoding/persistence pipeline for direct KV
   backends (`fjall` and `redb`), including pending commit/byte backlog telemetry
   (`StorageMaintenanceStats`).

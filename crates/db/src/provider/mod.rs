@@ -14,9 +14,8 @@
 //! Persistence layer backing `MoorDB`.
 //!
 //! `MoorDB` holds the active world state in memory for transactional reads and conflict checks,
-//! exports checkpoints directly from the published in-memory snapshot via
-//! [`in_memory_snapshot_loader`], and delegates startup seeding and durable writes to one of two
-//! persistence pipelines sharing [`codec`]:
+//! and delegates startup seeding, durable writes, and checkpoint export to the persistence layer
+//! sharing [`codec`]:
 //!
 //! - **Direct KV pipeline (`fjall`, `redb`):**
 //!   - [`kv_store`], [`kv_provider`], and [`property_value_provider`] seed relations on open and
@@ -25,6 +24,9 @@
 //!   - [`wal`] (`WalCoordinator`, `wal::codec`, `wal::backing_store`) appends commits to
 //!     `moor-wal` and coalesces dirty keys into periodic durable applies against a monomorphized
 //!     `BackingStore`.
+//! - **Checkpoint export (all backends):**
+//!   - [`in_memory_snapshot_loader`] exports checkpoints directly from the published in-memory
+//!     `WorldStateSnapshot` without touching or pinning the storage backend.
 //!
 //! Engine-specific implementations sit side-by-side under [`backends`] (`fjall`, `redb`, `alvar`).
 

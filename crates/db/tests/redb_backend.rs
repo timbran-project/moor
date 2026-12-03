@@ -308,7 +308,7 @@ fn redb_compact_reclaims_space_and_handles_active_snapshot_cleanly() {
     .unwrap();
     assert!(matches!(tx.commit().unwrap(), CommitResult::Success { .. }));
 
-    // Hold an open snapshot while rewriting the 2 MiB property several times so redb grows.
+    // Hold an open in-memory snapshot while rewriting the 2 MiB property several times so redb grows.
     let held_snapshot = db.create_snapshot().unwrap();
     for round in 0..4 {
         let mut tx = db.new_world_state().unwrap();
