@@ -32,10 +32,11 @@ use tracing::{info, warn};
 
 use crate::{
     format::{
-        IndexEntry, MANIFEST_0_NAME, MANIFEST_1_NAME, Manifest, ManifestSegment, RecordKind,
-        SEGMENT_FOOTER_LEN, SEGMENT_HEADER_LEN, SegmentFooter, SegmentHeader, SegmentTier, TableId,
-        decode_index_block, decode_record, encode_index_entry_into, encode_record_into,
-        is_tmp_file, parse_segment_file_id, segment_file_name, segment_tmp_file_name,
+        IndexEntry, MANIFEST_0_NAME, MANIFEST_1_NAME, Manifest, ManifestSegment, RECORD_HEADER_LEN,
+        RecordKind, SEGMENT_FOOTER_LEN, SEGMENT_HEADER_LEN, SegmentFooter, SegmentHeader,
+        SegmentTier, TableId, decode_index_block, decode_index_block_borrowed, decode_record,
+        encode_index_entry_into, encode_record_header, encode_record_into, is_tmp_file,
+        parse_segment_file_id, segment_file_name, segment_tmp_file_name,
     },
     fs::{OsStoreFile, OsStoreFs, StoreFile, StoreFs, read_exact_at, write_all_at},
 };
@@ -599,6 +600,10 @@ impl<FS: StoreFs> AlvarStore<FS> {
             .map(|s| s.tombstones.load(Ordering::Relaxed))
             .sum()
     }
+    #[cfg(test)]
+    pub(crate) fn manifest_generation(&self) -> u64 {
+        self.inner.meta.lock().manifest.generation
+    }
 }
 
 /// Active apply transaction streaming deduplicated records into size-tiered `.tmp` segments.
@@ -610,6 +615,8 @@ pub struct AlvarApplyTx<'a, FS: StoreFs = OsStoreFs> {
     log_id: [u8; 16],
     small_writer: Option<SegmentWriter<FS>>,
     large_writer: Option<SegmentWriter<FS>>,
+    completed_segments: Vec<FinishedSegment<FS::File>>,
+    sealed_guard: SealedOutputCleanup<'a, FS>,
     seen_keys: AHashSet<TableKey>,
     staged_updates: Vec<StagedKeyUpdate>,
     aborted: Option<String>,
@@ -701,6 +708,15 @@ impl<FS: StoreFs> SegmentWriter<FS> {
             .saturating_add(self.write_buf.len() as u64)
     }
 
+    fn maybe_hint_writeback(&mut self) {
+        let unhinted = self.write_offset.saturating_sub(self.flushed_hint_offset);
+        if unhinted >= STREAM_WRITEBACK_HINT_BYTES {
+            let file = self.file.as_ref().expect("writer file open");
+            file.hint_flush_range(self.flushed_hint_offset, unhinted);
+            self.flushed_hint_offset = self.write_offset;
+        }
+    }
+
     fn flush_buf(&mut self) -> Result<(), String> {
         if self.write_buf.is_empty() {
             return Ok(());
@@ -712,20 +728,45 @@ impl<FS: StoreFs> SegmentWriter<FS> {
             .write_offset
             .saturating_add(self.write_buf.len() as u64);
         self.write_buf.clear();
-        let unhinted = self.write_offset.saturating_sub(self.flushed_hint_offset);
-        if unhinted >= STREAM_WRITEBACK_HINT_BYTES {
-            let file = self.file.as_ref().expect("writer file open");
-            file.hint_flush_range(self.flushed_hint_offset, unhinted);
-            self.flushed_hint_offset = self.write_offset;
-        }
+        self.maybe_hint_writeback();
         Ok(())
     }
 
     fn append_put(&mut self, table: TableId, key: &[u8], value: &[u8]) -> Result<KeyLoc, String> {
         let record_offset = self.current_offset();
-        let record_bytes =
-            encode_record_into(&mut self.write_buf, table, RecordKind::Put, 0, key, value)?;
         let val_len = value.len() as u32;
+        let record_bytes = if value.len() >= WRITE_FLUSH_BUFFER_BYTES {
+            // Stream large values directly to the file after flushing header + key so we avoid
+            // copying multi-MiB payloads into `write_buf` and inflating peak RSS.
+            let (hdr, total) = encode_record_header(table, RecordKind::Put, 0, key, value)?;
+            self.write_buf.extend_from_slice(&hdr);
+            self.write_buf.extend_from_slice(key);
+            self.flush_buf()?;
+
+            let mut written = 0usize;
+            let chunk_size = STREAM_WRITEBACK_HINT_BYTES as usize;
+            while written < value.len() {
+                let end = (written + chunk_size).min(value.len());
+                let file = self.file.as_mut().expect("writer file open");
+                write_all_at(file, self.write_offset, &value[written..end]).map_err(|e| {
+                    format!(
+                        "failed to write large value to segment {}: {e}",
+                        self.seg_id
+                    )
+                })?;
+                self.write_offset = self.write_offset.saturating_add((end - written) as u64);
+                written = end;
+                self.maybe_hint_writeback();
+            }
+            total
+        } else {
+            let total =
+                encode_record_into(&mut self.write_buf, table, RecordKind::Put, 0, key, value)?;
+            if self.write_buf.len() >= WRITE_FLUSH_BUFFER_BYTES {
+                self.flush_buf()?;
+            }
+            total
+        };
         encode_index_entry_into(
             &mut self.index_buf,
             table,
@@ -738,9 +779,6 @@ impl<FS: StoreFs> SegmentWriter<FS> {
         self.record_count += 1;
         self.live_bytes = self.live_bytes.saturating_add(record_bytes as u64);
         self.live_records += 1;
-        if self.write_buf.len() >= WRITE_FLUSH_BUFFER_BYTES {
-            self.flush_buf()?;
-        }
         Ok(KeyLoc {
             seg_id: self.seg_id,
             record_offset,
@@ -864,6 +902,29 @@ impl<FS: StoreFs> Drop for SegmentWriter<FS> {
 }
 
 impl<FS: StoreFs> AlvarApplyTx<'_, FS> {
+    fn maybe_roll_writer(
+        &mut self,
+        tier: SegmentTier,
+        next_record_bytes: u64,
+    ) -> Result<(), String> {
+        let slot = match tier {
+            SegmentTier::Small => &mut self.small_writer,
+            SegmentTier::Large => &mut self.large_writer,
+        };
+        let should_roll = slot.as_ref().is_some_and(|w| {
+            w.record_count > 0
+                && w.current_offset().saturating_add(next_record_bytes)
+                    > self.store.config.target_segment_bytes
+        });
+        if should_roll && let Some(w) = slot.take() {
+            let seg_id = w.seg_id;
+            self.sealed_guard.track(seg_id);
+            let finished = w.finish()?;
+            self.completed_segments.push(finished);
+        }
+        Ok(())
+    }
+
     fn ensure_small_writer(&mut self) -> Result<&mut SegmentWriter<FS>, String> {
         if self.small_writer.is_none() {
             let seg_id = self.next_seg_id;
@@ -913,11 +974,14 @@ impl<FS: StoreFs> AlvarApplyTx<'_, FS> {
         }
         let boxed_key = self.record_seen_key(table, key)?;
         let is_large = value.len() > self.store.config.tier_threshold_bytes;
+        let est_rec_bytes = (RECORD_HEADER_LEN + key.len() + value.len()) as u64;
         let loc_res = if is_large {
-            self.ensure_large_writer()
+            self.maybe_roll_writer(SegmentTier::Large, est_rec_bytes)
+                .and_then(|()| self.ensure_large_writer())
                 .and_then(|w| w.append_put(table, key, value))
         } else {
-            self.ensure_small_writer()
+            self.maybe_roll_writer(SegmentTier::Small, est_rec_bytes)
+                .and_then(|()| self.ensure_small_writer())
                 .and_then(|w| w.append_put(table, key, value))
         };
         let loc = match loc_res {
@@ -944,10 +1008,14 @@ impl<FS: StoreFs> AlvarApplyTx<'_, FS> {
         if !exists_on_disk {
             return Ok(());
         }
-        let res = self.ensure_small_writer().and_then(|writer| {
-            let origin_id = writer.seg_id;
-            writer.append_delete(table, key, origin_id)
-        });
+        let est_rec_bytes = (RECORD_HEADER_LEN + key.len()) as u64;
+        let res = self
+            .maybe_roll_writer(SegmentTier::Small, est_rec_bytes)
+            .and_then(|()| self.ensure_small_writer())
+            .and_then(|writer| {
+                let origin_id = writer.seg_id;
+                writer.append_delete(table, key, origin_id)
+            });
         if let Err(err) = res {
             self.aborted = Some(err.clone());
             return Err(err);
@@ -959,6 +1027,49 @@ impl<FS: StoreFs> AlvarApplyTx<'_, FS> {
         Ok(())
     }
 
+    /// Identify existing tombstone-free segments whose every remaining live record is superseded
+    /// by `self.staged_updates`, so they can be retired in the same manifest commit without a
+    /// second dual-manifest publish.
+    fn compute_inline_retired_segments(&self) -> Vec<u64> {
+        let update_count = self.staged_updates.len() as u64;
+        let candidates: Vec<(u64, u64)> = {
+            let segs = self.store.segments.read();
+            segs.values()
+                .filter_map(|s| {
+                    if s.tombstones.load(Ordering::Relaxed) != 0 {
+                        return None;
+                    }
+                    let live = s.live_records.load(Ordering::Relaxed);
+                    (live <= update_count).then_some((s.seg_id, live))
+                })
+                .collect()
+        };
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let candidate_ids: AHashSet<u64> = candidates.iter().map(|&(id, _)| id).collect();
+        let dirs: Vec<_> = self.store.key_dir.iter().map(|d| d.read()).collect();
+        let mut deaths_by_seg: AHashMap<u64, u64> = AHashMap::new();
+        for upd in &self.staged_updates {
+            let (table, key) = match upd {
+                StagedKeyUpdate::Put { table, key, .. }
+                | StagedKeyUpdate::Delete { table, key } => (*table, key.as_ref()),
+            };
+            if let Some(&old) = dirs[table as usize].get(key)
+                && candidate_ids.contains(&old.seg_id)
+            {
+                *deaths_by_seg.entry(old.seg_id).or_default() += 1;
+            }
+        }
+        candidates
+            .into_iter()
+            .filter_map(|(seg_id, live)| {
+                let deaths = deaths_by_seg.get(&seg_id).copied().unwrap_or(0);
+                (deaths >= live).then_some(seg_id)
+            })
+            .collect()
+    }
+
     pub fn commit_durable(mut self, applied_version: u64, user_meta: &[u8]) -> Result<(), String> {
         if let Some(ref err) = self.aborted {
             return Err(format!("cannot commit failed AlvarApplyTx: {err}"));
@@ -967,15 +1078,18 @@ impl<FS: StoreFs> AlvarApplyTx<'_, FS> {
             return Err(format!("AlvarStore is in fatal state: {fatal}"));
         }
 
-        let mut sealed_guard = SealedOutputCleanup::new(self.store);
-        let mut finished = Vec::with_capacity(2);
+        let mut finished = std::mem::take(&mut self.completed_segments);
         if let Some(sw) = self.small_writer.take() {
-            sealed_guard.track(sw.seg_id);
-            finished.push(sw.finish()?);
+            let seg_id = sw.seg_id;
+            self.sealed_guard.track(seg_id);
+            let seg = sw.finish()?;
+            finished.push(seg);
         }
         if let Some(lw) = self.large_writer.take() {
-            sealed_guard.track(lw.seg_id);
-            finished.push(lw.finish()?);
+            let seg_id = lw.seg_id;
+            self.sealed_guard.track(seg_id);
+            let seg = lw.finish()?;
+            finished.push(seg);
         }
         let created_seg_ids: Vec<u64> = finished.iter().map(|f| f.manifest_seg.seg_id).collect();
         if !finished.is_empty()
@@ -991,6 +1105,12 @@ impl<FS: StoreFs> AlvarApplyTx<'_, FS> {
             .map(|f| f.entry.tombstones.load(Ordering::Relaxed))
             .sum();
 
+        // Retire any existing tombstone-free segments that become 100% dead in this apply inside
+        // the same manifest publication. Their in-memory handles and `.dat` files remain intact
+        // until both manifest copies succeed and `KeyDir` has been repointed.
+        let retired_ids = self.compute_inline_retired_segments();
+        let retired_set: BTreeSet<u64> = retired_ids.iter().copied().collect();
+
         let new_manifest = {
             let meta = self.store.meta.lock();
             let mut m = meta.manifest.clone();
@@ -998,6 +1118,9 @@ impl<FS: StoreFs> AlvarApplyTx<'_, FS> {
             m.applied_version = applied_version;
             m.user_meta = user_meta.to_vec();
             m.next_seg_id = self.next_seg_id;
+            if !retired_set.is_empty() {
+                m.segments.retain(|s| !retired_set.contains(&s.seg_id));
+            }
             for f in &finished {
                 m.segments.push(f.manifest_seg);
             }
@@ -1005,11 +1128,14 @@ impl<FS: StoreFs> AlvarApplyTx<'_, FS> {
         };
 
         // Hand off cleanup responsibility for created_seg_ids to commit_manifest_or_latch.
-        sealed_guard.disarm();
+        self.sealed_guard.disarm();
         self.store
             .commit_manifest_or_latch(&new_manifest, &created_seg_ids)?;
 
-        // Update in-memory SegmentTable, KeyDir, and liveness counters.
+        // Safe concurrent-read ordering:
+        // 1. Insert new segments into SegmentTable while retiring segments remain present.
+        // 2. Repoint/remove KeyDir entries via staged_updates.
+        // 3. Remove retired segments from SegmentTable and unlink/defer their `.dat` files.
         let mut added_disk_bytes = 0u64;
         {
             let mut segs = self.store.segments.write();
@@ -1018,9 +1144,6 @@ impl<FS: StoreFs> AlvarApplyTx<'_, FS> {
                 segs.insert(f.manifest_seg.seg_id, f.entry);
             }
         }
-        self.store
-            .disk_bytes
-            .fetch_add(added_disk_bytes, Ordering::Relaxed);
 
         let mut dead_bytes_created = 0u64;
         {
@@ -1057,12 +1180,40 @@ impl<FS: StoreFs> AlvarApplyTx<'_, FS> {
             }
         }
 
+        let mut retired_bytes = 0u64;
+        if !retired_ids.is_empty() {
+            let mut segs = self.store.segments.write();
+            for &id in &retired_ids {
+                if let Some(removed) = segs.remove(&id) {
+                    retired_bytes = retired_bytes.saturating_add(removed.size_bytes);
+                }
+            }
+        }
+        if added_disk_bytes >= retired_bytes {
+            self.store
+                .disk_bytes
+                .fetch_add(added_disk_bytes - retired_bytes, Ordering::Relaxed);
+        } else {
+            self.store
+                .disk_bytes
+                .fetch_sub(retired_bytes - added_disk_bytes, Ordering::Relaxed);
+        }
+
         {
             let mut meta = self.store.meta.lock();
             meta.manifest = new_manifest;
             meta.new_tombstones_since_prune = meta
                 .new_tombstones_since_prune
                 .saturating_add(new_tombstones);
+            if !retired_ids.is_empty() {
+                meta.segments_dropped_since_prune = meta
+                    .segments_dropped_since_prune
+                    .saturating_add(retired_ids.len() as u64);
+            }
+        }
+
+        if !retired_ids.is_empty() {
+            self.store.unlink_or_defer_segments(&retired_ids);
         }
 
         // Run bounded background GC while still holding `_write_guard`. Any GC failure (e.g.
@@ -1186,26 +1337,71 @@ impl<FS: StoreFs> AlvarStore<FS> {
     }
 
     pub fn scan_all(&self, visit: ScanAllVisitor<'_>) -> Result<(), String> {
-        // Capture a consistent point-in-time snapshot of `key_dir` and `segments` together so
-        // concurrent GC cannot move keys out of segments mid-scan and cause them to be skipped.
+        // Capture a consistent point-in-time view of segments and live record offsets under
+        // `write_lock` without cloning `key_dir`. Segments whose records are all live need no
+        // per-key lookup at all; mixed segments record only their live `record_offset`s.
         // Release `write_lock` immediately before performing any segment I/O.
-        let snap = self.snapshot()?;
-        let mut buf = Vec::new();
-        let mut live_entries: Vec<(TableId, Box<[u8]>, KeyLoc)> = Vec::new();
-        for seg in snap.segments.values() {
-            live_entries.clear();
-            let index_entries = read_segment_index(seg)?;
+        let (seg_plans, live_offsets_by_seg) = {
+            let _guard = self.inner.write_lock.lock();
+            let segs = self.inner.segments.read();
+            let mut seg_plans: Vec<(Arc<SegmentEntry<FS::File>>, bool)> =
+                Vec::with_capacity(segs.len());
+            let mut mixed_seg_ids: AHashSet<u64> = AHashSet::new();
+            for seg in segs.values() {
+                let live_records = seg.live_records.load(Ordering::Relaxed);
+                if live_records == 0 {
+                    continue;
+                }
+                let all_live =
+                    seg.tombstones.load(Ordering::Relaxed) == 0 && live_records == seg.record_count;
+                if !all_live {
+                    mixed_seg_ids.insert(seg.seg_id);
+                }
+                seg_plans.push((Arc::clone(seg), all_live));
+            }
+            let mut live_offsets_by_seg: AHashMap<u64, AHashSet<u64>> =
+                AHashMap::with_capacity(mixed_seg_ids.len());
+            if !mixed_seg_ids.is_empty() {
+                for dir_lock in &self.inner.key_dir {
+                    let dir = dir_lock.read();
+                    for loc in dir.values() {
+                        if mixed_seg_ids.contains(&loc.seg_id) {
+                            live_offsets_by_seg
+                                .entry(loc.seg_id)
+                                .or_default()
+                                .insert(loc.record_offset);
+                        }
+                    }
+                }
+            }
+            (seg_plans, live_offsets_by_seg)
+        };
+
+        let mut index_buf = Vec::new();
+        let mut read_buf = Vec::new();
+        for (seg, all_live) in seg_plans {
+            read_segment_index_raw(&seg, &mut index_buf)?;
+            let index_entries = decode_index_block_borrowed(&index_buf, seg.record_count)?;
+            let live_offsets = if all_live {
+                None
+            } else {
+                live_offsets_by_seg.get(&seg.seg_id)
+            };
+            let mut live_entries: Vec<(TableId, &[u8], KeyLoc)> = Vec::with_capacity(if all_live {
+                index_entries.len()
+            } else {
+                live_offsets.map_or(0, |s| s.len())
+            });
             for idx in index_entries {
                 if idx.kind != RecordKind::Put {
                     continue;
                 }
-                let table_idx = self.inner.validate_table(idx.table)?;
-                let is_live = snap.key_dir[table_idx]
-                    .get(idx.key.as_ref())
-                    .is_some_and(|loc| {
-                        loc.seg_id == seg.seg_id && loc.record_offset == idx.record_offset
-                    });
-                if !is_live {
+                let _ = self.inner.validate_table(idx.table)?;
+                if let Some(offsets) = live_offsets {
+                    if !offsets.contains(&idx.record_offset) {
+                        continue;
+                    }
+                } else if !all_live {
                     continue;
                 }
                 live_entries.push((
@@ -1226,9 +1422,9 @@ impl<FS: StoreFs> AlvarStore<FS> {
                 &*seg.file,
                 &live_entries,
                 |&(_, _, loc)| loc,
-                |(table, k, _)| (*table, k.as_ref()),
-                &mut buf,
-                |(table, k, _), val| visit(*table, k, val),
+                |&(table, k, _)| (table, k),
+                &mut read_buf,
+                |&(table, k, _), val| visit(table, k, val),
             )?;
         }
         Ok(())
@@ -1280,6 +1476,8 @@ impl<FS: StoreFs> AlvarStore<FS> {
             log_id,
             small_writer: None,
             large_writer: None,
+            completed_segments: Vec::new(),
+            sealed_guard: SealedOutputCleanup::new(&self.inner),
             seen_keys: AHashSet::new(),
             staged_updates: Vec::new(),
             aborted: None,
@@ -2041,9 +2239,27 @@ fn load_manifest_segments<FS: StoreFs>(
     manifest: &Manifest,
     verify_live_records: bool,
 ) -> Result<(KeyDirVec, BTreeMap<u64, Arc<SegmentEntry<FS::File>>>, u64), SegmentLoadError> {
-    let key_dir = new_key_dir(table_count);
-    let mut segments: BTreeMap<u64, Arc<SegmentEntry<FS::File>>> = BTreeMap::new();
+    struct PendingSegment<F> {
+        seg_id: u64,
+        tier: SegmentTier,
+        size_bytes: u64,
+        data_bytes: u64,
+        index_offset: u64,
+        index_len: u64,
+        record_count: u64,
+        index_crc32: u32,
+        file: Arc<F>,
+        live_bytes: u64,
+        live_records: u64,
+        tombstones: u64,
+        tombstone_bytes: u64,
+    }
+
+    let mut plain_key_dir: Vec<AHashMap<Box<[u8]>, KeyLoc>> =
+        (0..table_count).map(|_| AHashMap::new()).collect();
+    let mut pending_segments: BTreeMap<u64, PendingSegment<FS::File>> = BTreeMap::new();
     let mut total_disk_bytes = 0u64;
+    let mut index_buf = Vec::new();
 
     for mseg in &manifest.segments {
         let seg_path = segments_dir.join(segment_file_name(mseg.seg_id));
@@ -2130,39 +2346,35 @@ fn load_manifest_segments<FS: StoreFs>(
             }));
         }
 
-        let index_entries = read_and_verify_index_classified(&file, &seg_path, &footer)?;
+        read_and_verify_index_raw_classified(&file, &seg_path, &footer, &mut index_buf)?;
+        let index_entries =
+            decode_index_block_borrowed(&index_buf, footer.record_count).map_err(|detail| {
+                SegmentLoadError::Corrupt(AlvarError::Format {
+                    path: seg_path.clone(),
+                    detail,
+                })
+            })?;
 
         let data_bytes = footer.index_offset - SEGMENT_HEADER_LEN as u64;
-        let entry = Arc::new(SegmentEntry {
-            seg_id: mseg.seg_id,
-            tier: mseg.tier,
-            size_bytes: actual_len,
-            data_bytes,
-            index_offset: footer.index_offset,
-            index_len: footer.index_len,
-            record_count: footer.record_count,
-            index_crc32: footer.index_crc32,
-            file: Arc::new(file),
-            live_bytes: AtomicU64::new(0),
-            live_records: AtomicU64::new(0),
-            tombstones: AtomicU64::new(0),
-            tombstone_bytes: AtomicU64::new(0),
-        });
+        let mut live_bytes = 0u64;
+        let mut live_records = 0u64;
+        let mut tombstones = 0u64;
+        let mut tombstone_bytes = 0u64;
 
         for idx in index_entries {
             let table_idx = idx.table as usize;
-            if table_idx >= key_dir.len() {
+            if table_idx >= plain_key_dir.len() {
                 return Err(SegmentLoadError::Corrupt(AlvarError::Format {
                     path: seg_path,
                     detail: format!(
                         "segment {} contains out-of-range table id {} (table_count = {})",
                         mseg.seg_id,
                         idx.table,
-                        key_dir.len()
+                        plain_key_dir.len()
                     ),
                 }));
             }
-            let mut dir = key_dir[table_idx].write();
+            let dir = &mut plain_key_dir[table_idx];
             match idx.kind {
                 RecordKind::Put => {
                     let new_loc = KeyLoc {
@@ -2171,48 +2383,92 @@ fn load_manifest_segments<FS: StoreFs>(
                         record_bytes: idx.record_bytes,
                         val_len: idx.val_len,
                     };
-                    if let Some(old) = dir.insert(idx.key, new_loc)
-                        && let Some(old_seg) = segments.get(&old.seg_id)
-                    {
-                        old_seg
-                            .live_bytes
-                            .fetch_sub(old.record_bytes as u64, Ordering::Relaxed);
-                        old_seg.live_records.fetch_sub(1, Ordering::Relaxed);
+                    if let Some(existing) = dir.get_mut(idx.key) {
+                        let old = *existing;
+                        *existing = new_loc;
+                        if old.seg_id == mseg.seg_id {
+                            live_bytes = live_bytes.saturating_sub(old.record_bytes as u64);
+                            live_records = live_records.saturating_sub(1);
+                        } else if let Some(old_seg) = pending_segments.get_mut(&old.seg_id) {
+                            old_seg.live_bytes =
+                                old_seg.live_bytes.saturating_sub(old.record_bytes as u64);
+                            old_seg.live_records = old_seg.live_records.saturating_sub(1);
+                        }
+                    } else {
+                        dir.insert(Box::<[u8]>::from(idx.key), new_loc);
                     }
-                    entry
-                        .live_bytes
-                        .fetch_add(idx.record_bytes as u64, Ordering::Relaxed);
-                    entry.live_records.fetch_add(1, Ordering::Relaxed);
+                    live_bytes = live_bytes.saturating_add(idx.record_bytes as u64);
+                    live_records = live_records.saturating_add(1);
                 }
                 RecordKind::Delete => {
-                    if let Some(old) = dir.remove(&idx.key)
-                        && let Some(old_seg) = segments.get(&old.seg_id)
-                    {
-                        old_seg
-                            .live_bytes
-                            .fetch_sub(old.record_bytes as u64, Ordering::Relaxed);
-                        old_seg.live_records.fetch_sub(1, Ordering::Relaxed);
+                    if let Some(old) = dir.remove(idx.key) {
+                        if old.seg_id == mseg.seg_id {
+                            live_bytes = live_bytes.saturating_sub(old.record_bytes as u64);
+                            live_records = live_records.saturating_sub(1);
+                        } else if let Some(old_seg) = pending_segments.get_mut(&old.seg_id) {
+                            old_seg.live_bytes =
+                                old_seg.live_bytes.saturating_sub(old.record_bytes as u64);
+                            old_seg.live_records = old_seg.live_records.saturating_sub(1);
+                        }
                     }
-                    entry.tombstones.fetch_add(1, Ordering::Relaxed);
-                    entry
-                        .tombstone_bytes
-                        .fetch_add(idx.record_bytes as u64, Ordering::Relaxed);
+                    tombstones = tombstones.saturating_add(1);
+                    tombstone_bytes = tombstone_bytes.saturating_add(idx.record_bytes as u64);
                 }
             }
         }
 
         total_disk_bytes = total_disk_bytes.saturating_add(actual_len);
-        segments.insert(mseg.seg_id, entry);
+        pending_segments.insert(
+            mseg.seg_id,
+            PendingSegment {
+                seg_id: mseg.seg_id,
+                tier: mseg.tier,
+                size_bytes: actual_len,
+                data_bytes,
+                index_offset: footer.index_offset,
+                index_len: footer.index_len,
+                record_count: footer.record_count,
+                index_crc32: footer.index_crc32,
+                file: Arc::new(file),
+                live_bytes,
+                live_records,
+                tombstones,
+                tombstone_bytes,
+            },
+        );
     }
 
+    let segments: BTreeMap<u64, Arc<SegmentEntry<FS::File>>> = pending_segments
+        .into_iter()
+        .map(|(seg_id, pending)| {
+            (
+                seg_id,
+                Arc::new(SegmentEntry {
+                    seg_id: pending.seg_id,
+                    tier: pending.tier,
+                    size_bytes: pending.size_bytes,
+                    data_bytes: pending.data_bytes,
+                    index_offset: pending.index_offset,
+                    index_len: pending.index_len,
+                    record_count: pending.record_count,
+                    index_crc32: pending.index_crc32,
+                    file: pending.file,
+                    live_bytes: AtomicU64::new(pending.live_bytes),
+                    live_records: AtomicU64::new(pending.live_records),
+                    tombstones: AtomicU64::new(pending.tombstones),
+                    tombstone_bytes: AtomicU64::new(pending.tombstone_bytes),
+                }),
+            )
+        })
+        .collect();
+
     if verify_live_records {
-        let mut live_by_seg: BTreeMap<u64, Vec<(TableId, Box<[u8]>, KeyLoc)>> = BTreeMap::new();
-        for (table_idx, dir_lock) in key_dir.iter().enumerate() {
-            let dir = dir_lock.read();
+        let mut live_by_seg: BTreeMap<u64, Vec<(TableId, &[u8], KeyLoc)>> = BTreeMap::new();
+        for (table_idx, dir) in plain_key_dir.iter().enumerate() {
             for (key, &loc) in dir.iter() {
                 live_by_seg.entry(loc.seg_id).or_default().push((
                     table_idx as TableId,
-                    key.clone(),
+                    key.as_ref(),
                     loc,
                 ));
             }
@@ -2231,6 +2487,7 @@ fn load_manifest_segments<FS: StoreFs>(
         }
     }
 
+    let key_dir: KeyDirVec = plain_key_dir.into_iter().map(RwLock::new).collect();
     Ok((key_dir, segments, total_disk_bytes))
 }
 
@@ -2238,7 +2495,7 @@ fn verify_segment_puts_coalesced<F: StoreFile>(
     file: &F,
     seg_path: &Path,
     seg: &SegmentEntry<F>,
-    items: &[(TableId, Box<[u8]>, KeyLoc)],
+    items: &[(TableId, &[u8], KeyLoc)],
     buf: &mut Vec<u8>,
 ) -> Result<(), SegmentLoadError> {
     for &(_, _, loc) in items {
@@ -2298,7 +2555,7 @@ fn verify_segment_puts_coalesced<F: StoreFile>(
         for (table, key, loc) in &items[i..j] {
             let rel_off = (loc.record_offset - span_start) as usize;
             let rec_end = rel_off + loc.record_bytes as usize;
-            verify_put_record_slice(&buf[rel_off..rec_end], *loc, *table, key.as_ref()).map_err(
+            verify_put_record_slice(&buf[rel_off..rec_end], *loc, *table, key).map_err(
                 |detail| {
                     SegmentLoadError::Corrupt(AlvarError::Format {
                         path: seg_path.to_path_buf(),
@@ -2388,17 +2645,18 @@ fn write_dual_manifest<FS: StoreFs>(
     Ok(())
 }
 
-fn read_and_verify_index_classified<F: StoreFile>(
+fn read_and_verify_index_raw_classified<F: StoreFile>(
     file: &F,
     seg_path: &Path,
     footer: &SegmentFooter,
-) -> Result<Vec<IndexEntry>, SegmentLoadError> {
-    let mut buf = vec![0u8; footer.index_len as usize];
+    buf: &mut Vec<u8>,
+) -> Result<(), SegmentLoadError> {
+    buf.resize(footer.index_len as usize, 0);
     if !buf.is_empty() {
-        read_exact_at(file, footer.index_offset, &mut buf)
+        read_exact_at(file, footer.index_offset, buf)
             .map_err(|e| classify_read_err(seg_path, "failed to read segment index block", e))?;
     }
-    let crc = crc32fast::hash(&buf);
+    let crc = crc32fast::hash(buf);
     if crc != footer.index_crc32 {
         return Err(SegmentLoadError::Corrupt(AlvarError::Format {
             path: seg_path.to_path_buf(),
@@ -2408,42 +2666,32 @@ fn read_and_verify_index_classified<F: StoreFile>(
             ),
         }));
     }
-    decode_index_block(&buf, footer.record_count).map_err(|detail| {
-        SegmentLoadError::Corrupt(AlvarError::Format {
-            path: seg_path.to_path_buf(),
-            detail,
-        })
-    })
+    Ok(())
 }
 
-fn read_and_verify_index<F: StoreFile>(
-    file: &F,
-    footer: &SegmentFooter,
-) -> Result<Vec<IndexEntry>, String> {
-    let mut buf = vec![0u8; footer.index_len as usize];
+fn read_segment_index_raw<F: StoreFile>(
+    seg: &SegmentEntry<F>,
+    buf: &mut Vec<u8>,
+) -> Result<(), String> {
+    buf.resize(seg.index_len as usize, 0);
     if !buf.is_empty() {
-        read_exact_at(file, footer.index_offset, &mut buf)
+        read_exact_at(&*seg.file, seg.index_offset, buf)
             .map_err(|e| format!("failed to read segment index block: {e}"))?;
     }
-    let crc = crc32fast::hash(&buf);
-    if crc != footer.index_crc32 {
+    let crc = crc32fast::hash(buf);
+    if crc != seg.index_crc32 {
         return Err(format!(
             "segment index block CRC mismatch (expected {:#x}, got {crc:#x})",
-            footer.index_crc32
+            seg.index_crc32
         ));
     }
-    decode_index_block(&buf, footer.record_count)
+    Ok(())
 }
 
 fn read_segment_index<F: StoreFile>(seg: &SegmentEntry<F>) -> Result<Vec<IndexEntry>, String> {
-    let footer = SegmentFooter {
-        index_offset: seg.index_offset,
-        index_len: seg.index_len,
-        record_count: seg.record_count,
-        index_crc32: seg.index_crc32,
-        total_file_bytes: seg.size_bytes,
-    };
-    read_and_verify_index(&*seg.file, &footer)
+    let mut buf = Vec::new();
+    read_segment_index_raw(seg, &mut buf)?;
+    decode_index_block(&buf, seg.record_count)
 }
 
 fn verify_put_record_slice<'a>(
@@ -2538,19 +2786,43 @@ where
     Ok(())
 }
 
+struct PositionedReader<'a, F: StoreFile> {
+    file: &'a F,
+    offset: u64,
+}
+
+impl<F: StoreFile> io::Read for PositionedReader<'_, F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.file.read_at(self.offset, buf)?;
+        self.offset = self.offset.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
 fn read_put_value_at<F: StoreFile>(
     file: &F,
     loc: KeyLoc,
     expected_table: TableId,
     expected_key: &[u8],
 ) -> Result<ByteView, String> {
-    let mut buf = vec![0u8; loc.record_bytes as usize];
-    read_exact_at(file, loc.record_offset, &mut buf).map_err(|e| {
+    let mut reader = PositionedReader {
+        file,
+        offset: loc.record_offset,
+    };
+    let view = ByteView::from_reader(&mut reader, loc.record_bytes as usize).map_err(|e| {
         format!(
             "failed reading record at seg {} offset {}: {e}",
             loc.seg_id, loc.record_offset
         )
     })?;
-    let val = verify_put_record_slice(&buf, loc, expected_table, expected_key)?;
-    Ok(ByteView::from(val.to_vec()))
+    verify_put_record_slice(&view, loc, expected_table, expected_key)?;
+    let val_start = RECORD_HEADER_LEN + expected_key.len();
+    let val_end = val_start + loc.val_len as usize;
+    // Slice zero-copy into `view` unless the record header + key overhead is large (> 4 KiB),
+    // which avoids retaining an oversized key allocation for a smaller value.
+    if view.len().saturating_sub(loc.val_len as usize) > 4096 {
+        Ok(ByteView::from(&view[val_start..val_end]))
+    } else {
+        Ok(view.slice(val_start..val_end))
+    }
 }

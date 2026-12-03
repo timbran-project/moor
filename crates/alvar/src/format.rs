@@ -165,15 +165,15 @@ impl SegmentHeader {
     }
 }
 
-/// Encode a `DataRecord` header + key + value into `out` and return total bytes written.
-pub fn encode_record_into(
-    out: &mut Vec<u8>,
+/// Encode only the 28-byte `DataRecord` header (including CRC32 over header + key + value)
+/// and return `(header, total_record_bytes)`.
+pub fn encode_record_header(
     table: TableId,
     kind: RecordKind,
     origin_id: u64,
     key: &[u8],
     value: &[u8],
-) -> Result<u32, String> {
+) -> Result<([u8; RECORD_HEADER_LEN], u32), String> {
     let key_len =
         u32::try_from(key.len()).map_err(|_| "segment key exceeds u32::MAX".to_string())?;
     let val_len =
@@ -199,7 +199,19 @@ pub fn encode_record_into(
     hasher.update(value);
     let crc = hasher.finalize();
     hdr[24..28].copy_from_slice(&crc.to_le_bytes());
+    Ok((hdr, total))
+}
 
+/// Encode a `DataRecord` header + key + value into `out` and return total bytes written.
+pub fn encode_record_into(
+    out: &mut Vec<u8>,
+    table: TableId,
+    kind: RecordKind,
+    origin_id: u64,
+    key: &[u8],
+    value: &[u8],
+) -> Result<u32, String> {
+    let (hdr, total) = encode_record_header(table, kind, origin_id, key, value)?;
     out.reserve(total as usize);
     out.extend_from_slice(&hdr);
     out.extend_from_slice(key);
@@ -300,7 +312,23 @@ pub fn encode_index_entry_into(
     out.extend_from_slice(key);
 }
 
-pub fn decode_index_block(buf: &[u8], expected_count: u64) -> Result<Vec<IndexEntry>, String> {
+/// Borrowed view of one entry in a segment's embedded `IndexBlock` trailer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IndexEntryRef<'a> {
+    pub table: TableId,
+    pub kind: RecordKind,
+    #[allow(dead_code)]
+    pub origin_id: u64,
+    pub record_offset: u64,
+    pub record_bytes: u32,
+    pub val_len: u32,
+    pub key: &'a [u8],
+}
+
+pub fn decode_index_block_borrowed(
+    buf: &[u8],
+    expected_count: u64,
+) -> Result<Vec<IndexEntryRef<'_>>, String> {
     let mut entries = Vec::with_capacity(expected_count.min(1_000_000) as usize);
     let mut pos = 0usize;
     while pos < buf.len() {
@@ -324,7 +352,7 @@ pub fn decode_index_block(buf: &[u8], expected_count: u64) -> Result<Vec<IndexEn
                 buf.len() - pos
             ));
         }
-        let key = buf[pos..pos + key_len].to_vec().into_boxed_slice();
+        let key = &buf[pos..pos + key_len];
         pos += key_len;
 
         let record_bytes = (RECORD_HEADER_LEN as u64)
@@ -333,7 +361,7 @@ pub fn decode_index_block(buf: &[u8], expected_count: u64) -> Result<Vec<IndexEn
             .and_then(|n| u32::try_from(n).ok())
             .ok_or_else(|| "index entry record_bytes overflow".to_string())?;
 
-        entries.push(IndexEntry {
+        entries.push(IndexEntryRef {
             table,
             kind,
             origin_id,
@@ -350,6 +378,22 @@ pub fn decode_index_block(buf: &[u8], expected_count: u64) -> Result<Vec<IndexEn
         ));
     }
     Ok(entries)
+}
+
+pub fn decode_index_block(buf: &[u8], expected_count: u64) -> Result<Vec<IndexEntry>, String> {
+    let borrowed = decode_index_block_borrowed(buf, expected_count)?;
+    Ok(borrowed
+        .into_iter()
+        .map(|e| IndexEntry {
+            table: e.table,
+            kind: e.kind,
+            origin_id: e.origin_id,
+            record_offset: e.record_offset,
+            record_bytes: e.record_bytes,
+            val_len: e.val_len,
+            key: e.key.to_vec().into_boxed_slice(),
+        })
+        .collect())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

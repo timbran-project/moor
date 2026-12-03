@@ -1078,3 +1078,263 @@ fn coalesced_reads_batch_small_records_in_scan_and_gc() {
     );
     assert_eq!(collect_all(&store), all);
 }
+
+#[test]
+fn inline_dead_segment_retirement_uses_single_manifest_and_honors_unlink_pins() {
+    let fs = MemStoreFs::new();
+    let db_dir = Path::new("/db");
+    let cfg = test_config();
+
+    let (store, _) = AlvarStore::open_with_fs(db_dir, fs.clone(), cfg.clone()).unwrap();
+    let gen0 = store.manifest_generation();
+
+    // Seed 8 keys, then overwrite all 8 keys 10 times. Each overwrite supersedes the entire
+    // prior segment, so retirement happens in the apply's own manifest (1 generation per apply).
+    for round in 1..=11u64 {
+        let mut tx = store.begin_apply().unwrap();
+        for i in 0..8u32 {
+            tx.put(
+                T_NAME,
+                format!("hot-{i}").as_bytes(),
+                format!("val-{round}-{i}").as_bytes(),
+            )
+            .unwrap();
+        }
+        tx.commit_durable(round, &meta_for(round)).unwrap();
+        assert_eq!(
+            store.manifest_generation(),
+            gen0 + round,
+            "round {round} should publish exactly one manifest generation"
+        );
+        assert_eq!(store.segment_count(), 1);
+    }
+
+    // While unlinks are pinned, inline retirement must still publish one manifest and keep the
+    // retired segment file on disk until the pin drops.
+    let pin = store.pin_unlinks();
+    let files_before = fs.file_count_in(db_dir);
+    {
+        let mut tx = store.begin_apply().unwrap();
+        for i in 0..8u32 {
+            tx.put(
+                T_NAME,
+                format!("hot-{i}").as_bytes(),
+                format!("val-12-{i}").as_bytes(),
+            )
+            .unwrap();
+        }
+        tx.commit_durable(12, &meta_for(12)).unwrap();
+    }
+    assert_eq!(store.manifest_generation(), gen0 + 12);
+    assert_eq!(store.segment_count(), 1);
+    let files_pinned = fs.file_count_in(db_dir);
+    assert!(
+        files_pinned > files_before,
+        "retired segment should remain on disk while unlink pin is active"
+    );
+    drop(pin);
+    assert_eq!(
+        fs.file_count_in(db_dir),
+        files_before,
+        "dropping unlink pin should remove the deferred retired segment"
+    );
+
+    drop(store);
+    let (reopened, _) = AlvarStore::open_with_fs(db_dir, fs, cfg).unwrap();
+    assert_eq!(reopened.metadata().unwrap().applied_version, 12);
+    for i in 0..8u32 {
+        assert_eq!(
+            reopened
+                .get(T_NAME, format!("hot-{i}").as_bytes())
+                .unwrap()
+                .as_deref(),
+            Some(format!("val-12-{i}").as_bytes())
+        );
+    }
+}
+
+#[test]
+fn scan_all_covers_all_live_and_mixed_segments_and_reopen() {
+    let fs = MemStoreFs::new();
+    let db_dir = Path::new("/db");
+    let cfg = AlvarConfig {
+        gc_live_ratio: 0.05,
+        pack_bucket_trigger: 100,
+        ..test_config()
+    };
+    let (store, _) = AlvarStore::open_with_fs(db_dir, fs.clone(), cfg.clone()).unwrap();
+
+    // Segment 1: all-live segment that stays completely untouched.
+    {
+        let mut tx = store.begin_apply().unwrap();
+        for i in 0..10u32 {
+            tx.put(T_NAME, format!("clean-{i}").as_bytes(), b"stay")
+                .unwrap();
+        }
+        tx.commit_durable(1, &meta_for(1)).unwrap();
+    }
+    // Segment 2: becomes mixed (some overwritten, some deleted, some still live).
+    {
+        let mut tx = store.begin_apply().unwrap();
+        for i in 0..10u32 {
+            tx.put(T_FLAGS, format!("mix-{i}").as_bytes(), b"v1")
+                .unwrap();
+        }
+        tx.commit_durable(2, &meta_for(2)).unwrap();
+    }
+    // Segment 3: overwrites half of segment 2 and deletes two keys (contains tombstones).
+    {
+        let mut tx = store.begin_apply().unwrap();
+        for i in 0..4u32 {
+            tx.put(T_FLAGS, format!("mix-{i}").as_bytes(), b"v2")
+                .unwrap();
+        }
+        tx.delete(T_FLAGS, b"mix-8").unwrap();
+        tx.delete(T_FLAGS, b"mix-9").unwrap();
+        tx.commit_durable(3, &meta_for(3)).unwrap();
+    }
+
+    let mut expected = AHashMap::new();
+    for i in 0..10u32 {
+        expected.insert(
+            (T_NAME, format!("clean-{i}").into_bytes()),
+            b"stay".to_vec(),
+        );
+    }
+    for i in 0..4u32 {
+        expected.insert((T_FLAGS, format!("mix-{i}").into_bytes()), b"v2".to_vec());
+    }
+    for i in 4..8u32 {
+        expected.insert((T_FLAGS, format!("mix-{i}").into_bytes()), b"v1".to_vec());
+    }
+
+    assert_eq!(collect_all(&store), expected);
+    drop(store);
+    let (reopened, _) = AlvarStore::open_with_fs(db_dir, fs, cfg).unwrap();
+    assert_eq!(collect_all(&reopened), expected);
+}
+
+#[test]
+fn large_value_direct_write_and_zero_copy_point_read() {
+    let fs = MemStoreFs::new();
+    let db_dir = Path::new("/db");
+    let cfg = test_config();
+    let (store, _) = AlvarStore::open_with_fs(db_dir, fs.clone(), cfg.clone()).unwrap();
+
+    // > 256 KiB value triggers direct large-value streaming in SegmentWriter::append_put.
+    let big_val: Vec<u8> = (0..(600 * 1024)).map(|i| ((i * 31) % 251) as u8).collect();
+    // Large key (> 4 KiB) with tiny value exercises the copy-out guard in read_put_value_at.
+    let big_key = vec![b'K'; 6 * 1024];
+    let tiny_val = b"tiny-value";
+    let empty_val = b"";
+
+    {
+        let mut tx = store.begin_apply().unwrap();
+        tx.put(T_PROPVALUES, b"big", &big_val).unwrap();
+        tx.put(T_NAME, &big_key, tiny_val).unwrap();
+        tx.put(T_FLAGS, b"empty", empty_val).unwrap();
+        tx.commit_durable(1, &meta_for(1)).unwrap();
+    }
+
+    assert_eq!(
+        store.get(T_PROPVALUES, b"big").unwrap().as_deref(),
+        Some(big_val.as_slice())
+    );
+    assert_eq!(
+        store.get(T_NAME, &big_key).unwrap().as_deref(),
+        Some(tiny_val.as_slice())
+    );
+    assert_eq!(
+        store.get(T_FLAGS, b"empty").unwrap().as_deref(),
+        Some(empty_val.as_slice())
+    );
+
+    let mut expected = AHashMap::new();
+    expected.insert((T_PROPVALUES, b"big".to_vec()), big_val.clone());
+    expected.insert((T_NAME, big_key.clone()), tiny_val.to_vec());
+    expected.insert((T_FLAGS, b"empty".to_vec()), empty_val.to_vec());
+    assert_eq!(collect_all(&store), expected);
+
+    drop(store);
+    let (reopened, _) = AlvarStore::open_with_fs(db_dir, fs, cfg).unwrap();
+    assert_eq!(
+        reopened.get(T_PROPVALUES, b"big").unwrap().as_deref(),
+        Some(big_val.as_slice())
+    );
+    assert_eq!(
+        reopened.get(T_NAME, &big_key).unwrap().as_deref(),
+        Some(tiny_val.as_slice())
+    );
+    assert_eq!(
+        reopened.get(T_FLAGS, b"empty").unwrap().as_deref(),
+        Some(empty_val.as_slice())
+    );
+    assert_eq!(collect_all(&reopened), expected);
+}
+
+#[test]
+fn bulk_apply_rolls_segments_at_target_size_and_cleans_up_on_abort() {
+    let fs = MemStoreFs::new();
+    let db_dir = Path::new("/db");
+    let cfg = AlvarConfig {
+        tier_threshold_bytes: 4096,
+        target_segment_bytes: 16 * 1024,
+        pack_bucket_trigger: 100,
+        ..test_config()
+    };
+    let (store, _) = AlvarStore::open_with_fs(db_dir, fs.clone(), cfg.clone()).unwrap();
+    let gen0 = store.manifest_generation();
+
+    let mut expected = AHashMap::new();
+    {
+        let mut tx = store.begin_apply().unwrap();
+        // ~48 KiB of small values (> 3 x 16 KiB target).
+        for i in 0..24u32 {
+            let k = format!("s-{i:03}").into_bytes();
+            let v = vec![(i % 251) as u8; 2048];
+            tx.put(T_NAME, &k, &v).unwrap();
+            expected.insert((T_NAME, k), v);
+        }
+        // ~40 KiB of large values (> 2 x 16 KiB target).
+        for i in 0..4u32 {
+            let k = format!("l-{i:03}").into_bytes();
+            let v = vec![((i + 17) % 251) as u8; 10 * 1024];
+            tx.put(T_PROPVALUES, &k, &v).unwrap();
+            expected.insert((T_PROPVALUES, k), v);
+        }
+        tx.commit_durable(1, &meta_for(1)).unwrap();
+    }
+
+    assert_eq!(store.manifest_generation(), gen0 + 1);
+    assert!(
+        store.segment_count() >= 5,
+        "expected bulk apply to roll into >= 5 segments, got {}",
+        store.segment_count()
+    );
+    assert_eq!(collect_all(&store), expected);
+
+    // Dropping an uncommitted bulk apply that already rolled segments must clean up all rolled
+    // `.dat` files and active `.tmp` files.
+    let files_before_abort = fs.file_count_in(db_dir);
+    {
+        let mut tx = store.begin_apply().unwrap();
+        for i in 0..20u32 {
+            tx.put(
+                T_FLAGS,
+                format!("abort-{i:03}").as_bytes(),
+                &vec![0xAA; 2048],
+            )
+            .unwrap();
+        }
+        // Drop without committing.
+    }
+    assert_eq!(
+        fs.file_count_in(db_dir),
+        files_before_abort,
+        "aborted multi-segment apply leaked files on disk"
+    );
+
+    drop(store);
+    let (reopened, _) = AlvarStore::open_with_fs(db_dir, fs, cfg).unwrap();
+    assert_eq!(collect_all(&reopened), expected);
+}
