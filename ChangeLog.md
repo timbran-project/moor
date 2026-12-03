@@ -77,6 +77,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Checkpoint exports now read directly from the published in-memory world state instead of holding a
+  Fjall storage snapshot. Long exports no longer pin old Fjall journals and data files or inflate
+  disk usage while writes continue (#672).
 - `recycle()`, `delete_property()` and `chparent()` now remove the stored data they used to leave
   behind: a recycled object's verb code and its own values for inherited properties, a deleted
   property's values and permissions on every object that had it, and what a reparented object and

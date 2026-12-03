@@ -265,11 +265,6 @@ enum WriterMsg {
         through_version: u64,
         reply: oneshot::Sender<Result<(), String>>,
     },
-    /// Return a cross-keyspace snapshot after committing through this version.
-    Snapshot {
-        through_version: u64,
-        reply: oneshot::Sender<Result<fjall::Snapshot, String>>,
-    },
 }
 
 enum EncoderMsg {
@@ -567,7 +562,6 @@ impl CommitAdmissionGate {
 struct WriterState {
     waiting_batches: BTreeMap<u64, Result<EncodedCommitBatch, String>>,
     barrier_waiters: Vec<(u64, oneshot::Sender<Result<(), String>>)>,
-    snapshot_waiters: Vec<(u64, oneshot::Sender<Result<fjall::Snapshot, String>>)>,
     next_version: u64,
     property_value_chains: AHashMap<PropertyKey, PropertyValueChain>,
     property_value_limits: PropertyValueChainLimits,
@@ -593,7 +587,6 @@ impl WriterState {
         Self {
             waiting_batches: BTreeMap::new(),
             barrier_waiters: Vec::new(),
-            snapshot_waiters: Vec::new(),
             next_version: 1,
             property_value_chains,
             property_value_limits,
@@ -792,7 +785,6 @@ impl BatchWriter {
             if kill_switch.load(Ordering::Relaxed) {
                 while let Ok(msg) = receiver.try_recv() {
                     Self::handle_message(
-                        &db,
                         msg,
                         &mut state,
                         completed_version.load(Ordering::Acquire),
@@ -810,18 +802,12 @@ impl BatchWriter {
                 }
 
                 Self::reply_ready_barriers(&mut state, completed_version.load(Ordering::Acquire));
-                Self::reply_ready_snapshots(
-                    &db,
-                    &mut state,
-                    completed_version.load(Ordering::Acquire),
-                );
                 return Ok(());
             }
 
             match receiver.recv_timeout(RECEIVE_POLL_INTERVAL) {
                 Ok(msg) => {
                     Self::handle_message(
-                        &db,
                         msg,
                         &mut state,
                         completed_version.load(Ordering::Acquire),
@@ -839,7 +825,6 @@ impl BatchWriter {
     }
 
     fn handle_message(
-        db: &fjall::Database,
         msg: WriterMsg,
         state: &mut WriterState,
         completed_version: u64,
@@ -854,17 +839,6 @@ impl BatchWriter {
                     reply.send(Ok(())).ok();
                 } else {
                     state.barrier_waiters.push((through_version, reply));
-                }
-                Ok(())
-            }
-            WriterMsg::Snapshot {
-                through_version,
-                reply,
-            } => {
-                if through_version <= completed_version {
-                    reply.send(Ok(db.snapshot())).ok();
-                } else {
-                    state.snapshot_waiters.push((through_version, reply));
                 }
                 Ok(())
             }
@@ -1044,27 +1018,8 @@ impl BatchWriter {
         state.barrier_waiters = pending;
     }
 
-    fn reply_ready_snapshots(
-        db: &fjall::Database,
-        state: &mut WriterState,
-        completed_version: u64,
-    ) {
-        let mut pending = Vec::with_capacity(state.snapshot_waiters.len());
-        for (version, reply) in state.snapshot_waiters.drain(..) {
-            if version <= completed_version {
-                reply.send(Ok(db.snapshot())).ok();
-            } else {
-                pending.push((version, reply));
-            }
-        }
-        state.snapshot_waiters = pending;
-    }
-
     fn fail_waiters(state: &mut WriterState, detail: &str) {
         for (_, reply) in state.barrier_waiters.drain(..) {
-            reply.send(Err(detail.to_string())).ok();
-        }
-        for (_, reply) in state.snapshot_waiters.drain(..) {
             reply.send(Err(detail.to_string())).ok();
         }
     }
@@ -1123,26 +1078,6 @@ impl BatchWriter {
         })?
     }
 
-    pub fn snapshot(
-        &self,
-        through_version: u64,
-        timeout: Duration,
-    ) -> Result<fjall::Snapshot, String> {
-        let (reply, receiver) = oneshot::channel();
-        let msg = WriterMsg::Snapshot {
-            through_version,
-            reply,
-        };
-        self.sender
-            .send(msg)
-            .map_err(|_| "batch writer channel disconnected".to_string())?;
-        receiver.recv_timeout(timeout).map_err(|error| {
-            format!(
-                "timed out waiting for Fjall snapshot through version {through_version}: {error}"
-            )
-        })?
-    }
-
     pub fn stop(&self) -> Result<(), String> {
         self.workers.stop()
     }
@@ -1154,7 +1089,7 @@ mod tests {
     use crate::provider::property_value_store::{
         PropertyValueReconstructor, encode_property_value_record_key,
     };
-    use fjall::{KeyspaceCreateOptions, Readable};
+    use fjall::KeyspaceCreateOptions;
     use moor_var::{List, v_int, v_list};
 
     fn test_database() -> (tempfile::TempDir, fjall::Database) {
@@ -1300,24 +1235,6 @@ mod tests {
     }
 
     #[test]
-    fn transaction_is_committed_before_snapshot() {
-        let (_tempdir, database) = test_database();
-        let partition = database
-            .keyspace("values", KeyspaceCreateOptions::default)
-            .unwrap();
-        let writer = BatchWriter::new(database);
-
-        write(&writer, encoded_batch(1, &partition, b"key", b"value")).unwrap();
-        let snapshot = writer.snapshot(1, Duration::from_secs(1)).unwrap();
-
-        assert_eq!(writer.completed_version(), 1);
-        assert_eq!(
-            snapshot.get(&partition, b"key").unwrap().as_deref(),
-            Some(&b"value"[..])
-        );
-    }
-
-    #[test]
     fn persistence_barrier_waits_for_transaction() {
         let (_tempdir, database) = test_database();
         let partition = database
@@ -1347,10 +1264,10 @@ mod tests {
         assert_eq!(writer.completed_version(), 0);
 
         write(&writer, encoded_batch(1, &partition, b"key", b"older")).unwrap();
-        let snapshot = writer.snapshot(2, Duration::from_secs(1)).unwrap();
+        writer.wait_for_version(2).unwrap();
 
         assert_eq!(
-            snapshot.get(&partition, b"key").unwrap().as_deref(),
+            partition.get(b"key").unwrap().as_deref(),
             Some(&b"newer"[..])
         );
     }
@@ -1463,17 +1380,17 @@ mod tests {
 
         write(&writer, encoded_batch(1, &partition, b"key", b"first")).unwrap();
         write(&writer, encoded_batch(2, &partition, b"key", b"second")).unwrap();
-        let snapshot = writer.snapshot(2, Duration::from_secs(1)).unwrap();
+        writer.wait_for_version(2).unwrap();
 
         assert_eq!(database.visible_seqno(), initial_seqno + 2);
         assert_eq!(
-            snapshot.get(&partition, b"key").unwrap().as_deref(),
+            partition.get(b"key").unwrap().as_deref(),
             Some(&b"second"[..])
         );
     }
 
     #[test]
-    fn one_batch_updates_multiple_relations_before_snapshot() {
+    fn one_batch_updates_multiple_relations_before_barrier() {
         let (_tempdir, database) = test_database();
         let first = database
             .keyspace("first", KeyspaceCreateOptions::default)
@@ -1487,16 +1404,10 @@ mod tests {
         batch.insert_encoded(second.clone(), b"key".to_vec(), b"second".to_vec());
 
         write(&writer, batch).unwrap();
-        let snapshot = writer.snapshot(1, Duration::from_secs(1)).unwrap();
+        writer.wait_for_version(1).unwrap();
 
-        assert_eq!(
-            snapshot.get(&first, b"key").unwrap().as_deref(),
-            Some(&b"first"[..])
-        );
-        assert_eq!(
-            snapshot.get(&second, b"key").unwrap().as_deref(),
-            Some(&b"second"[..])
-        );
+        assert_eq!(first.get(b"key").unwrap().as_deref(), Some(&b"first"[..]));
+        assert_eq!(second.get(b"key").unwrap().as_deref(), Some(&b"second"[..]));
     }
 
     #[test]
@@ -1535,13 +1446,13 @@ mod tests {
         )
         .unwrap();
 
-        let before_rollup = writer.snapshot(2, Duration::from_secs(2)).unwrap();
-        let full_record = before_rollup
-            .get(&partition, encode_property_value_record_key(&property, 1))
+        writer.wait_for_version(2).unwrap();
+        let full_record = partition
+            .get(encode_property_value_record_key(&property, 1))
             .unwrap()
             .expect("complete record");
-        let append_record = before_rollup
-            .get(&partition, encode_property_value_record_key(&property, 2))
+        let append_record = partition
+            .get(encode_property_value_record_key(&property, 2))
             .unwrap()
             .expect("append record");
         let mut reconstructor = PropertyValueReconstructor::new(limits);
@@ -1550,6 +1461,12 @@ mod tests {
         let reconstructed = reconstructor.finish().unwrap();
         assert_eq!(reconstructed.value, v_list(&[v_int(1), v_int(2)]));
         assert_eq!(reconstructed.chain.append_count(), 1);
+        assert_eq!(
+            partition
+                .get(encode_property_value_record_key(&property, 3))
+                .unwrap(),
+            None
+        );
 
         write(
             &writer,
@@ -1564,39 +1481,21 @@ mod tests {
             ),
         )
         .unwrap();
-        let after_rollup = writer.snapshot(3, Duration::from_secs(2)).unwrap();
-        assert!(
-            before_rollup
-                .get(&partition, encode_property_value_record_key(&property, 1))
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            before_rollup
-                .get(&partition, encode_property_value_record_key(&property, 2))
-                .unwrap()
-                .is_some()
-        );
+        writer.wait_for_version(3).unwrap();
         assert_eq!(
-            before_rollup
-                .get(&partition, encode_property_value_record_key(&property, 3))
+            partition
+                .get(encode_property_value_record_key(&property, 1))
                 .unwrap(),
             None
         );
         assert_eq!(
-            after_rollup
-                .get(&partition, encode_property_value_record_key(&property, 1))
+            partition
+                .get(encode_property_value_record_key(&property, 2))
                 .unwrap(),
             None
         );
-        assert_eq!(
-            after_rollup
-                .get(&partition, encode_property_value_record_key(&property, 2))
-                .unwrap(),
-            None
-        );
-        let record = after_rollup
-            .get(&partition, encode_property_value_record_key(&property, 3))
+        let record = partition
+            .get(encode_property_value_record_key(&property, 3))
             .unwrap()
             .expect("rollup record");
         let mut reconstructor = PropertyValueReconstructor::new(limits);
@@ -1647,7 +1546,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_encoding_does_not_complete_snapshot_boundary() {
+    fn failed_encoding_does_not_complete_barrier_boundary() {
         let (_tempdir, database) = test_database();
         let partition = database
             .keyspace("values", KeyspaceCreateOptions::default)
@@ -1661,7 +1560,7 @@ mod tests {
         let (reply, receiver) = oneshot::channel();
         writer
             .sender
-            .send(WriterMsg::Snapshot {
+            .send(WriterMsg::Barrier {
                 through_version: 2,
                 reply,
             })
@@ -1669,7 +1568,7 @@ mod tests {
 
         write(&writer, encoded_batch(1, &partition, b"other", b"value")).unwrap();
         let error = match receiver.recv_timeout(Duration::from_secs(1)).unwrap() {
-            Ok(_) => panic!("snapshot unexpectedly succeeded"),
+            Ok(_) => panic!("barrier unexpectedly succeeded"),
             Err(error) => error,
         };
 

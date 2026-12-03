@@ -30,7 +30,8 @@ use crate::{
     engine::relation_defs::define_relations,
     provider::{
         batch_writer::BatchWriter, fjall_format, fjall_provider::FjallProvider,
-        fjall_snapshot_loader::FjallSnapshotLoader, property_value_provider::PropertyValueProvider,
+        in_memory_snapshot_loader::InMemorySnapshotLoader,
+        property_value_provider::PropertyValueProvider,
         property_value_store::PROPERTY_VALUE_CHAIN_LIMITS,
     },
 };
@@ -317,34 +318,10 @@ impl MoorDB {
             .set_commit_queue_policy(warn_after, timeout);
     }
 
-    /// Create a snapshot-based SnapshotInterface for consistent read-only access
+    /// Create an in-memory `SnapshotInterface` over the current published world state.
     pub fn create_snapshot(&self) -> Result<Box<dyn SnapshotInterface>, crate::tx::Error> {
-        let published_version = self.snapshot_planes.load_root().version;
-        let snapshot = self
-            .batch_writer
-            .snapshot(published_version, std::time::Duration::from_secs(10))
-            .map_err(crate::tx::Error::StorageFailure)?;
-
-        // Return a custom SnapshotInterface implementation that uses this snapshot
-        Ok(Box::new(FjallSnapshotLoader {
-            snapshot,
-            object_location_keyspace: self.relations.object_location.source().partition().clone(),
-            object_flags_keyspace: self.relations.object_flags.source().partition().clone(),
-            object_parent_keyspace: self.relations.object_parent.source().partition().clone(),
-            object_owner_keyspace: self.relations.object_owner.source().partition().clone(),
-            object_name_keyspace: self.relations.object_name.source().partition().clone(),
-            object_verbdefs_keyspace: self.relations.object_verbdefs.source().partition().clone(),
-            object_verbs_keyspace: self.relations.object_verbs.source().partition().clone(),
-            object_propdefs_keyspace: self.relations.object_propdefs.source().partition().clone(),
-            object_propvalues_keyspace: self
-                .relations
-                .object_propvalues
-                .source()
-                .partition()
-                .clone(),
-            object_propflags_keyspace: self.relations.object_propflags.source().partition().clone(),
-            entity_metadata_keyspace: self.relations.entity_metadata.source().partition().clone(),
-        }))
+        let root = self.snapshot_planes.load_root();
+        Ok(Box::new(InMemorySnapshotLoader::new(root)))
     }
 
     /// Wait for the current published world state to be committed into Fjall.
@@ -1312,6 +1289,101 @@ mod tests {
         assert_eq!(
             db.start_transaction().get_object_name(&object).unwrap(),
             "accepted"
+        );
+    }
+
+    #[test]
+    fn in_memory_snapshot_isolates_concurrent_writes_and_exports_cleanly() {
+        let db = MoorDB::try_open(None, DatabaseConfig::default()).unwrap().0;
+        let meta_key = Symbol::mk("import_export_id");
+
+        let mut tx = db.start_transaction();
+        let parent = tx
+            .create_object(
+                ObjectKind::NextObjid,
+                ObjAttrs::new(NOTHING, NOTHING, NOTHING, BitEnum::new(), "parent"),
+            )
+            .unwrap();
+        let child = tx
+            .create_object(
+                ObjectKind::NextObjid,
+                ObjAttrs::new(NOTHING, parent, NOTHING, BitEnum::new(), "child"),
+            )
+            .unwrap();
+        let prop_uuid = tx
+            .define_property(
+                &parent,
+                &parent,
+                Symbol::mk("payload"),
+                &parent,
+                BitEnum::new(),
+                Some(v_int(1)),
+            )
+            .unwrap();
+        tx.set_property(&child, prop_uuid, v_int(2)).unwrap();
+        tx.set_object_metadata(&parent, meta_key, v_int(100))
+            .unwrap();
+        assert!(matches!(tx.commit().unwrap(), CommitResult::Success { .. }));
+
+        let snapshot = db.create_snapshot().unwrap();
+
+        // Mutate live state and run Fjall compaction while the snapshot is held.
+        let mut tx = db.start_transaction();
+        tx.set_object_name(&parent, "parent-mutated".to_string())
+            .unwrap();
+        tx.set_property(&parent, prop_uuid, v_int(10)).unwrap();
+        tx.set_property(&child, prop_uuid, v_int(20)).unwrap();
+        tx.clear_object_metadata(&parent, meta_key).unwrap();
+        assert!(matches!(tx.commit().unwrap(), CommitResult::Success { .. }));
+        db.wait_for_persistence().unwrap();
+
+        let compact = db
+            .compact_relations(&[DatabaseRelation::ObjectPropvalues])
+            .unwrap();
+        assert_eq!(compact.len(), 1);
+        assert_eq!(compact[0].error, None);
+
+        // Held snapshot must still observe the pre-mutation state and export both objects.
+        assert_eq!(
+            snapshot.get_object(&parent).unwrap().name().as_deref(),
+            Some("parent")
+        );
+        assert_eq!(
+            snapshot.get_property_value(&parent, prop_uuid).unwrap().0,
+            Some(v_int(1))
+        );
+        assert_eq!(
+            snapshot.get_property_value(&child, prop_uuid).unwrap().0,
+            Some(v_int(2))
+        );
+        let mut export = snapshot.begin_export(&[meta_key]).unwrap();
+        assert_eq!(export.object_count(), 2);
+        let mut exported = Vec::new();
+        while let Some(obj) = export.next_object().unwrap() {
+            exported.push(obj);
+        }
+        let exp_parent = exported.iter().find(|o| o.oid == parent).unwrap();
+        assert_eq!(exp_parent.name, "parent");
+        assert_eq!(exp_parent.metadata, vec![(meta_key, v_int(100))]);
+        assert_eq!(
+            exp_parent
+                .properties
+                .iter()
+                .find(|p| p.definition.uuid() == prop_uuid)
+                .unwrap()
+                .value,
+            Some(v_int(1))
+        );
+        let exp_child = exported.iter().find(|o| o.oid == child).unwrap();
+        assert_eq!(exp_child.name, "child");
+        assert_eq!(
+            exp_child
+                .properties
+                .iter()
+                .find(|p| p.definition.uuid() == prop_uuid)
+                .unwrap()
+                .value,
+            Some(v_int(2))
         );
     }
 }

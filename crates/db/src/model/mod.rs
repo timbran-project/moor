@@ -130,11 +130,6 @@ impl ByteSized for SystemTimeHolder {
     }
 }
 
-/// A relation key made of an object and a uuid.
-pub(crate) trait ObjectUuidKey {
-    fn uuid(&self) -> Uuid;
-}
-
 /// Define a relation key made of an object and a uuid. Each kind of key is its own type, so a key
 /// for one kind of entity cannot be used for another. All have the same stored bytes.
 macro_rules! object_uuid_key {
@@ -160,12 +155,6 @@ macro_rules! object_uuid_key {
             }
 
             pub fn uuid(&self) -> Uuid {
-                Uuid::from_bytes(self.uuid)
-            }
-        }
-
-        impl ObjectUuidKey for $name {
-            fn uuid(&self) -> Uuid {
                 Uuid::from_bytes(self.uuid)
             }
         }

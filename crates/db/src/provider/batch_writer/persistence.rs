@@ -28,7 +28,6 @@ pub(super) struct PreparedPersistence<'a> {
 
 /// Only a successful storage commit can create a completion capability.
 pub(super) struct PersistedBatch<'a> {
-    db: &'a fjall::Database,
     state: &'a mut WriterState,
     version: u64,
 }
@@ -293,7 +292,7 @@ impl<'a> PreparedPersistence<'a> {
             );
         }
 
-        Ok(PersistedBatch { db, state, version })
+        Ok(PersistedBatch { state, version })
     }
 }
 
@@ -302,14 +301,13 @@ impl PersistedBatch<'_> {
         completed_version.store(self.version, Ordering::Release);
         self.state.next_version += 1;
         BatchWriter::reply_ready_barriers(self.state, self.version);
-        BatchWriter::reply_ready_snapshots(self.db, self.state, self.version);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fjall::{KeyspaceCreateOptions, Readable};
+    use fjall::KeyspaceCreateOptions;
     use moor_var::v_int;
 
     #[test]
@@ -346,8 +344,6 @@ mod tests {
         };
         let (reply, barrier) = oneshot::channel();
         state.barrier_waiters.push((1, reply));
-        let (reply, snapshot) = oneshot::channel();
-        state.snapshot_waiters.push((1, reply));
         let result = PreparedPersistence::prepare(&db, batch(), &mut state, &rollup)
             .unwrap()
             .commit_with(|_| Err("injected storage error".to_string()));
@@ -358,7 +354,6 @@ mod tests {
         assert!(state.property_value_chains.is_empty());
         assert_eq!(completed.load(Ordering::Acquire), 0);
         assert!(barrier.try_recv().is_err());
-        assert!(snapshot.try_recv().is_err());
         let key = encode_property_value_record_key(&property, 1);
         assert!(partition.get(key).unwrap().is_none());
 
@@ -378,9 +373,8 @@ mod tests {
             PropertyValueChain::full(1)
         );
         barrier.recv().unwrap().unwrap();
-        let snapshot = snapshot.recv().unwrap().unwrap();
         assert_eq!(
-            snapshot.get(&partition, key).unwrap().unwrap().as_ref(),
+            partition.get(key).unwrap().unwrap().as_ref(),
             record.as_slice()
         );
     }

@@ -17,7 +17,7 @@ pub mod batch_writer;
 pub mod fjall_format;
 pub(crate) mod fjall_maintenance;
 pub mod fjall_provider;
-pub mod fjall_snapshot_loader;
+pub mod in_memory_snapshot_loader;
 pub(crate) mod property_value_provider;
 pub(crate) mod property_value_store;
 
