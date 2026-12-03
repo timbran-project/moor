@@ -361,3 +361,176 @@ fn compact_retries_a_transient_failure_to_unlink_a_dead_segment() {
         Some(b"new".as_slice())
     );
 }
+
+#[test]
+fn recovery_falls_back_when_compacted_segment_value_payload_is_corrupt() {
+    let dir = Path::new("/db");
+    let (fs, store) = create_store(dir, test_config());
+    let val_a = b"intact-first-payload";
+    let val_b = b"intact-second-payload";
+    commit_put(&store, 1, b"a", val_a);
+    commit_put(&store, 2, b"b", val_b);
+    let original = manifest(&fs, dir, MANIFEST_1_NAME);
+
+    // Interrupt compaction between MANIFEST.0 and MANIFEST.1 so both generations coexist.
+    fs.inject_fault_on_suffix(FaultOp::Rename, MANIFEST_1_NAME, io::ErrorKind::Other);
+    assert!(store.compact().is_err());
+    assert!(fs.take_fault_hit());
+    drop(store);
+    let fs = fs.clone_for_crash_recovery();
+    let compacted = manifest(&fs, dir, MANIFEST_0_NAME);
+    assert_eq!(compacted.segments.len(), 1);
+    assert_eq!(manifest(&fs, dir, MANIFEST_1_NAME), original);
+
+    // Corrupt a byte inside the value payload while leaving header, footer, and index intact.
+    let seg_path = dir.join(segment_file_name(compacted.segments[0].seg_id));
+    let raw = fs.read_raw(&seg_path).unwrap();
+    let payload_offset = raw
+        .windows(val_a.len())
+        .position(|w| w == val_a)
+        .expect("value payload present in compacted segment");
+    assert!(fs.corrupt_byte(&seg_path, payload_offset));
+
+    let (recovered, _) = AlvarStore::open_with_fs(dir, fs, test_config()).unwrap();
+    assert_eq!(recovered.metadata().unwrap().applied_version, 2);
+    assert_eq!(
+        recovered.get(T_NAME, b"a").unwrap().as_deref(),
+        Some(val_a.as_slice())
+    );
+    assert_eq!(
+        recovered.get(T_NAME, b"b").unwrap().as_deref(),
+        Some(val_b.as_slice())
+    );
+}
+
+#[test]
+fn transient_read_error_does_not_roll_back_durable_manifest() {
+    let dir = Path::new("/db");
+    let (fs, store) = create_store(dir, test_config());
+    commit_put(&store, 1, b"a", b"v1");
+    let v1_manifest = manifest(&fs, dir, MANIFEST_1_NAME);
+
+    // Leave MANIFEST.0 at v2 and MANIFEST.1 at v1.
+    fs.inject_fault_on_suffix(FaultOp::Rename, MANIFEST_1_NAME, io::ErrorKind::Other);
+    let mut tx = store.begin_apply().unwrap();
+    tx.put(T_NAME, b"b", b"v2").unwrap();
+    assert!(tx.commit_durable(2, &meta_for(2)).is_err());
+    assert!(fs.take_fault_hit());
+    drop(store);
+
+    let fs = fs.clone_for_crash_recovery();
+    let v2_manifest = manifest(&fs, dir, MANIFEST_0_NAME);
+    assert_eq!(v2_manifest.applied_version, 2);
+    assert_eq!(manifest(&fs, dir, MANIFEST_1_NAME), v1_manifest);
+    let v2_seg_name = segment_file_name(
+        v2_manifest
+            .segments
+            .iter()
+            .find(|s| !v1_manifest.segments.contains(s))
+            .expect("v2 segment")
+            .seg_id,
+    );
+
+    // Inject a transient I/O error reading the v2 segment on open.
+    fs.inject_fault_on_suffix(FaultOp::Read, &v2_seg_name, io::ErrorKind::Other);
+    assert!(AlvarStore::open_with_fs(dir, fs.clone(), test_config()).is_err());
+    assert!(fs.take_fault_hit());
+
+    // Open must not have rolled back MANIFEST.0 or unlinked the v2 segment.
+    assert_eq!(manifest(&fs, dir, MANIFEST_0_NAME), v2_manifest);
+    assert!(fs.exists(&dir.join(&v2_seg_name)));
+
+    // Retrying open recovers cleanly at v2 with all committed data intact.
+    let (recovered, _) = AlvarStore::open_with_fs(dir, fs, test_config()).unwrap();
+    assert_eq!(recovered.metadata().unwrap().applied_version, 2);
+    assert_eq!(
+        recovered.get(T_NAME, b"a").unwrap().as_deref(),
+        Some(b"v1".as_slice())
+    );
+    assert_eq!(
+        recovered.get(T_NAME, b"b").unwrap().as_deref(),
+        Some(b"v2".as_slice())
+    );
+}
+
+#[test]
+fn failed_reopen_after_segment_rename_cleans_up_sealed_file() {
+    let dir = Path::new("/db");
+    let (fs, store) = create_store(dir, test_config());
+    commit_put(&store, 1, b"a", b"first");
+    let next_id = manifest(&fs, dir, MANIFEST_0_NAME).next_seg_id;
+    let sealed_name = segment_file_name(next_id);
+
+    fs.inject_fault_on_suffix(FaultOp::OpenReadOnly, &sealed_name, io::ErrorKind::Other);
+    let mut tx = store.begin_apply().unwrap();
+    tx.put(T_NAME, b"b", b"second").unwrap();
+    assert!(tx.commit_durable(2, &meta_for(2)).is_err());
+    assert!(fs.take_fault_hit());
+    assert!(
+        !fs.exists(&dir.join(&sealed_name)),
+        "failed apply leaked sealed segment {sealed_name}"
+    );
+
+    // Even if immediate unlink also fails transiently, a subsequent compact retries cleanup.
+    fs.inject_fault_sequence([
+        FaultSpec {
+            op: FaultOp::OpenReadOnly,
+            countdown: 0,
+            path_suffix: Some(sealed_name.clone()),
+            kind: io::ErrorKind::Other,
+        },
+        FaultSpec {
+            op: FaultOp::Remove,
+            countdown: 0,
+            path_suffix: Some(sealed_name.clone()),
+            kind: io::ErrorKind::Other,
+        },
+        FaultSpec {
+            op: FaultOp::Remove,
+            countdown: 0,
+            path_suffix: Some(sealed_name.clone()),
+            kind: io::ErrorKind::Other,
+        },
+    ]);
+    let mut tx = store.begin_apply().unwrap();
+    tx.put(T_NAME, b"c", b"third").unwrap();
+    assert!(tx.commit_durable(2, &meta_for(2)).is_err());
+    assert!(fs.take_fault_hit());
+    assert!(fs.exists(&dir.join(&sealed_name)));
+
+    store.compact().unwrap();
+    assert!(
+        !fs.exists(&dir.join(&sealed_name)),
+        "compact did not clean up deferred sealed segment {sealed_name}"
+    );
+}
+
+#[test]
+fn automatic_packing_does_not_stall_when_two_segments_exceed_single_cycle_budget() {
+    let dir = Path::new("/db");
+    let (fs, store) = create_store(
+        dir,
+        AlvarConfig {
+            gc_min_budget_bytes: 16 * 1024,
+            pack_bucket_trigger: 8,
+            ..test_config()
+        },
+    );
+    let value = vec![0xAB; 9_000];
+    for id in 1u64..=48 {
+        commit_put(&store, id, &id.to_be_bytes(), &value);
+    }
+
+    let current = manifest(&fs, dir, MANIFEST_0_NAME);
+    assert!(
+        current.segments.len() < 24,
+        "automatic packing stalled at {} segments after 48 commits",
+        current.segments.len()
+    );
+    for id in 1u64..=48 {
+        assert_eq!(
+            store.get(T_NAME, &id.to_be_bytes()).unwrap().as_deref(),
+            Some(value.as_slice())
+        );
+    }
+}

@@ -15,6 +15,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -192,6 +193,7 @@ struct MutableMeta {
     segments_dropped_since_prune: u64,
     gc_cycles: u64,
     tombstone_prune_runs: u64,
+    pack_budget_carry: u64,
     unlink_pins: usize,
     deferred_unlinks: Vec<PathBuf>,
 }
@@ -251,8 +253,8 @@ impl<FS: StoreFs> Drop for UnlinkPinGuard<FS> {
                 Vec::new()
             }
         };
-        for path in to_unlink {
-            let _ = self.inner.fs.remove_file(&path);
+        if !to_unlink.is_empty() {
+            self.inner.unlink_paths_or_requeue(to_unlink);
         }
     }
 }
@@ -294,7 +296,22 @@ impl<FS: StoreFs> AlvarStore<FS> {
         let m0_exists = fs.exists(&m0_path);
         let m1_exists = fs.exists(&m1_path);
 
-        let (manifest, fresh) = if !m0_exists && !m1_exists {
+        let dir_entries = fs.list_dir(&segments_dir).map_err(|e| AlvarError::Format {
+            path: segments_dir.clone(),
+            detail: format!("failed to list segments directory: {e}"),
+        })?;
+
+        let (manifest, fresh, key_dir, segments, total_disk_bytes) = if !m0_exists && !m1_exists {
+            if dir_entries
+                .iter()
+                .any(|p| parse_segment_file_id(p).is_some())
+            {
+                return Err(AlvarError::Format {
+                    path: segments_dir,
+                    detail: "both alvar manifests are missing in a directory containing existing segment files"
+                        .to_string(),
+                });
+            }
             let mut log_id = [0u8; 16];
             rand::rng().fill_bytes(&mut log_id);
             let initial = Manifest {
@@ -312,35 +329,56 @@ impl<FS: StoreFs> AlvarStore<FS> {
                     detail,
                 }
             })?;
-            (initial, true)
+            (
+                initial,
+                true,
+                new_key_dir(config.table_count as usize),
+                BTreeMap::new(),
+                0u64,
+            )
         } else {
             let m0 = if m0_exists {
-                read_manifest_file(&fs, &m0_path)
+                match read_manifest_file_classified(&fs, &m0_path) {
+                    Ok(m) => Ok(m),
+                    Err(SegmentLoadError::Corrupt(e)) => Err(e.to_string()),
+                    Err(SegmentLoadError::Io(e)) => return Err(e),
+                }
             } else {
                 Err("MANIFEST.0 missing".to_string())
             };
             let m1 = if m1_exists {
-                read_manifest_file(&fs, &m1_path)
+                match read_manifest_file_classified(&fs, &m1_path) {
+                    Ok(m) => Ok(m),
+                    Err(SegmentLoadError::Corrupt(e)) => Err(e.to_string()),
+                    Err(SegmentLoadError::Io(e)) => return Err(e),
+                }
             } else {
                 Err("MANIFEST.1 missing".to_string())
             };
 
-            let (chosen, needs_repair_0, needs_repair_1) = match (m0, m1) {
+            // Order valid manifest candidates highest generation first. Do not repair the
+            // counterpart manifest or unlink any segments until a candidate's referenced segments
+            // pass full verification.
+            let candidates: Vec<(Manifest, bool, bool)> = match (m0, m1) {
                 (Ok(a), Ok(b)) => {
                     if a.generation >= b.generation {
                         let repair1 = a.generation > b.generation || a != b;
-                        (a, false, repair1)
+                        let mut out = vec![(a.clone(), false, repair1)];
+                        if b != a {
+                            out.push((b, true, false));
+                        }
+                        out
                     } else {
-                        (b, true, false)
+                        vec![(b, true, false), (a, false, true)]
                     }
                 }
                 (Ok(a), Err(e)) => {
                     warn!(error = %e, "MANIFEST.1 unreadable on open; recovering from MANIFEST.0");
-                    (a, false, true)
+                    vec![(a, false, true)]
                 }
                 (Err(e), Ok(b)) => {
                     warn!(error = %e, "MANIFEST.0 unreadable on open; recovering from MANIFEST.1");
-                    (b, true, false)
+                    vec![(b, true, false)]
                 }
                 (Err(e0), Err(e1)) => {
                     return Err(AlvarError::Format {
@@ -352,15 +390,76 @@ impl<FS: StoreFs> AlvarStore<FS> {
                 }
             };
 
-            if chosen.schema_version != config.schema_version {
-                return Err(AlvarError::Format {
-                    path: segments_dir,
-                    detail: format!(
-                        "unsupported alvar schema version {} (expected {})",
-                        chosen.schema_version, config.schema_version
-                    ),
-                });
+            // When manifests disagree, verify every live value's record checksum before trusting
+            // the newer generation and deleting the fallback generation's segments.
+            let verify_live_records = candidates.len() > 1;
+            let mut loaded = None;
+            let mut first_err: Option<AlvarError> = None;
+            for (idx, (candidate, needs_repair_0, needs_repair_1)) in
+                candidates.into_iter().enumerate()
+            {
+                if candidate.schema_version != config.schema_version {
+                    let err = AlvarError::Format {
+                        path: segments_dir.clone(),
+                        detail: format!(
+                            "unsupported alvar schema version {} (expected {})",
+                            candidate.schema_version, config.schema_version
+                        ),
+                    };
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    continue;
+                }
+                match load_manifest_segments(
+                    &fs,
+                    &segments_dir,
+                    config.table_count as usize,
+                    &candidate,
+                    verify_live_records,
+                ) {
+                    Ok((key_dir, segments, total_disk_bytes)) => {
+                        if idx > 0 {
+                            warn!(
+                                generation = candidate.generation,
+                                applied_version = candidate.applied_version,
+                                "Recovered from fallback manifest after newer generation failed segment verification"
+                            );
+                        }
+                        loaded = Some((
+                            candidate,
+                            needs_repair_0,
+                            needs_repair_1,
+                            key_dir,
+                            segments,
+                            total_disk_bytes,
+                        ));
+                        break;
+                    }
+                    Err(SegmentLoadError::Io(err)) => {
+                        // A transient I/O error must not cause fallback to an older manifest or
+                        // unlink segments belonging to the newer manifest. Leave both candidates
+                        // intact on disk so the caller can retry.
+                        return Err(err);
+                    }
+                    Err(SegmentLoadError::Corrupt(err)) => {
+                        warn!(
+                            generation = candidate.generation,
+                            error = %err,
+                            "Manifest candidate failed segment verification"
+                        );
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
             }
+
+            let Some((chosen, needs_repair_0, needs_repair_1, key_dir, segments, total_disk_bytes)) =
+                loaded
+            else {
+                return Err(first_err.expect("at least one candidate error"));
+            };
 
             if needs_repair_0 || needs_repair_1 {
                 let encoded = chosen.encode().map_err(|detail| AlvarError::Format {
@@ -384,15 +483,12 @@ impl<FS: StoreFs> AlvarStore<FS> {
                     )?;
                 }
             }
-            (chosen, false)
+            (chosen, false, key_dir, segments, total_disk_bytes)
         };
 
-        // Clean up any `.tmp` files and unreferenced `.dat` files left behind by an earlier crash.
+        // Clean up any `.tmp` files and unreferenced `.dat` files left behind by an earlier crash,
+        // only after the chosen manifest and all of its segments have been verified.
         let live_seg_ids: BTreeSet<u64> = manifest.segments.iter().map(|s| s.seg_id).collect();
-        let dir_entries = fs.list_dir(&segments_dir).map_err(|e| AlvarError::Format {
-            path: segments_dir.clone(),
-            detail: format!("failed to list segments directory: {e}"),
-        })?;
         for path in dir_entries {
             if is_tmp_file(&path) {
                 let _ = fs.remove_file(&path);
@@ -401,163 +497,6 @@ impl<FS: StoreFs> AlvarStore<FS> {
             {
                 let _ = fs.remove_file(&path);
             }
-        }
-
-        // Open and verify all live segments in ascending seg_id order, rebuilding KeyDir from IndexBlocks.
-        let key_dir = new_key_dir(config.table_count as usize);
-        let mut segments: BTreeMap<u64, Arc<SegmentEntry<FS::File>>> = BTreeMap::new();
-        let mut total_disk_bytes = 0u64;
-
-        for mseg in &manifest.segments {
-            let seg_path = segments_dir.join(segment_file_name(mseg.seg_id));
-            let file = fs
-                .open_read_only(&seg_path)
-                .map_err(|e| AlvarError::Format {
-                    path: seg_path.clone(),
-                    detail: format!("failed to open referenced segment {}: {e}", mseg.seg_id),
-                })?;
-            let actual_len = file.file_len().map_err(|e| AlvarError::Format {
-                path: seg_path.clone(),
-                detail: format!("failed to stat segment {}: {e}", mseg.seg_id),
-            })?;
-            if actual_len != mseg.size_bytes {
-                return Err(AlvarError::Format {
-                    path: seg_path,
-                    detail: format!(
-                        "segment {} length mismatch: manifest says {}, disk has {actual_len}",
-                        mseg.seg_id, mseg.size_bytes
-                    ),
-                });
-            }
-            if actual_len < (SEGMENT_HEADER_LEN + SEGMENT_FOOTER_LEN) as u64 {
-                return Err(AlvarError::Format {
-                    path: seg_path,
-                    detail: format!("segment {} truncated ({actual_len} bytes)", mseg.seg_id),
-                });
-            }
-
-            let mut hdr_bytes = [0u8; SEGMENT_HEADER_LEN];
-            read_exact_at(&file, 0, &mut hdr_bytes).map_err(|e| AlvarError::Format {
-                path: seg_path.clone(),
-                detail: format!("failed reading header of segment {}: {e}", mseg.seg_id),
-            })?;
-            let hdr = SegmentHeader::decode(&hdr_bytes).map_err(|detail| AlvarError::Format {
-                path: seg_path.clone(),
-                detail,
-            })?;
-            if hdr.log_id != manifest.log_id || hdr.seg_id != mseg.seg_id || hdr.tier != mseg.tier {
-                return Err(AlvarError::Format {
-                    path: seg_path,
-                    detail: format!(
-                        "segment {} header metadata mismatch against manifest",
-                        mseg.seg_id
-                    ),
-                });
-            }
-
-            let mut footer_bytes = [0u8; SEGMENT_FOOTER_LEN];
-            read_exact_at(
-                &file,
-                actual_len - SEGMENT_FOOTER_LEN as u64,
-                &mut footer_bytes,
-            )
-            .map_err(|e| AlvarError::Format {
-                path: seg_path.clone(),
-                detail: format!("failed reading footer of segment {}: {e}", mseg.seg_id),
-            })?;
-            let footer =
-                SegmentFooter::decode(&footer_bytes).map_err(|detail| AlvarError::Format {
-                    path: seg_path.clone(),
-                    detail,
-                })?;
-            if footer.total_file_bytes != actual_len
-                || footer.index_offset < SEGMENT_HEADER_LEN as u64
-                || footer.index_offset.saturating_add(footer.index_len)
-                    != actual_len - SEGMENT_FOOTER_LEN as u64
-            {
-                return Err(AlvarError::Format {
-                    path: seg_path,
-                    detail: format!("segment {} footer offsets invalid", mseg.seg_id),
-                });
-            }
-
-            let index_entries =
-                read_and_verify_index(&file, &footer).map_err(|detail| AlvarError::Format {
-                    path: seg_path.clone(),
-                    detail,
-                })?;
-
-            let data_bytes = footer.index_offset - SEGMENT_HEADER_LEN as u64;
-            let entry = Arc::new(SegmentEntry {
-                seg_id: mseg.seg_id,
-                tier: mseg.tier,
-                size_bytes: actual_len,
-                data_bytes,
-                index_offset: footer.index_offset,
-                index_len: footer.index_len,
-                record_count: footer.record_count,
-                index_crc32: footer.index_crc32,
-                file: Arc::new(file),
-                live_bytes: AtomicU64::new(0),
-                live_records: AtomicU64::new(0),
-                tombstones: AtomicU64::new(0),
-                tombstone_bytes: AtomicU64::new(0),
-            });
-
-            for idx in index_entries {
-                let table_idx = idx.table as usize;
-                if table_idx >= key_dir.len() {
-                    return Err(AlvarError::Format {
-                        path: seg_path,
-                        detail: format!(
-                            "segment {} contains out-of-range table id {} (table_count = {})",
-                            mseg.seg_id,
-                            idx.table,
-                            key_dir.len()
-                        ),
-                    });
-                }
-                let mut dir = key_dir[table_idx].write();
-                match idx.kind {
-                    RecordKind::Put => {
-                        let new_loc = KeyLoc {
-                            seg_id: mseg.seg_id,
-                            record_offset: idx.record_offset,
-                            record_bytes: idx.record_bytes,
-                            val_len: idx.val_len,
-                        };
-                        if let Some(old) = dir.insert(idx.key, new_loc)
-                            && let Some(old_seg) = segments.get(&old.seg_id)
-                        {
-                            old_seg
-                                .live_bytes
-                                .fetch_sub(old.record_bytes as u64, Ordering::Relaxed);
-                            old_seg.live_records.fetch_sub(1, Ordering::Relaxed);
-                        }
-                        entry
-                            .live_bytes
-                            .fetch_add(idx.record_bytes as u64, Ordering::Relaxed);
-                        entry.live_records.fetch_add(1, Ordering::Relaxed);
-                    }
-                    RecordKind::Delete => {
-                        if let Some(old) = dir.remove(&idx.key)
-                            && let Some(old_seg) = segments.get(&old.seg_id)
-                        {
-                            old_seg
-                                .live_bytes
-                                .fetch_sub(old.record_bytes as u64, Ordering::Relaxed);
-                            old_seg.live_records.fetch_sub(1, Ordering::Relaxed);
-                        }
-                        entry.tombstones.fetch_add(1, Ordering::Relaxed);
-                        entry
-                            .tombstone_bytes
-                            .fetch_add(idx.record_bytes as u64, Ordering::Relaxed);
-                    }
-                }
-            }
-
-            total_disk_bytes = total_disk_bytes.saturating_add(actual_len);
-            segments.insert(mseg.seg_id, entry);
         }
 
         let inner = Arc::new(AlvarStoreInner {
@@ -576,6 +515,7 @@ impl<FS: StoreFs> AlvarStore<FS> {
                 segments_dropped_since_prune: 0,
                 gc_cycles: 0,
                 tombstone_prune_runs: 0,
+                pack_budget_carry: 0,
                 unlink_pins: 0,
                 deferred_unlinks: Vec::new(),
             }),
@@ -601,11 +541,17 @@ impl<FS: StoreFs> AlvarStore<FS> {
     #[allow(dead_code)]
     pub fn hardlink_backup(&self, dest_segments_dir: &Path) -> Result<u64, String> {
         let _guard = self.inner.write_lock.lock();
+        let manifest = {
+            let meta = self.inner.meta.lock();
+            if let Some(ref fatal) = meta.fatal_error {
+                return Err(format!("AlvarStore is in fatal state: {fatal}"));
+            }
+            meta.manifest.clone()
+        };
         self.inner
             .fs
             .create_dir_all(dest_segments_dir)
             .map_err(|e| format!("failed to create backup directory: {e}"))?;
-        let manifest = self.inner.meta.lock().manifest.clone();
 
         for name in [MANIFEST_0_NAME, MANIFEST_1_NAME] {
             self.inner
@@ -626,7 +572,10 @@ impl<FS: StoreFs> AlvarStore<FS> {
                 )
                 .map_err(|e| format!("failed to hard-link {fname} for backup: {e}"))?;
         }
-        let _ = self.inner.fs.sync_dir(dest_segments_dir);
+        self.inner
+            .fs
+            .sync_dir(dest_segments_dir)
+            .map_err(|e| format!("failed to sync backup directory: {e}"))?;
         Ok(manifest.applied_version)
     }
 
@@ -663,6 +612,7 @@ pub struct AlvarApplyTx<'a, FS: StoreFs = OsStoreFs> {
     large_writer: Option<SegmentWriter<FS>>,
     seen_keys: AHashSet<TableKey>,
     staged_updates: Vec<StagedKeyUpdate>,
+    aborted: Option<String>,
 }
 
 enum StagedKeyUpdate {
@@ -867,10 +817,16 @@ impl<FS: StoreFs> SegmentWriter<FS> {
             .map_err(|e| format!("failed renaming segment {}: {e}", self.seg_id))?;
         self.finished = true;
 
-        let ro_file = self
-            .fs
-            .open_read_only(&final_path)
-            .map_err(|e| format!("failed reopening sealed segment {}: {e}", self.seg_id))?;
+        let ro_file = match self.fs.open_read_only(&final_path) {
+            Ok(file) => file,
+            Err(e) => {
+                let _ = self.fs.remove_file(&final_path);
+                return Err(format!(
+                    "failed reopening sealed segment {}: {e}",
+                    self.seg_id
+                ));
+            }
+        };
         let data_bytes = index_offset - SEGMENT_HEADER_LEN as u64;
         let entry = Arc::new(SegmentEntry {
             seg_id: self.seg_id,
@@ -952,12 +908,24 @@ impl<FS: StoreFs> AlvarApplyTx<'_, FS> {
     }
 
     pub fn put(&mut self, table: TableId, key: &[u8], value: &[u8]) -> Result<(), String> {
+        if let Some(ref err) = self.aborted {
+            return Err(format!("AlvarApplyTx already failed: {err}"));
+        }
         let boxed_key = self.record_seen_key(table, key)?;
         let is_large = value.len() > self.store.config.tier_threshold_bytes;
-        let loc = if is_large {
-            self.ensure_large_writer()?.append_put(table, key, value)?
+        let loc_res = if is_large {
+            self.ensure_large_writer()
+                .and_then(|w| w.append_put(table, key, value))
         } else {
-            self.ensure_small_writer()?.append_put(table, key, value)?
+            self.ensure_small_writer()
+                .and_then(|w| w.append_put(table, key, value))
+        };
+        let loc = match loc_res {
+            Ok(loc) => loc,
+            Err(err) => {
+                self.aborted = Some(err.clone());
+                return Err(err);
+            }
         };
         self.staged_updates.push(StagedKeyUpdate::Put {
             table,
@@ -968,14 +936,22 @@ impl<FS: StoreFs> AlvarApplyTx<'_, FS> {
     }
 
     pub fn delete(&mut self, table: TableId, key: &[u8]) -> Result<(), String> {
+        if let Some(ref err) = self.aborted {
+            return Err(format!("AlvarApplyTx already failed: {err}"));
+        }
         let boxed_key = self.record_seen_key(table, key)?;
         let exists_on_disk = self.store.key_dir[table as usize].read().contains_key(key);
         if !exists_on_disk {
             return Ok(());
         }
-        let writer = self.ensure_small_writer()?;
-        let origin_id = writer.seg_id;
-        writer.append_delete(table, key, origin_id)?;
+        let res = self.ensure_small_writer().and_then(|writer| {
+            let origin_id = writer.seg_id;
+            writer.append_delete(table, key, origin_id)
+        });
+        if let Err(err) = res {
+            self.aborted = Some(err.clone());
+            return Err(err);
+        }
         self.staged_updates.push(StagedKeyUpdate::Delete {
             table,
             key: boxed_key,
@@ -984,27 +960,27 @@ impl<FS: StoreFs> AlvarApplyTx<'_, FS> {
     }
 
     pub fn commit_durable(mut self, applied_version: u64, user_meta: &[u8]) -> Result<(), String> {
+        if let Some(ref err) = self.aborted {
+            return Err(format!("cannot commit failed AlvarApplyTx: {err}"));
+        }
         if let Some(ref fatal) = self.store.meta.lock().fatal_error {
             return Err(format!("AlvarStore is in fatal state: {fatal}"));
         }
 
+        let mut sealed_guard = SealedOutputCleanup::new(self.store);
         let mut finished = Vec::with_capacity(2);
         if let Some(sw) = self.small_writer.take() {
+            sealed_guard.track(sw.seg_id);
             finished.push(sw.finish()?);
         }
         if let Some(lw) = self.large_writer.take() {
+            sealed_guard.track(lw.seg_id);
             finished.push(lw.finish()?);
         }
         let created_seg_ids: Vec<u64> = finished.iter().map(|f| f.manifest_seg.seg_id).collect();
         if !finished.is_empty()
             && let Err(e) = self.store.fs.sync_dir(&self.store.segments_dir)
         {
-            for seg_id in &created_seg_ids {
-                let _ = self
-                    .store
-                    .fs
-                    .remove_file(&self.store.segments_dir.join(segment_file_name(*seg_id)));
-            }
             return Err(format!("failed syncing segments dir after apply: {e}"));
         }
         // Keep segments sorted strictly ascending by seg_id in the manifest.
@@ -1028,6 +1004,8 @@ impl<FS: StoreFs> AlvarApplyTx<'_, FS> {
             m
         };
 
+        // Hand off cleanup responsibility for created_seg_ids to commit_manifest_or_latch.
+        sealed_guard.disarm();
         self.store
             .commit_manifest_or_latch(&new_manifest, &created_seg_ids)?;
 
@@ -1208,25 +1186,21 @@ impl<FS: StoreFs> AlvarStore<FS> {
     }
 
     pub fn scan_all(&self, visit: ScanAllVisitor<'_>) -> Result<(), String> {
-        // Single coalesced sequential pass across live segments, bridging small dead gaps
-        // into multi-MiB reads instead of issuing one pread per record.
-        let segs: Vec<Arc<SegmentEntry<FS::File>>> =
-            self.inner.segments.read().values().cloned().collect();
+        // Capture a consistent point-in-time snapshot of `key_dir` and `segments` together so
+        // concurrent GC cannot move keys out of segments mid-scan and cause them to be skipped.
+        // Release `write_lock` immediately before performing any segment I/O.
+        let snap = self.snapshot()?;
         let mut buf = Vec::new();
         let mut live_entries: Vec<(TableId, Box<[u8]>, KeyLoc)> = Vec::new();
-        for seg in segs {
-            if seg.live_records.load(Ordering::Relaxed) == 0 {
-                continue;
-            }
+        for seg in snap.segments.values() {
             live_entries.clear();
-            let index_entries = read_segment_index(&seg)?;
+            let index_entries = read_segment_index(seg)?;
             for idx in index_entries {
                 if idx.kind != RecordKind::Put {
                     continue;
                 }
                 let table_idx = self.inner.validate_table(idx.table)?;
-                let is_live = self.inner.key_dir[table_idx]
-                    .read()
+                let is_live = snap.key_dir[table_idx]
                     .get(idx.key.as_ref())
                     .is_some_and(|loc| {
                         loc.seg_id == seg.seg_id && loc.record_offset == idx.record_offset
@@ -1244,6 +1218,9 @@ impl<FS: StoreFs> AlvarStore<FS> {
                         val_len: idx.val_len,
                     },
                 ));
+            }
+            if live_entries.is_empty() {
+                continue;
             }
             read_segment_puts_coalesced(
                 &*seg.file,
@@ -1305,6 +1282,7 @@ impl<FS: StoreFs> AlvarStore<FS> {
             large_writer: None,
             seen_keys: AHashSet::new(),
             staged_updates: Vec::new(),
+            aborted: None,
         })
     }
 
@@ -1343,6 +1321,9 @@ impl<FS: StoreFs> AlvarStoreInner<FS> {
 
     /// Execute garbage collection while holding `write_lock`.
     fn run_gc_under_lock(&self, dead_bytes_created: u64, force_full: bool) -> Result<(), String> {
+        // Retry any previously deferred or transiently failed unlinks when unpinned.
+        self.retry_deferred_unlinks();
+
         // Step 1: Always drop 100%-dead segments first (zero copy, frees disk space immediately).
         self.drop_completely_dead_segments()?;
 
@@ -1380,6 +1361,12 @@ impl<FS: StoreFs> AlvarStoreInner<FS> {
         // Step 2: Select victims per tier so Small and Large stay separated during GC.
         let mut live_rewritten = 0u64;
         let mut did_prune_pass = false;
+        let mut pack_carry = if force_full {
+            0
+        } else {
+            self.meta.lock().pack_budget_carry
+        };
+        let mut pack_starved_min_pair: Option<u64> = None;
 
         for tier in [SegmentTier::Small, SegmentTier::Large] {
             if !force_full && live_rewritten >= budget {
@@ -1464,16 +1451,54 @@ impl<FS: StoreFs> AlvarStoreInner<FS> {
                         buckets[b].push(seg);
                     }
                 }
-                for bucket in &buckets {
+                for bucket in &mut buckets {
                     let trigger = if force_full {
                         2
                     } else {
                         self.config.pack_bucket_trigger
                     };
-                    if bucket.len() >= trigger {
-                        for seg in bucket {
+                    if bucket.len() < trigger {
+                        continue;
+                    }
+                    if force_full {
+                        for seg in bucket.iter() {
                             chosen_ids.insert(seg.seg_id);
                         }
+                        continue;
+                    }
+                    // Respect the live-byte rewrite budget during automatic packing. Pick the
+                    // lightest segments first and only pack when at least 2 fit within the current
+                    // budget plus any carried-over packing credit from starved prior cycles.
+                    bucket.sort_by_key(|s| (s.live_bytes.load(Ordering::Relaxed), s.seg_id));
+                    let remaining_budget =
+                        budget.saturating_sub(live_rewritten.saturating_add(planned_live));
+                    let effective_budget = remaining_budget.saturating_add(pack_carry);
+                    let mut pack_selected: Vec<(u64, u64)> = Vec::new();
+                    let mut pack_live = 0u64;
+                    for seg in bucket.iter() {
+                        let seg_live = seg.live_bytes.load(Ordering::Relaxed);
+                        if pack_live.saturating_add(seg_live) > effective_budget {
+                            break;
+                        }
+                        pack_selected.push((seg.seg_id, seg_live));
+                        pack_live = pack_live.saturating_add(seg_live);
+                    }
+                    if pack_selected.len() >= 2 {
+                        let carried_used = pack_live.saturating_sub(remaining_budget);
+                        pack_carry = pack_carry.saturating_sub(carried_used);
+                        for (seg_id, seg_live) in pack_selected {
+                            chosen_ids.insert(seg_id);
+                            planned_live = planned_live.saturating_add(seg_live);
+                        }
+                    } else if bucket.len() >= 2 {
+                        let min_pair = bucket[0]
+                            .live_bytes
+                            .load(Ordering::Relaxed)
+                            .saturating_add(bucket[1].live_bytes.load(Ordering::Relaxed));
+                        pack_starved_min_pair = Some(match pack_starved_min_pair {
+                            Some(cur) => cur.min(min_pair),
+                            None => min_pair,
+                        });
                     }
                 }
 
@@ -1493,11 +1518,21 @@ impl<FS: StoreFs> AlvarStoreInner<FS> {
             }
         }
 
-        if prune_tombstones && did_prune_pass {
+        {
             let mut meta = self.meta.lock();
-            meta.new_tombstones_since_prune = 0;
-            meta.segments_dropped_since_prune = 0;
-            meta.tombstone_prune_runs += 1;
+            if force_full {
+                meta.pack_budget_carry = 0;
+            } else if let Some(min_pair) = pack_starved_min_pair {
+                let unused = budget.saturating_sub(live_rewritten);
+                meta.pack_budget_carry = pack_carry.saturating_add(unused).min(min_pair);
+            } else {
+                meta.pack_budget_carry = 0;
+            }
+            if prune_tombstones && did_prune_pass {
+                meta.new_tombstones_since_prune = 0;
+                meta.segments_dropped_since_prune = 0;
+                meta.tombstone_prune_runs += 1;
+            }
         }
         Ok(())
     }
@@ -1511,12 +1546,14 @@ impl<FS: StoreFs> AlvarStoreInner<FS> {
         if let Err(err) =
             write_single_manifest(&self.fs, &self.segments_dir, MANIFEST_0_NAME, &encoded)
         {
-            // MANIFEST.0 did not rename cleanly; latch fatal so segment IDs are never reused
-            // in-process after an uncertain directory/manifest error, and clean up any `.dat`
-            // files only if MANIFEST.0 was definitely not updated to this generation.
-            let m0_matches = read_manifest_file(&self.fs, &self.segments_dir.join(MANIFEST_0_NAME))
-                .is_ok_and(|m| m.generation == new_manifest.generation);
-            if !m0_matches {
+            // MANIFEST.0 commit failed; latch fatal so segment IDs are never reused in-process
+            // after an uncertain directory/manifest error. Only unlink `created_seg_ids` if we
+            // positively confirm MANIFEST.0 on disk still points to an older generation; if
+            // reading MANIFEST.0 fails, preserve the segments so a published rename stays intact.
+            if let Ok(existing) =
+                read_manifest_file(&self.fs, &self.segments_dir.join(MANIFEST_0_NAME))
+                && existing.generation != new_manifest.generation
+            {
                 for &seg_id in created_seg_ids {
                     let _ = self
                         .fs
@@ -1625,6 +1662,7 @@ impl<FS: StoreFs> AlvarStoreInner<FS> {
             (m.next_seg_id, m.applied_version, m.log_id)
         };
 
+        let mut sealed_guard = SealedOutputCleanup::new(self);
         let mut finished: Vec<FinishedSegment<FS::File>> = Vec::new();
         let mut writer: Option<SegmentWriter<FS>> = None;
         let mut moved_keys: Vec<(TableId, Box<[u8]>, KeyLoc)> = Vec::new();
@@ -1705,7 +1743,9 @@ impl<FS: StoreFs> AlvarStoreInner<FS> {
                                 > self.config.target_segment_bytes
                     });
                     if should_roll && let Some(w) = writer.take() {
-                        finished.push(w.finish()?);
+                        sealed_guard.track(w.seg_id);
+                        let seg = w.finish()?;
+                        finished.push(seg);
                     }
                     if writer.is_none() {
                         let seg_id = next_seg_id;
@@ -1773,7 +1813,9 @@ impl<FS: StoreFs> AlvarStoreInner<FS> {
                 w.record_count > 0 && w.current_offset() > self.config.target_segment_bytes
             });
             if should_roll && let Some(w) = writer.take() {
-                finished.push(w.finish()?);
+                sealed_guard.track(w.seg_id);
+                let seg = w.finish()?;
+                finished.push(seg);
             }
             if writer.is_none() {
                 let seg_id = next_seg_id;
@@ -1794,17 +1836,14 @@ impl<FS: StoreFs> AlvarStoreInner<FS> {
         }
 
         if let Some(w) = writer.take() {
-            finished.push(w.finish()?);
+            sealed_guard.track(w.seg_id);
+            let seg = w.finish()?;
+            finished.push(seg);
         }
         let created_seg_ids: Vec<u64> = finished.iter().map(|f| f.manifest_seg.seg_id).collect();
         if !finished.is_empty()
             && let Err(e) = self.fs.sync_dir(&self.segments_dir)
         {
-            for seg_id in &created_seg_ids {
-                let _ = self
-                    .fs
-                    .remove_file(&self.segments_dir.join(segment_file_name(*seg_id)));
-            }
             return Err(format!("failed syncing segments dir after GC: {e}"));
         }
         finished.sort_by_key(|f| f.manifest_seg.seg_id);
@@ -1820,6 +1859,7 @@ impl<FS: StoreFs> AlvarStoreInner<FS> {
             }
             m
         };
+        sealed_guard.disarm();
         self.commit_manifest_or_latch(&new_manifest, &created_seg_ids)?;
 
         // Safe concurrent-read ordering:
@@ -1880,34 +1920,427 @@ impl<FS: StoreFs> AlvarStoreInner<FS> {
     }
 
     fn unlink_or_defer_segments(&self, seg_ids: &[u64]) {
-        let mut meta = self.meta.lock();
-        if meta.unlink_pins > 0 {
-            for &id in seg_ids {
-                meta.deferred_unlinks
-                    .push(self.segments_dir.join(segment_file_name(id)));
+        let paths: Vec<PathBuf> = seg_ids
+            .iter()
+            .map(|&id| self.segments_dir.join(segment_file_name(id)))
+            .collect();
+        {
+            let mut meta = self.meta.lock();
+            if meta.unlink_pins > 0 {
+                meta.deferred_unlinks.extend(paths);
+                return;
             }
-            return;
         }
-        drop(meta);
-        for &id in seg_ids {
-            let _ = self
-                .fs
-                .remove_file(&self.segments_dir.join(segment_file_name(id)));
+        self.unlink_paths_or_requeue(paths);
+    }
+
+    fn retry_deferred_unlinks(&self) {
+        let to_unlink = {
+            let mut meta = self.meta.lock();
+            if meta.unlink_pins > 0 || meta.deferred_unlinks.is_empty() {
+                return;
+            }
+            std::mem::take(&mut meta.deferred_unlinks)
+        };
+        self.unlink_paths_or_requeue(to_unlink);
+    }
+
+    fn unlink_paths_or_requeue(&self, paths: Vec<PathBuf>) {
+        let mut failed = Vec::new();
+        for path in paths {
+            if let Err(err) = self.fs.remove_file(&path)
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                warn!(path = %path.display(), error = %err, "Failed to unlink dead segment; will retry");
+                failed.push(path);
+            }
+        }
+        if !failed.is_empty() {
+            self.meta.lock().deferred_unlinks.extend(failed);
         }
     }
 }
 
-fn read_manifest_file<FS: StoreFs>(fs: &FS, path: &Path) -> Result<Manifest, String> {
+/// Removes newly sealed `.dat` outputs if an apply or GC cycle errors before manifest commit.
+struct SealedOutputCleanup<'a, FS: StoreFs> {
+    store: &'a AlvarStoreInner<FS>,
+    seg_ids: Vec<u64>,
+    armed: bool,
+}
+
+impl<'a, FS: StoreFs> SealedOutputCleanup<'a, FS> {
+    fn new(store: &'a AlvarStoreInner<FS>) -> Self {
+        Self {
+            store,
+            seg_ids: Vec::new(),
+            armed: true,
+        }
+    }
+
+    fn track(&mut self, seg_id: u64) {
+        self.seg_ids.push(seg_id);
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl<FS: StoreFs> Drop for SealedOutputCleanup<'_, FS> {
+    fn drop(&mut self) {
+        if self.armed && !self.seg_ids.is_empty() {
+            let paths: Vec<PathBuf> = self
+                .seg_ids
+                .iter()
+                .map(|&seg_id| self.store.segments_dir.join(segment_file_name(seg_id)))
+                .collect();
+            self.store.unlink_paths_or_requeue(paths);
+        }
+    }
+}
+
+enum SegmentLoadError {
+    /// Missing file, truncation, bad header/footer/index/record checksum, or schema mismatch.
+    Corrupt(AlvarError),
+    /// Transient or environmental I/O error; caller must fail open without rolling back.
+    Io(AlvarError),
+}
+
+fn classify_open_err(path: &Path, context: &str, err: io::Error) -> SegmentLoadError {
+    let alvar_err = AlvarError::Format {
+        path: path.to_path_buf(),
+        detail: format!("{context}: {err}"),
+    };
+    if err.kind() == io::ErrorKind::NotFound {
+        SegmentLoadError::Corrupt(alvar_err)
+    } else {
+        SegmentLoadError::Io(alvar_err)
+    }
+}
+
+fn classify_read_err(path: &Path, context: &str, err: io::Error) -> SegmentLoadError {
+    let alvar_err = AlvarError::Format {
+        path: path.to_path_buf(),
+        detail: format!("{context}: {err}"),
+    };
+    if err.kind() == io::ErrorKind::UnexpectedEof {
+        SegmentLoadError::Corrupt(alvar_err)
+    } else {
+        SegmentLoadError::Io(alvar_err)
+    }
+}
+
+/// Open and verify all segments referenced by `manifest` without mutating any files on disk.
+/// When `verify_live_records` is true, also reads and checksum-verifies every live `Put` record
+/// before accepting the candidate manifest.
+#[allow(clippy::type_complexity)]
+fn load_manifest_segments<FS: StoreFs>(
+    fs: &FS,
+    segments_dir: &Path,
+    table_count: usize,
+    manifest: &Manifest,
+    verify_live_records: bool,
+) -> Result<(KeyDirVec, BTreeMap<u64, Arc<SegmentEntry<FS::File>>>, u64), SegmentLoadError> {
+    let key_dir = new_key_dir(table_count);
+    let mut segments: BTreeMap<u64, Arc<SegmentEntry<FS::File>>> = BTreeMap::new();
+    let mut total_disk_bytes = 0u64;
+
+    for mseg in &manifest.segments {
+        let seg_path = segments_dir.join(segment_file_name(mseg.seg_id));
+        let file = fs.open_read_only(&seg_path).map_err(|e| {
+            classify_open_err(
+                &seg_path,
+                &format!("failed to open referenced segment {}", mseg.seg_id),
+                e,
+            )
+        })?;
+        let actual_len = file.file_len().map_err(|e| {
+            SegmentLoadError::Io(AlvarError::Format {
+                path: seg_path.clone(),
+                detail: format!("failed to stat segment {}: {e}", mseg.seg_id),
+            })
+        })?;
+        if actual_len != mseg.size_bytes {
+            return Err(SegmentLoadError::Corrupt(AlvarError::Format {
+                path: seg_path,
+                detail: format!(
+                    "segment {} length mismatch: manifest says {}, disk has {actual_len}",
+                    mseg.seg_id, mseg.size_bytes
+                ),
+            }));
+        }
+        if actual_len < (SEGMENT_HEADER_LEN + SEGMENT_FOOTER_LEN) as u64 {
+            return Err(SegmentLoadError::Corrupt(AlvarError::Format {
+                path: seg_path,
+                detail: format!("segment {} truncated ({actual_len} bytes)", mseg.seg_id),
+            }));
+        }
+
+        let mut hdr_bytes = [0u8; SEGMENT_HEADER_LEN];
+        read_exact_at(&file, 0, &mut hdr_bytes).map_err(|e| {
+            classify_read_err(
+                &seg_path,
+                &format!("failed reading header of segment {}", mseg.seg_id),
+                e,
+            )
+        })?;
+        let hdr = SegmentHeader::decode(&hdr_bytes).map_err(|detail| {
+            SegmentLoadError::Corrupt(AlvarError::Format {
+                path: seg_path.clone(),
+                detail,
+            })
+        })?;
+        if hdr.log_id != manifest.log_id || hdr.seg_id != mseg.seg_id || hdr.tier != mseg.tier {
+            return Err(SegmentLoadError::Corrupt(AlvarError::Format {
+                path: seg_path,
+                detail: format!(
+                    "segment {} header metadata mismatch against manifest",
+                    mseg.seg_id
+                ),
+            }));
+        }
+
+        let mut footer_bytes = [0u8; SEGMENT_FOOTER_LEN];
+        read_exact_at(
+            &file,
+            actual_len - SEGMENT_FOOTER_LEN as u64,
+            &mut footer_bytes,
+        )
+        .map_err(|e| {
+            classify_read_err(
+                &seg_path,
+                &format!("failed reading footer of segment {}", mseg.seg_id),
+                e,
+            )
+        })?;
+        let footer = SegmentFooter::decode(&footer_bytes).map_err(|detail| {
+            SegmentLoadError::Corrupt(AlvarError::Format {
+                path: seg_path.clone(),
+                detail,
+            })
+        })?;
+        if footer.total_file_bytes != actual_len
+            || footer.index_offset < SEGMENT_HEADER_LEN as u64
+            || footer.index_offset.saturating_add(footer.index_len)
+                != actual_len - SEGMENT_FOOTER_LEN as u64
+        {
+            return Err(SegmentLoadError::Corrupt(AlvarError::Format {
+                path: seg_path,
+                detail: format!("segment {} footer offsets invalid", mseg.seg_id),
+            }));
+        }
+
+        let index_entries = read_and_verify_index_classified(&file, &seg_path, &footer)?;
+
+        let data_bytes = footer.index_offset - SEGMENT_HEADER_LEN as u64;
+        let entry = Arc::new(SegmentEntry {
+            seg_id: mseg.seg_id,
+            tier: mseg.tier,
+            size_bytes: actual_len,
+            data_bytes,
+            index_offset: footer.index_offset,
+            index_len: footer.index_len,
+            record_count: footer.record_count,
+            index_crc32: footer.index_crc32,
+            file: Arc::new(file),
+            live_bytes: AtomicU64::new(0),
+            live_records: AtomicU64::new(0),
+            tombstones: AtomicU64::new(0),
+            tombstone_bytes: AtomicU64::new(0),
+        });
+
+        for idx in index_entries {
+            let table_idx = idx.table as usize;
+            if table_idx >= key_dir.len() {
+                return Err(SegmentLoadError::Corrupt(AlvarError::Format {
+                    path: seg_path,
+                    detail: format!(
+                        "segment {} contains out-of-range table id {} (table_count = {})",
+                        mseg.seg_id,
+                        idx.table,
+                        key_dir.len()
+                    ),
+                }));
+            }
+            let mut dir = key_dir[table_idx].write();
+            match idx.kind {
+                RecordKind::Put => {
+                    let new_loc = KeyLoc {
+                        seg_id: mseg.seg_id,
+                        record_offset: idx.record_offset,
+                        record_bytes: idx.record_bytes,
+                        val_len: idx.val_len,
+                    };
+                    if let Some(old) = dir.insert(idx.key, new_loc)
+                        && let Some(old_seg) = segments.get(&old.seg_id)
+                    {
+                        old_seg
+                            .live_bytes
+                            .fetch_sub(old.record_bytes as u64, Ordering::Relaxed);
+                        old_seg.live_records.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    entry
+                        .live_bytes
+                        .fetch_add(idx.record_bytes as u64, Ordering::Relaxed);
+                    entry.live_records.fetch_add(1, Ordering::Relaxed);
+                }
+                RecordKind::Delete => {
+                    if let Some(old) = dir.remove(&idx.key)
+                        && let Some(old_seg) = segments.get(&old.seg_id)
+                    {
+                        old_seg
+                            .live_bytes
+                            .fetch_sub(old.record_bytes as u64, Ordering::Relaxed);
+                        old_seg.live_records.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    entry.tombstones.fetch_add(1, Ordering::Relaxed);
+                    entry
+                        .tombstone_bytes
+                        .fetch_add(idx.record_bytes as u64, Ordering::Relaxed);
+                }
+            }
+        }
+
+        total_disk_bytes = total_disk_bytes.saturating_add(actual_len);
+        segments.insert(mseg.seg_id, entry);
+    }
+
+    if verify_live_records {
+        let mut live_by_seg: BTreeMap<u64, Vec<(TableId, Box<[u8]>, KeyLoc)>> = BTreeMap::new();
+        for (table_idx, dir_lock) in key_dir.iter().enumerate() {
+            let dir = dir_lock.read();
+            for (key, &loc) in dir.iter() {
+                live_by_seg.entry(loc.seg_id).or_default().push((
+                    table_idx as TableId,
+                    key.clone(),
+                    loc,
+                ));
+            }
+        }
+        let mut buf = Vec::new();
+        for (seg_id, mut live_entries) in live_by_seg {
+            live_entries.sort_unstable_by_key(|(_, _, loc)| loc.record_offset);
+            let seg_path = segments_dir.join(segment_file_name(seg_id));
+            let Some(seg) = segments.get(&seg_id) else {
+                return Err(SegmentLoadError::Corrupt(AlvarError::Format {
+                    path: seg_path,
+                    detail: format!("live key references missing segment {seg_id}"),
+                }));
+            };
+            verify_segment_puts_coalesced(&*seg.file, &seg_path, seg, &live_entries, &mut buf)?;
+        }
+    }
+
+    Ok((key_dir, segments, total_disk_bytes))
+}
+
+fn verify_segment_puts_coalesced<F: StoreFile>(
+    file: &F,
+    seg_path: &Path,
+    seg: &SegmentEntry<F>,
+    items: &[(TableId, Box<[u8]>, KeyLoc)],
+    buf: &mut Vec<u8>,
+) -> Result<(), SegmentLoadError> {
+    for &(_, _, loc) in items {
+        let Some(rec_end) = loc.record_offset.checked_add(loc.record_bytes as u64) else {
+            return Err(SegmentLoadError::Corrupt(AlvarError::Format {
+                path: seg_path.to_path_buf(),
+                detail: format!(
+                    "segment {} record offset overflow at {}",
+                    seg.seg_id, loc.record_offset
+                ),
+            }));
+        };
+        if loc.record_offset < SEGMENT_HEADER_LEN as u64 || rec_end > seg.index_offset {
+            return Err(SegmentLoadError::Corrupt(AlvarError::Format {
+                path: seg_path.to_path_buf(),
+                detail: format!(
+                    "segment {} record range {}..{rec_end} outside data section {}..{}",
+                    seg.seg_id, loc.record_offset, SEGMENT_HEADER_LEN, seg.index_offset
+                ),
+            }));
+        }
+    }
+    let mut i = 0usize;
+    while i < items.len() {
+        let first_loc = items[i].2;
+        let span_start = first_loc.record_offset;
+        let mut span_end = span_start.saturating_add(first_loc.record_bytes as u64);
+        let mut j = i + 1;
+        while j < items.len() {
+            let next_loc = items[j].2;
+            let next_start = next_loc.record_offset;
+            let next_end = next_start.saturating_add(next_loc.record_bytes as u64);
+            let gap = next_start.saturating_sub(span_end);
+            let new_len = next_end.saturating_sub(span_start);
+            if next_start >= span_end
+                && gap <= COALESCE_MAX_GAP_BYTES
+                && new_len <= COALESCE_MAX_CHUNK_BYTES as u64
+            {
+                span_end = next_end;
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        let span_len = (span_end - span_start) as usize;
+        buf.resize(span_len, 0);
+        read_exact_at(file, span_start, buf).map_err(|e| {
+            classify_read_err(
+                seg_path,
+                &format!(
+                    "failed reading live records in segment {} at offset {span_start} ({span_len} bytes)",
+                    seg.seg_id
+                ),
+                e,
+            )
+        })?;
+        for (table, key, loc) in &items[i..j] {
+            let rel_off = (loc.record_offset - span_start) as usize;
+            let rec_end = rel_off + loc.record_bytes as usize;
+            verify_put_record_slice(&buf[rel_off..rec_end], *loc, *table, key.as_ref()).map_err(
+                |detail| {
+                    SegmentLoadError::Corrupt(AlvarError::Format {
+                        path: seg_path.to_path_buf(),
+                        detail,
+                    })
+                },
+            )?;
+        }
+        i = j;
+    }
+    Ok(())
+}
+
+fn read_manifest_file_classified<FS: StoreFs>(
+    fs: &FS,
+    path: &Path,
+) -> Result<Manifest, SegmentLoadError> {
     let file = fs
         .open_read_only(path)
-        .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
-    let len = file
-        .file_len()
-        .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+        .map_err(|e| classify_open_err(path, "failed to open manifest", e))?;
+    let len = file.file_len().map_err(|e| {
+        SegmentLoadError::Io(AlvarError::Format {
+            path: path.to_path_buf(),
+            detail: format!("failed to stat {}: {e}", path.display()),
+        })
+    })?;
     let mut buf = vec![0u8; len as usize];
     read_exact_at(&file, 0, &mut buf)
-        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    Manifest::decode(&buf)
+        .map_err(|e| classify_read_err(path, "failed to read manifest", e))?;
+    Manifest::decode(&buf).map_err(|detail| {
+        SegmentLoadError::Corrupt(AlvarError::Format {
+            path: path.to_path_buf(),
+            detail,
+        })
+    })
+}
+
+fn read_manifest_file<FS: StoreFs>(fs: &FS, path: &Path) -> Result<Manifest, String> {
+    match read_manifest_file_classified(fs, path) {
+        Ok(m) => Ok(m),
+        Err(SegmentLoadError::Corrupt(e) | SegmentLoadError::Io(e)) => Err(e.to_string()),
+    }
 }
 
 fn write_single_manifest<FS: StoreFs>(
@@ -1953,6 +2386,34 @@ fn write_dual_manifest<FS: StoreFs>(
     write_single_manifest(fs, segments_dir, MANIFEST_0_NAME, &encoded)?;
     write_single_manifest(fs, segments_dir, MANIFEST_1_NAME, &encoded)?;
     Ok(())
+}
+
+fn read_and_verify_index_classified<F: StoreFile>(
+    file: &F,
+    seg_path: &Path,
+    footer: &SegmentFooter,
+) -> Result<Vec<IndexEntry>, SegmentLoadError> {
+    let mut buf = vec![0u8; footer.index_len as usize];
+    if !buf.is_empty() {
+        read_exact_at(file, footer.index_offset, &mut buf)
+            .map_err(|e| classify_read_err(seg_path, "failed to read segment index block", e))?;
+    }
+    let crc = crc32fast::hash(&buf);
+    if crc != footer.index_crc32 {
+        return Err(SegmentLoadError::Corrupt(AlvarError::Format {
+            path: seg_path.to_path_buf(),
+            detail: format!(
+                "segment index block CRC mismatch (expected {:#x}, got {crc:#x})",
+                footer.index_crc32
+            ),
+        }));
+    }
+    decode_index_block(&buf, footer.record_count).map_err(|detail| {
+        SegmentLoadError::Corrupt(AlvarError::Format {
+            path: seg_path.to_path_buf(),
+            detail,
+        })
+    })
 }
 
 fn read_and_verify_index<F: StoreFile>(

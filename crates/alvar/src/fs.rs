@@ -273,6 +273,7 @@ pub(crate) mod mem_fs {
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(crate) enum FaultOp {
+        OpenReadOnly,
         Read,
         Write,
         SyncData,
@@ -568,7 +569,8 @@ pub(crate) mod mem_fs {
         }
 
         fn open_read_only(&self, path: &Path) -> io::Result<Self::File> {
-            let guard = self.inner.lock();
+            let mut guard = self.inner.lock();
+            guard.check_fault(FaultOp::OpenReadOnly, path)?;
             let inode = guard.pending_files.get(path).cloned().ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
