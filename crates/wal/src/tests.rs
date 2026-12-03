@@ -24,6 +24,8 @@ use crate::{
     fs::{WalFile, WalFs},
 };
 
+mod regressions;
+
 /// In-memory filesystem with programmable short writes, write errors, and sync errors.
 #[derive(Clone, Default)]
 struct MemWalFs {
@@ -31,12 +33,20 @@ struct MemWalFs {
 }
 
 #[derive(Default)]
+struct MemInode {
+    bytes: Vec<u8>,
+    synced: Vec<u8>,
+}
+
+#[derive(Default)]
 struct MemFsState {
-    files: BTreeMap<PathBuf, Arc<Mutex<Vec<u8>>>>,
+    files: BTreeMap<PathBuf, Arc<Mutex<MemInode>>>,
+    synced_entries: BTreeMap<PathBuf, Arc<Mutex<MemInode>>>,
     locked: bool,
     max_write_chunk: Option<usize>,
     fail_write_after: Option<usize>,
     fail_sync_after: Option<usize>,
+    fail_dir_sync: bool,
     write_calls: usize,
     sync_calls: usize,
 }
@@ -48,17 +58,37 @@ impl MemWalFs {
             .unwrap()
             .files
             .iter()
-            .map(|(k, v)| (k.clone(), v.lock().unwrap().clone()))
+            .map(|(k, v)| (k.clone(), v.lock().unwrap().bytes.clone()))
             .collect()
     }
 
+    /// Open a fresh filesystem image with only synced directory entries and synced file bytes.
+    fn power_loss(&self) -> Self {
+        let state = self.inner.lock().unwrap();
+        Self::from_files(
+            state
+                .synced_entries
+                .iter()
+                .map(|(path, inode)| (path.clone(), inode.lock().unwrap().synced.clone()))
+                .collect(),
+        )
+    }
+
     fn from_files(files: BTreeMap<PathBuf, Vec<u8>>) -> Self {
+        let files: BTreeMap<_, _> = files
+            .into_iter()
+            .map(|(path, bytes)| {
+                let inode = MemInode {
+                    synced: bytes.clone(),
+                    bytes,
+                };
+                (path, Arc::new(Mutex::new(inode)))
+            })
+            .collect();
         Self {
             inner: Arc::new(Mutex::new(MemFsState {
-                files: files
-                    .into_iter()
-                    .map(|(k, v)| (k, Arc::new(Mutex::new(v))))
-                    .collect(),
+                synced_entries: files.clone(),
+                files,
                 ..MemFsState::default()
             })),
         }
@@ -77,6 +107,10 @@ impl MemWalFs {
         let mut s = self.inner.lock().unwrap();
         s.fail_sync_after = Some(s.sync_calls);
     }
+
+    fn fail_next_dir_sync(&self) {
+        self.inner.lock().unwrap().fail_dir_sync = true;
+    }
 }
 
 struct MemDirLock {
@@ -90,17 +124,17 @@ impl Drop for MemDirLock {
 }
 
 struct MemWalFile {
-    data: Arc<Mutex<Vec<u8>>>,
+    data: Arc<Mutex<MemInode>>,
     inner: Arc<Mutex<MemFsState>>,
 }
 
 impl WalFile for MemWalFile {
     fn file_len(&self) -> io::Result<u64> {
-        Ok(self.data.lock().unwrap().len() as u64)
+        Ok(self.data.lock().unwrap().bytes.len() as u64)
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        let data = self.data.lock().unwrap();
+        let data = &self.data.lock().unwrap().bytes;
         let off = offset as usize;
         if off >= data.len() {
             return Ok(0);
@@ -123,7 +157,7 @@ impl WalFile for MemWalFile {
                 None => buf.len(),
             }
         };
-        let mut data = self.data.lock().unwrap();
+        let data = &mut self.data.lock().unwrap().bytes;
         let off = offset as usize;
         if off + to_write > data.len() {
             data.resize(off + to_write, 0);
@@ -139,11 +173,13 @@ impl WalFile for MemWalFile {
             return Err(io::Error::other("injected sync error"));
         }
         s.sync_calls += 1;
+        let MemInode { bytes, synced } = &mut *self.data.lock().unwrap();
+        synced.clone_from(bytes);
         Ok(())
     }
 
     fn set_len(&mut self, len: u64) -> io::Result<()> {
-        self.data.lock().unwrap().resize(len as usize, 0);
+        self.data.lock().unwrap().bytes.resize(len as usize, 0);
         Ok(())
     }
 }
@@ -167,9 +203,13 @@ impl WalFs for MemWalFs {
         })
     }
 
-    fn list_dir(&self, _dir: &Path) -> io::Result<Vec<PathBuf>> {
+    fn list_dir(&self, dir: &Path) -> io::Result<Vec<PathBuf>> {
         let s = self.inner.lock().unwrap();
-        Ok(s.files.keys().cloned().collect())
+        Ok(s.files
+            .keys()
+            .filter(|path| path.parent() == Some(dir))
+            .cloned()
+            .collect())
     }
 
     fn open_read_write(&self, path: &Path, create_new: bool) -> io::Result<Self::File> {
@@ -178,7 +218,7 @@ impl WalFs for MemWalFs {
             if s.files.contains_key(path) {
                 return Err(io::Error::new(io::ErrorKind::AlreadyExists, "exists"));
             }
-            let buf = Arc::new(Mutex::new(Vec::new()));
+            let buf = Arc::new(Mutex::new(MemInode::default()));
             s.files.insert(path.to_path_buf(), buf.clone());
             buf
         } else {
@@ -209,7 +249,20 @@ impl WalFs for MemWalFs {
         Ok(())
     }
 
-    fn sync_dir(&self, _dir: &Path) -> io::Result<()> {
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        let mut state = self.inner.lock().unwrap();
+        if std::mem::take(&mut state.fail_dir_sync) {
+            return Err(io::Error::other("injected directory sync error"));
+        }
+        let MemFsState {
+            files,
+            synced_entries,
+            ..
+        } = &mut *state;
+        synced_entries.retain(|path, _| path.parent() != Some(dir));
+        for (path, inode) in files.iter().filter(|(path, _)| path.parent() == Some(dir)) {
+            synced_entries.insert(path.clone(), Arc::clone(inode));
+        }
         Ok(())
     }
 }
@@ -406,13 +459,16 @@ fn zeroed_header_ends_the_log_on_the_last_segment() {
     files.get_mut(&seg_path).unwrap().extend(vec![0u8; 4096]);
     let zero_tail_fs = MemWalFs::from_files(files.clone());
     let mut replayed = Vec::new();
-    let (_, rec) = Wal::open_with_fs(dir, zero_tail_fs, cfg, LOG_ID, 0, |v, p| {
+    let (_, rec) = Wal::open_with_fs(dir, zero_tail_fs.clone(), cfg, LOG_ID, 0, |v, p| {
         replayed.push((v, p.to_vec()));
         Ok(())
     })
     .unwrap();
     assert_eq!(rec.last_version, 2);
-    assert_eq!(rec.truncated_tail_bytes, 4096);
+    assert_eq!(
+        zero_tail_fs.snapshot_files()[&seg_path].len(),
+        files[&seg_path].len() - 4096
+    );
     assert_eq!(replayed.len(), 2);
 
     // Bytes after the zeroed header were never synced (an unsynced record whose later block
