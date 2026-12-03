@@ -989,3 +989,98 @@ fn wal_redb_sync_interval_persists_async_batches() {
         v_int(20)
     );
 }
+
+#[test]
+fn wal_redb_list_append_admission_reserves_suffix_not_full_list() {
+    let tmpdir = tempfile::tempdir().unwrap();
+    let seed_items: Vec<_> = (0..1000)
+        .map(|i| v_str(&format!("seed-{i:04}-{}", "x".repeat(500))))
+        .collect();
+
+    // Seed a ~500 KiB list and close cleanly so it is applied to the backing store.
+    let seed_cfg = DatabaseConfig {
+        backend: DatabaseBackend::WalRedb,
+        wal: WalConfig {
+            commit_ack: WalCommitAck::Durable,
+            ..WalConfig::default()
+        },
+        ..DatabaseConfig::default()
+    };
+    {
+        let (db, _) = TxDB::try_open(Some(tmpdir.path()), seed_cfg).unwrap();
+        let mut tx = db.new_world_state().unwrap();
+        let obj = tx
+            .create_object(
+                &wizard(),
+                &NOTHING,
+                &SYSTEM_OBJECT,
+                BitEnum::new(),
+                ObjectKind::NextObjid,
+            )
+            .unwrap();
+        tx.define_property(
+            &wizard(),
+            &obj,
+            &obj,
+            Symbol::mk("big_list"),
+            &SYSTEM_OBJECT,
+            BitEnum::new(),
+            Some(v_list(&seed_items)),
+        )
+        .unwrap();
+        assert!(matches!(tx.commit().unwrap(), CommitResult::Success { .. }));
+        db.wait_for_persistence().unwrap();
+    }
+
+    // Reopen with a tight 256 KiB unapplied WAL budget (half the size of the full list!) and
+    // a long apply interval. If admission charged the full 500 KiB list on each append, the
+    // very second append would exhaust the budget and wake the backing-store applier repeatedly.
+    let tight_cfg = DatabaseConfig {
+        backend: DatabaseBackend::WalRedb,
+        wal: WalConfig {
+            commit_ack: WalCommitAck::Async,
+            sync_interval_ms: 100,
+            max_unapplied_wal_bytes: 256 * 1024,
+            apply_interval_secs: 60,
+            apply_wal_bytes: 64 * 1024 * 1024,
+            apply_dirty_keys: 100_000,
+            ..WalConfig::default()
+        },
+        ..DatabaseConfig::default()
+    };
+    {
+        let (db, _) = TxDB::try_open(Some(tmpdir.path()), tight_cfg.clone()).unwrap();
+        let applies_before = db.storage_maintenance_stats().unwrap().wal_apply_cycles;
+
+        for i in 0..50usize {
+            let mut tx = db.new_world_state().unwrap();
+            let cur = tx
+                .retrieve_property(&wizard(), &Obj::mk_id(0), Symbol::mk("big_list"))
+                .unwrap();
+            let next = cur.push(&v_str(&format!("tail-{i:02}"))).unwrap();
+            assert_eq!(next.op_hint(), moor_var::OP_HINT_LIST_APPEND);
+            tx.update_property(&wizard(), &Obj::mk_id(0), Symbol::mk("big_list"), &next)
+                .unwrap();
+            assert!(matches!(tx.commit().unwrap(), CommitResult::Success { .. }));
+        }
+
+        let applies_during = db.storage_maintenance_stats().unwrap().wal_apply_cycles;
+        assert_eq!(
+            applies_during, applies_before,
+            "suffix-only list appends should not exhaust the 256 KiB WAL budget or wake the applier"
+        );
+        db.wait_for_persistence().unwrap();
+    }
+
+    // Reopen and verify all 1,050 list entries persisted cleanly.
+    let (db2, _) = TxDB::try_open(Some(tmpdir.path()), tight_cfg).unwrap();
+    let tx = db2.new_world_state().unwrap();
+    let recovered = tx
+        .retrieve_property(&wizard(), &Obj::mk_id(0), Symbol::mk("big_list"))
+        .unwrap();
+    let mut expected = seed_items;
+    for i in 0..50usize {
+        expected.push(v_str(&format!("tail-{i:02}")));
+    }
+    assert_eq!(recovered, v_list(&expected));
+}

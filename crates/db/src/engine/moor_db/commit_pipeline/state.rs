@@ -165,7 +165,7 @@ impl<'db> PreparedCommit<'db> {
         drop(_t);
 
         let estimated_bytes = if db.batch_writer.is_wal_backed() {
-            relation_ws.estimated_wal_bytes()
+            relation_ws.prepare_wal_admission_bytes()
         } else {
             0
         };

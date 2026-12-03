@@ -55,78 +55,222 @@ pub(crate) enum PreparedPropertyValueMutation {
     Delete,
 }
 
+#[derive(Default)]
+struct PropertyValueClassifyStats {
+    complete_replacements: usize,
+    append_candidates: usize,
+    append_missing_base: usize,
+    append_non_list: usize,
+    append_not_longer: usize,
+    append_prefix_mismatch: usize,
+    append_comparison_budget: usize,
+    append_accepted: usize,
+    append_suffix_elements: usize,
+    append_suffix_bytes: usize,
+}
+
+impl PropertyValueClassifyStats {
+    fn record(self) {
+        let counters = &db_counters().counters;
+        if self.complete_replacements > 0 {
+            counters.add(
+                WorldStateCountOp::PropertyValueCompleteReplacement,
+                isize::try_from(self.complete_replacements).unwrap_or(isize::MAX),
+            );
+        }
+        if self.append_candidates > 0 {
+            counters.add(
+                WorldStateCountOp::PropertyListAppendCandidate,
+                isize::try_from(self.append_candidates).unwrap_or(isize::MAX),
+            );
+        }
+        if self.append_missing_base > 0 {
+            counters.add(
+                WorldStateCountOp::PropertyListAppendMissingBase,
+                isize::try_from(self.append_missing_base).unwrap_or(isize::MAX),
+            );
+        }
+        if self.append_non_list > 0 {
+            counters.add(
+                WorldStateCountOp::PropertyListAppendNonList,
+                isize::try_from(self.append_non_list).unwrap_or(isize::MAX),
+            );
+        }
+        if self.append_not_longer > 0 {
+            counters.add(
+                WorldStateCountOp::PropertyListAppendNotLonger,
+                isize::try_from(self.append_not_longer).unwrap_or(isize::MAX),
+            );
+        }
+        if self.append_prefix_mismatch > 0 {
+            counters.add(
+                WorldStateCountOp::PropertyListAppendPrefixMismatch,
+                isize::try_from(self.append_prefix_mismatch).unwrap_or(isize::MAX),
+            );
+        }
+        if self.append_comparison_budget > 0 {
+            counters.add(
+                WorldStateCountOp::PropertyListAppendComparisonBudget,
+                isize::try_from(self.append_comparison_budget).unwrap_or(isize::MAX),
+            );
+        }
+        if self.append_accepted > 0 {
+            counters.add(
+                WorldStateCountOp::PropertyListAppendAccepted,
+                isize::try_from(self.append_accepted).unwrap_or(isize::MAX),
+            );
+        }
+        if self.append_suffix_elements > 0 {
+            counters.add(
+                WorldStateCountOp::PropertyListAppendSuffixElements,
+                isize::try_from(self.append_suffix_elements).unwrap_or(isize::MAX),
+            );
+        }
+        if self.append_suffix_bytes > 0 {
+            counters.add(
+                WorldStateCountOp::PropertyListAppendSuffixBytes,
+                isize::try_from(self.append_suffix_bytes).unwrap_or(isize::MAX),
+            );
+        }
+    }
+}
+
+/// Pre-classified `object_propvalues` mutations shared between WAL byte-bounded admission and
+/// WAL encoding so list appends are classified once and charged only for their suffix bytes.
+pub(crate) struct PreparedWalPropertyValues {
+    ops: Vec<PreparedPropertyValueOp>,
+    pub estimated_bytes: u64,
+    stats: PropertyValueClassifyStats,
+}
+
+impl PreparedWalPropertyValues {
+    pub(crate) fn into_ops_and_record_stats(self) -> Vec<PreparedPropertyValueOp> {
+        self.stats.record();
+        self.ops
+    }
+}
+
+/// Classify `object_propvalues` mutations by borrowing `working_set` (keeping it intact for any
+/// subsequent CAS-loss rebase) and compute a suffix-aware WAL byte estimate.
+pub(crate) fn prepare_property_value_working_set_for_wal(
+    working_set: &WorkingSet<PropertyKey, Var>,
+) -> PreparedWalPropertyValues {
+    use moor_var::ByteSized;
+
+    let tuples = working_set.tuples_ref();
+    let base_index = working_set.base_index();
+    let mut ops = Vec::with_capacity(tuples.len());
+    let mut estimated_bytes = 0u64;
+    let mut stats = PropertyValueClassifyStats::default();
+
+    for (property, operation) in tuples {
+        let base = base_index.index_lookup(property).map(|entry| &entry.value);
+        let (mutation, suffix_bytes) =
+            classify_property_value_mutation(base, operation.operation.clone(), &mut stats);
+        match &mutation {
+            PreparedPropertyValueMutation::Delete => {
+                estimated_bytes = estimated_bytes.saturating_add(48);
+            }
+            PreparedPropertyValueMutation::AppendList { suffix, .. } => {
+                // WAL op header + PropertyKey + FlatBuffer list envelope + per-element overhead + suffix payload.
+                let framing = 64u64.saturating_add((suffix.len() as u64).saturating_mul(16));
+                estimated_bytes = estimated_bytes
+                    .saturating_add(framing)
+                    .saturating_add(suffix_bytes as u64);
+            }
+            PreparedPropertyValueMutation::Replace { value } => {
+                estimated_bytes = estimated_bytes
+                    .saturating_add(48)
+                    .saturating_add(value.size_bytes() as u64);
+            }
+        }
+        ops.push(PreparedPropertyValueOp {
+            property: property.clone(),
+            mutation,
+        });
+    }
+
+    PreparedWalPropertyValues {
+        ops,
+        estimated_bytes,
+        stats,
+    }
+}
+
 pub(crate) fn prepare_property_value_working_set(
     working_set: WorkingSet<PropertyKey, Var>,
 ) -> Vec<PreparedPropertyValueOp> {
     let operation_count = working_set.len();
     let (operations, base_index) = working_set.into_parts();
     let mut prepared = Vec::with_capacity(operation_count);
+    let mut stats = PropertyValueClassifyStats::default();
 
     for (property, operation) in operations {
         let base = base_index.index_lookup(&property).map(|entry| &entry.value);
-        prepared.push(PreparedPropertyValueOp {
-            property,
-            mutation: prepare_property_value_mutation(base, operation.operation),
-        });
+        let (mutation, _) = classify_property_value_mutation(base, operation.operation, &mut stats);
+        prepared.push(PreparedPropertyValueOp { property, mutation });
     }
+    stats.record();
     prepared
 }
 
+#[cfg(test)]
 fn prepare_property_value_mutation(
     base: Option<&Var>,
     operation: OpType<Var>,
 ) -> PreparedPropertyValueMutation {
+    let mut stats = PropertyValueClassifyStats::default();
+    let (mutation, _) = classify_property_value_mutation(base, operation, &mut stats);
+    stats.record();
+    mutation
+}
+
+fn classify_property_value_mutation(
+    base: Option<&Var>,
+    operation: OpType<Var>,
+    stats: &mut PropertyValueClassifyStats,
+) -> (PreparedPropertyValueMutation, usize) {
     let value = match operation {
-        OpType::Delete => return PreparedPropertyValueMutation::Delete,
+        OpType::Delete => return (PreparedPropertyValueMutation::Delete, 0),
         OpType::Insert(value) => {
-            db_counters()
-                .counters
-                .inc(WorldStateCountOp::PropertyValueCompleteReplacement);
-            return PreparedPropertyValueMutation::Replace { value };
+            stats.complete_replacements += 1;
+            return (PreparedPropertyValueMutation::Replace { value }, 0);
         }
         OpType::Update(value) => value,
     };
 
     if value.op_hint() != moor_var::OP_HINT_LIST_APPEND {
-        db_counters()
-            .counters
-            .inc(WorldStateCountOp::PropertyValueCompleteReplacement);
-        return PreparedPropertyValueMutation::Replace { value };
+        stats.complete_replacements += 1;
+        return (PreparedPropertyValueMutation::Replace { value }, 0);
     }
 
-    let counters = &db_counters().counters;
-    counters.inc(WorldStateCountOp::PropertyListAppendCandidate);
+    stats.append_candidates += 1;
     let _classification_timer = db_counters()
         .timers_rare
         .start(WorldStateTimerOp::PropertyListAppendClassify);
     let Some(base) = base else {
-        counters.inc(WorldStateCountOp::PropertyListAppendMissingBase);
-        counters.inc(WorldStateCountOp::PropertyValueCompleteReplacement);
-        return PreparedPropertyValueMutation::Replace { value };
+        stats.append_missing_base += 1;
+        stats.complete_replacements += 1;
+        return (PreparedPropertyValueMutation::Replace { value }, 0);
     };
     let (Some(base), Some(final_value)) = (base.as_list(), value.as_list()) else {
-        counters.inc(WorldStateCountOp::PropertyListAppendNonList);
-        counters.inc(WorldStateCountOp::PropertyValueCompleteReplacement);
-        return PreparedPropertyValueMutation::Replace { value };
+        stats.append_non_list += 1;
+        stats.complete_replacements += 1;
+        return (PreparedPropertyValueMutation::Replace { value }, 0);
     };
 
     let suffix = match base.append_suffix(final_value, LIST_APPEND_COMPARISON_BUDGET) {
         Ok(suffix) => suffix,
         Err(reason) => {
-            let counter = match reason {
-                moor_var::ListAppendError::NotLonger => {
-                    WorldStateCountOp::PropertyListAppendNotLonger
-                }
-                moor_var::ListAppendError::PrefixMismatch => {
-                    WorldStateCountOp::PropertyListAppendPrefixMismatch
-                }
+            match reason {
+                moor_var::ListAppendError::NotLonger => stats.append_not_longer += 1,
+                moor_var::ListAppendError::PrefixMismatch => stats.append_prefix_mismatch += 1,
                 moor_var::ListAppendError::ComparisonBudgetExceeded => {
-                    WorldStateCountOp::PropertyListAppendComparisonBudget
+                    stats.append_comparison_budget += 1
                 }
-            };
-            counters.inc(counter);
-            counters.inc(WorldStateCountOp::PropertyValueCompleteReplacement);
-            return PreparedPropertyValueMutation::Replace { value };
+            }
+            stats.complete_replacements += 1;
+            return (PreparedPropertyValueMutation::Replace { value }, 0);
         }
     };
 
@@ -134,19 +278,16 @@ fn prepare_property_value_mutation(
         .iter_ref()
         .map(moor_var::ByteSized::size_bytes)
         .sum::<usize>();
-    counters.inc(WorldStateCountOp::PropertyListAppendAccepted);
-    counters.add(
-        WorldStateCountOp::PropertyListAppendSuffixElements,
-        isize::try_from(suffix.len()).unwrap_or(isize::MAX),
-    );
-    counters.add(
-        WorldStateCountOp::PropertyListAppendSuffixBytes,
-        isize::try_from(suffix_bytes).unwrap_or(isize::MAX),
-    );
-    PreparedPropertyValueMutation::AppendList {
-        suffix,
-        final_value: value,
-    }
+    stats.append_accepted += 1;
+    stats.append_suffix_elements = stats.append_suffix_elements.saturating_add(suffix.len());
+    stats.append_suffix_bytes = stats.append_suffix_bytes.saturating_add(suffix_bytes);
+    (
+        PreparedPropertyValueMutation::AppendList {
+            suffix,
+            final_value: value,
+        },
+        suffix_bytes,
+    )
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1011,5 +1152,77 @@ mod tests {
             reconstructor.push(2, &append),
             Err(PropertyValueRecordError::AppendToNonList)
         );
+    }
+
+    #[test]
+    fn wal_admission_charges_list_append_suffix_not_full_list_and_falls_back_on_replace() {
+        use crate::tx::{HashRelationIndex, Op, RelationIndex, WorkingSetTuples};
+        use moor_var::Obj;
+
+        let prop = PropertyKey::new(&Obj::mk_id(1), uuid::Uuid::new_v4());
+        // Build a ~100 KiB base list of 1,000 strings.
+        let items: Vec<Var> = (0..1000)
+            .map(|i| v_str(&format!("entry-{i:04}-{}", "x".repeat(88))))
+            .collect();
+        let base_list = v_list(&items);
+        let appended = base_list.push(&v_str("tail-item")).unwrap();
+        assert_eq!(appended.op_hint(), moor_var::OP_HINT_LIST_APPEND);
+
+        let mut base_index = HashRelationIndex::<PropertyKey, Var>::new();
+        base_index.insert_entry(Timestamp(1), prop.clone(), base_list);
+
+        // Proven list append: admission must charge only the tiny suffix + framing, not 100 KiB.
+        let mut append_tuples = WorkingSetTuples::default();
+        append_tuples.insert(
+            prop.clone(),
+            Op {
+                read_ts: Timestamp(1),
+                write_ts: Timestamp(2),
+                operation: OpType::Update(appended),
+                guaranteed_unique: false,
+            },
+        );
+        let append_ws = WorkingSet::new(append_tuples, Box::new(base_index.clone()));
+        let prepared_append = prepare_property_value_working_set_for_wal(&append_ws);
+        assert!(
+            prepared_append.estimated_bytes < 1024,
+            "expected suffix-sized WAL estimate (< 1024 B), got {}",
+            prepared_append.estimated_bytes
+        );
+        let ops = prepared_append.into_ops_and_record_stats();
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(
+            ops[0].mutation,
+            PreparedPropertyValueMutation::AppendList { .. }
+        ));
+
+        // Non-append replacement (no OP_HINT_LIST_APPEND): must charge the full ~100 KiB value.
+        let mut replace_items = items;
+        replace_items.push(v_str("tail-item"));
+        let replaced = v_list(&replace_items);
+        assert_eq!(replaced.op_hint(), 0);
+        let mut replace_tuples = WorkingSetTuples::default();
+        replace_tuples.insert(
+            prop,
+            Op {
+                read_ts: Timestamp(1),
+                write_ts: Timestamp(2),
+                operation: OpType::Update(replaced),
+                guaranteed_unique: false,
+            },
+        );
+        let replace_ws = WorkingSet::new(replace_tuples, Box::new(base_index));
+        let prepared_replace = prepare_property_value_working_set_for_wal(&replace_ws);
+        assert!(
+            prepared_replace.estimated_bytes > 50_000,
+            "expected full-list WAL estimate (> 50 KiB) on fallback replace, got {}",
+            prepared_replace.estimated_bytes
+        );
+        let ops = prepared_replace.into_ops_and_record_stats();
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(
+            ops[0].mutation,
+            PreparedPropertyValueMutation::Replace { .. }
+        ));
     }
 }

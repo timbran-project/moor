@@ -847,6 +847,7 @@ macro_rules! define_relations {
                     let ws = RelationWorkingSets {
                         owner_change_reads: self.owner_change_reads,
                         inherited_policy_reads: self.inherited_policy_reads,
+                        prepared_wal_propvalues: None,
                         $( $field: self.$field, )*
                     };
                     (ws, self.verb_resolution_cache, self.prop_resolution_cache, self.ancestry_cache)
@@ -860,6 +861,7 @@ macro_rules! define_relations {
             pub(crate) struct RelationWorkingSets {
                 pub(crate) owner_change_reads: std::collections::HashSet<moor_var::Obj>,
                 pub(crate) inherited_policy_reads: std::collections::HashSet<crate::model::PropertyKey>,
+                prepared_wal_propvalues: Option<crate::provider::property_value_store::PreparedWalPropertyValues>,
                 $( $field: WorkingSet<$domain, $codomain>, )*
             }
 
@@ -997,27 +999,42 @@ macro_rules! define_relations {
             }
 
             impl RelationWorkingSets {
+                /// Classify `object_propvalues` list appends once for WAL admission and cache the
+                /// result so WAL encoding reuses the same validated classification without walking
+                /// full lists twice.
+                pub(crate) fn prepare_wal_admission_bytes(&mut self) -> u64 {
+                    if !self.object_propvalues.is_empty() && self.prepared_wal_propvalues.is_none() {
+                        self.prepared_wal_propvalues = Some(
+                            crate::provider::property_value_store::prepare_property_value_working_set_for_wal(
+                                &self.object_propvalues,
+                            ),
+                        );
+                    }
+                    self.estimated_wal_bytes()
+                }
+
                 /// Fast upper-bound byte estimate of this commit's WAL payload, used for
                 /// pre-publication byte-bounded admission and `u32::MAX` payload size checks.
                 pub(crate) fn estimated_wal_bytes(&self) -> u64 {
                     let mut total = 64u64; // commit header + sequence framing
                     $(
                         if !self.$field.is_empty() {
-                            total = total.saturating_add(define_relations!(@estimate_ws_bytes $field, &self.$field));
+                            total = total.saturating_add(define_relations!(@estimate_ws_bytes $field, self));
                         }
                     )*
                     total
                 }
 
-                /// Encode published working sets into store-neutral WAL operations, classifying
-                /// `object_propvalues` list appends as suffix-only records.
+                /// Encode published working sets into store-neutral WAL operations, reusing any
+                /// pre-classified `object_propvalues` list appends from WAL admission.
                 pub(crate) fn into_wal_ops(
-                    self,
+                    mut self,
                 ) -> Result<Vec<crate::provider::wal::codec::WalEncodedOp>, crate::tx::Error> {
                     let mut out = Vec::new();
+                    let mut prepared_propvalues = self.prepared_wal_propvalues.take();
                     $(
                         if !self.$field.is_empty() {
-                            define_relations!(@wal_encode_ws $field, DatabaseRelation::[<$field:camel>], self.$field, out)?;
+                            define_relations!(@wal_encode_ws $field, DatabaseRelation::[<$field:camel>], self.$field, prepared_propvalues, out)?;
                         }
                     )*
                     Ok(out)
@@ -1032,6 +1049,7 @@ macro_rules! define_relations {
                     let mut ws = Self {
                         owner_change_reads: std::collections::HashSet::new(),
                         inherited_policy_reads: std::collections::HashSet::new(),
+                        prepared_wal_propvalues: None,
                         $(
                             $field: WorkingSet::new(
                                 Default::default(),
@@ -1129,23 +1147,21 @@ macro_rules! define_relations {
     };
 
     // Fast byte size estimates for WAL byte-bounded admission (before publication).
-    (@estimate_ws_bytes object_propvalues, $ws:expr) => {{
-        use crate::tx::OpType;
-        use moor_var::ByteSized;
-        let mut bytes = 0u64;
-        for op in $ws.tuples_ref().values() {
-            bytes = bytes.saturating_add(48);
-            if let OpType::Insert(v) | OpType::Update(v) = &op.operation {
-                bytes = bytes.saturating_add(v.size_bytes() as u64);
-            }
+    (@estimate_ws_bytes object_propvalues, $self_ws:expr) => {{
+        if let Some(ref prepared) = $self_ws.prepared_wal_propvalues {
+            prepared.estimated_bytes
+        } else {
+            crate::provider::property_value_store::prepare_property_value_working_set_for_wal(
+                &$self_ws.object_propvalues,
+            )
+            .estimated_bytes
         }
-        bytes
     }};
-    (@estimate_ws_bytes entity_metadata, $ws:expr) => {{
+    (@estimate_ws_bytes entity_metadata, $self_ws:expr) => {{
         use crate::tx::OpType;
         use moor_var::ByteSized;
         let mut bytes = 0u64;
-        for op in $ws.tuples_ref().values() {
+        for op in $self_ws.entity_metadata.tuples_ref().values() {
             bytes = bytes.saturating_add(64);
             if let OpType::Insert(v) | OpType::Update(v) = &op.operation {
                 bytes = bytes.saturating_add(v.size_bytes() as u64);
@@ -1153,11 +1169,11 @@ macro_rules! define_relations {
         }
         bytes
     }};
-    (@estimate_ws_bytes object_last_move, $ws:expr) => {{
+    (@estimate_ws_bytes object_last_move, $self_ws:expr) => {{
         use crate::tx::OpType;
         use moor_var::ByteSized;
         let mut bytes = 0u64;
-        for op in $ws.tuples_ref().values() {
+        for op in $self_ws.object_last_move.tuples_ref().values() {
             bytes = bytes.saturating_add(40);
             if let OpType::Insert(v) | OpType::Update(v) = &op.operation {
                 bytes = bytes.saturating_add(v.size_bytes() as u64);
@@ -1165,10 +1181,10 @@ macro_rules! define_relations {
         }
         bytes
     }};
-    (@estimate_ws_bytes object_name, $ws:expr) => {{
+    (@estimate_ws_bytes object_name, $self_ws:expr) => {{
         use crate::tx::OpType;
         let mut bytes = 0u64;
-        for op in $ws.tuples_ref().values() {
+        for op in $self_ws.object_name.tuples_ref().values() {
             bytes = bytes.saturating_add(32);
             if let OpType::Insert(v) | OpType::Update(v) = &op.operation {
                 bytes = bytes.saturating_add(v.0.len() as u64);
@@ -1176,12 +1192,12 @@ macro_rules! define_relations {
         }
         bytes
     }};
-    (@estimate_ws_bytes $field:ident, $ws:expr) => {{
-        ($ws.len() as u64).saturating_mul(256)
+    (@estimate_ws_bytes $field:ident, $self_ws:expr) => {{
+        ($self_ws.$field.len() as u64).saturating_mul(256)
     }};
 
     // WAL working-set encoding: property values classify list appends as suffix-only records.
-    (@wal_encode_ws object_propvalues, $_rel:expr, $ws:expr, $out:ident) => {{
+    (@wal_encode_ws object_propvalues, $_rel:expr, $ws:expr, $prepared_opt:ident, $out:ident) => {{
         use crate::provider::codec::ValueCodec;
         use crate::provider::property_value_store::{
             PreparedPropertyValueMutation, prepare_property_value_working_set,
@@ -1191,7 +1207,10 @@ macro_rules! define_relations {
         use byteview::ByteView;
         use moor_var::Var;
 
-        let prepared = prepare_property_value_working_set($ws);
+        let prepared = match $prepared_opt.take() {
+            Some(preclassified) => preclassified.into_ops_and_record_stats(),
+            None => prepare_property_value_working_set($ws),
+        };
         for op in prepared {
             let key = ValueCodec.encode(&op.property)?;
             match op.mutation {
@@ -1225,7 +1244,7 @@ macro_rules! define_relations {
         }
         Ok::<(), crate::tx::Error>(())
     }};
-    (@wal_encode_ws $field:ident, $rel:expr, $ws:expr, $out:ident) => {{
+    (@wal_encode_ws $field:ident, $rel:expr, $ws:expr, $_prepared_opt:ident, $out:ident) => {{
         use crate::provider::codec::ValueCodec;
         use crate::provider::wal::codec::{WalEncodedOp, WalOpKind};
         use crate::tx::{EncodeFor, OpType};
