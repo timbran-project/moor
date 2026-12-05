@@ -25,8 +25,13 @@ use ahash::AHashMap;
 use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
 
 use crate::{
-    AlvarConfig, AlvarStore, MANIFEST_0_NAME, MANIFEST_1_NAME, StoreFile, StoreFs, TableId,
-    format::segment_file_name,
+    AlvarCompression, AlvarConfig, AlvarStore, MANIFEST_0_NAME, MANIFEST_1_NAME, StoreFile,
+    StoreFs, TableId, ValueCodec,
+    format::{
+        MAX_DECOMPRESSED_BYTES, Manifest, RecordKind, SEGMENT_FOOTER_LEN, SegmentFooter,
+        decode_record, decompress_lz4_into, decompress_lz4_to_byteview, encode_record_into,
+        segment_file_name,
+    },
     fs::mem_fs::{FaultOp, MemStoreFs},
 };
 
@@ -56,6 +61,7 @@ fn test_config() -> AlvarConfig {
         gc_min_budget_bytes: 16 * 1024,
         gc_catchup_factor: 1.5,
         tombstone_prune_threshold: 8,
+        ..AlvarConfig::default()
     }
 }
 
@@ -680,6 +686,7 @@ fn tombstone_pruning_prevents_resurrection_and_does_not_thrash() {
         gc_min_budget_bytes: 64 * 1024,
         gc_catchup_factor: 1.5,
         tombstone_prune_threshold: 4,
+        ..AlvarConfig::default()
     };
 
     let (store, _) = AlvarStore::open_with_fs(db_dir, fs.clone(), cfg.clone()).unwrap();
@@ -1025,6 +1032,7 @@ fn coalesced_reads_batch_small_records_in_scan_and_gc() {
         gc_min_budget_bytes: 8 * 1024 * 1024,
         gc_catchup_factor: 1.5,
         tombstone_prune_threshold: 1000,
+        ..AlvarConfig::default()
     };
 
     let (store, _) = AlvarStore::open_with_fs(db_dir, fs.clone(), cfg).unwrap();
@@ -1280,6 +1288,7 @@ fn bulk_apply_rolls_segments_at_target_size_and_cleans_up_on_abort() {
         tier_threshold_bytes: 4096,
         target_segment_bytes: 16 * 1024,
         pack_bucket_trigger: 100,
+        compression: AlvarCompression::None,
         ..test_config()
     };
     let (store, _) = AlvarStore::open_with_fs(db_dir, fs.clone(), cfg.clone()).unwrap();
@@ -1337,4 +1346,217 @@ fn bulk_apply_rolls_segments_at_target_size_and_cleans_up_on_abort() {
     drop(store);
     let (reopened, _) = AlvarStore::open_with_fs(db_dir, fs, cfg).unwrap();
     assert_eq!(collect_all(&reopened), expected);
+}
+
+#[test]
+fn lz4_compression_shrinks_compressible_values_and_preserves_incompressible_and_mixed_gc() {
+    let fs = MemStoreFs::new();
+    let db_dir = Path::new("/db");
+    let cfg = AlvarConfig {
+        tier_threshold_bytes: 4096,
+        compression: AlvarCompression::Lz4,
+        compression_min_bytes: 1024,
+        ..test_config()
+    };
+    let (store, _) = AlvarStore::open_with_fs(db_dir, fs.clone(), cfg.clone()).unwrap();
+
+    // Highly compressible 512 KiB payload (realistic text/FlatBuffer repetition).
+    let compressible: Vec<u8> = b"moor-property-record-payload-0123456789abcdef\n"
+        .iter()
+        .copied()
+        .cycle()
+        .take(512 * 1024)
+        .collect();
+    // Incompressible 64 KiB random bytes (must fall back to ValueCodec::None without expansion).
+    let mut rng = StdRng::seed_from_u64(0x9E37_79B9_7F4A_7C15);
+    let mut incompressible = vec![0u8; 64 * 1024];
+    rng.fill_bytes(&mut incompressible);
+    let small = b"below-threshold-small-value".to_vec();
+
+    // Seed a dummy key that we delete to create fragmentation so compact() exercises raw-copy GC.
+    {
+        let mut tx = store.begin_apply().unwrap();
+        tx.put(T_PROPVALUES, b"compressible", &compressible)
+            .unwrap();
+        tx.put(T_PROPVALUES, b"incompressible", &incompressible)
+            .unwrap();
+        tx.put(T_PROPVALUES, b"dead-pad", &vec![b'Z'; 64 * 1024])
+            .unwrap();
+        tx.put(T_NAME, b"small", &small).unwrap();
+        tx.commit_durable(1, &meta_for(1)).unwrap();
+    }
+    {
+        let mut tx = store.begin_apply().unwrap();
+        tx.delete(T_PROPVALUES, b"dead-pad").unwrap();
+        tx.commit_durable(2, &meta_for(2)).unwrap();
+    }
+
+    // Total raw live bytes > 576 KiB, but disk_bytes must be well under 128 KiB because the
+    // 512 KiB compressible value compresses to a few KiB while the 64 KiB random value stays raw.
+    let disk_before_gc = store.disk_bytes();
+    assert!(
+        disk_before_gc < 128 * 1024,
+        "expected LZ4 to shrink >576 KiB live values below 128 KiB on disk, got {disk_before_gc}"
+    );
+    assert!(
+        disk_before_gc >= 64 * 1024,
+        "incompressible 64 KiB value should occupy >= 64 KiB on disk, got {disk_before_gc}"
+    );
+
+    // Compact exercises zero-recompression raw-copy GC across mixed Lz4 and None records.
+    store.compact().unwrap();
+    assert!(
+        store.disk_bytes() < 128 * 1024,
+        "GC should preserve compressed size without re-expanding payloads, got {}",
+        store.disk_bytes()
+    );
+
+    assert_eq!(
+        store.get(T_PROPVALUES, b"compressible").unwrap().as_deref(),
+        Some(compressible.as_slice())
+    );
+    assert_eq!(
+        store
+            .get(T_PROPVALUES, b"incompressible")
+            .unwrap()
+            .as_deref(),
+        Some(incompressible.as_slice())
+    );
+    assert_eq!(
+        store.get(T_NAME, b"small").unwrap().as_deref(),
+        Some(small.as_slice())
+    );
+
+    let mut expected = AHashMap::new();
+    expected.insert(
+        (T_PROPVALUES, b"compressible".to_vec()),
+        compressible.clone(),
+    );
+    expected.insert(
+        (T_PROPVALUES, b"incompressible".to_vec()),
+        incompressible.clone(),
+    );
+    expected.insert((T_NAME, b"small".to_vec()), small.clone());
+    assert_eq!(collect_all(&store), expected);
+
+    drop(store);
+    let (reopened, _) = AlvarStore::open_with_fs(db_dir, fs, cfg).unwrap();
+    assert_eq!(
+        reopened
+            .get(T_PROPVALUES, b"compressible")
+            .unwrap()
+            .as_deref(),
+        Some(compressible.as_slice())
+    );
+    assert_eq!(
+        reopened
+            .get(T_PROPVALUES, b"incompressible")
+            .unwrap()
+            .as_deref(),
+        Some(incompressible.as_slice())
+    );
+    assert_eq!(collect_all(&reopened), expected);
+}
+
+#[test]
+fn lz4_compressed_index_block_round_trips_on_reopen_and_scan() {
+    let fs = MemStoreFs::new();
+    let db_dir = Path::new("/db");
+    let cfg = AlvarConfig {
+        compression: AlvarCompression::Lz4,
+        compression_min_bytes: 1024,
+        ..test_config()
+    };
+    let (store, _) = AlvarStore::open_with_fs(db_dir, fs.clone(), cfg.clone()).unwrap();
+
+    let mut expected = AHashMap::new();
+    {
+        let mut tx = store.begin_apply().unwrap();
+        for i in 0..200u32 {
+            let k = format!("object/property/prefix/shared-key-{i:04}").into_bytes();
+            let v = format!("val-{i:04}").into_bytes();
+            tx.put(T_NAME, &k, &v).unwrap();
+            expected.insert((T_NAME, k), v);
+        }
+        tx.commit_durable(1, &meta_for(1)).unwrap();
+    }
+
+    // Verify the sealed segment footer recorded ValueCodec::Lz4 for its IndexBlock trailer.
+    let m_bytes = fs.read_raw(&db_dir.join(MANIFEST_0_NAME)).unwrap();
+    let m = Manifest::decode(&m_bytes).unwrap();
+    assert_eq!(m.segments.len(), 1);
+    let seg_bytes = fs
+        .read_raw(&db_dir.join(segment_file_name(m.segments[0].seg_id)))
+        .unwrap();
+    let footer_slice: &[u8; SEGMENT_FOOTER_LEN] = seg_bytes[seg_bytes.len() - SEGMENT_FOOTER_LEN..]
+        .try_into()
+        .unwrap();
+    let footer = SegmentFooter::decode(footer_slice).unwrap();
+    assert_eq!(footer.index_codec, ValueCodec::Lz4);
+
+    assert_eq!(collect_all(&store), expected);
+    drop(store);
+
+    let (reopened, _) = AlvarStore::open_with_fs(db_dir, fs, cfg).unwrap();
+    assert_eq!(collect_all(&reopened), expected);
+    for ((table, k), v) in &expected {
+        assert_eq!(
+            reopened.get(*table, k).unwrap().as_deref(),
+            Some(v.as_slice())
+        );
+    }
+}
+
+#[test]
+fn lz4_decompression_and_record_codec_reject_malformed_inputs() {
+    let mut out = Vec::new();
+    // Truncated header (< 4 bytes).
+    assert!(decompress_lz4_into(&[1, 2], &mut out).is_err());
+    assert!(decompress_lz4_to_byteview(&[1, 2]).is_err());
+
+    // Declared uncompressed length above MAX_DECOMPRESSED_BYTES cap.
+    let huge = ((MAX_DECOMPRESSED_BYTES as u32) + 1).to_le_bytes();
+    assert!(decompress_lz4_into(&huge, &mut out).is_err());
+    assert!(decompress_lz4_to_byteview(&huge).is_err());
+
+    // Corrupted LZ4 payload bytes.
+    let mut corrupt = Vec::new();
+    corrupt.extend_from_slice(&128u32.to_le_bytes());
+    corrupt.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+    assert!(decompress_lz4_into(&corrupt, &mut out).is_err());
+    assert!(decompress_lz4_to_byteview(&corrupt).is_err());
+
+    // Unknown codec tag or non-zero reserved byte in DataRecord header must be rejected.
+    let mut rec = Vec::new();
+    encode_record_into(
+        &mut rec,
+        T_NAME,
+        RecordKind::Put,
+        ValueCodec::None,
+        0,
+        b"k",
+        b"v",
+    )
+    .unwrap();
+    let mut bad_codec = rec.clone();
+    bad_codec[6] = 99;
+    let crc = {
+        let mut h = crc32fast::Hasher::new();
+        h.update(&bad_codec[0..24]);
+        h.update(&bad_codec[28..]);
+        h.finalize()
+    };
+    bad_codec[24..28].copy_from_slice(&crc.to_le_bytes());
+    assert!(decode_record(&bad_codec).is_err());
+
+    let mut bad_reserved = rec;
+    bad_reserved[7] = 1;
+    let crc = {
+        let mut h = crc32fast::Hasher::new();
+        h.update(&bad_reserved[0..24]);
+        h.update(&bad_reserved[28..]);
+        h.finalize()
+    };
+    bad_reserved[24..28].copy_from_slice(&crc.to_le_bytes());
+    assert!(decode_record(&bad_reserved).is_err());
 }

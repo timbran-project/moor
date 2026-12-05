@@ -15,7 +15,7 @@ use std::{io, path::Path, sync::mpsc, thread, time::Duration};
 
 use super::{T_NAME, meta_for, test_config};
 use crate::{
-    AlvarConfig, AlvarStore, MANIFEST_0_NAME, MANIFEST_1_NAME, StoreFs,
+    AlvarCompression, AlvarConfig, AlvarStore, MANIFEST_0_NAME, MANIFEST_1_NAME, StoreFs,
     format::{Manifest, parse_segment_file_id, segment_file_name, segment_tmp_file_name},
     fs::mem_fs::{FaultOp, FaultSpec, MemStoreFs},
 };
@@ -282,6 +282,7 @@ fn automatic_packing_respects_the_live_byte_budget() {
         AlvarConfig {
             gc_min_budget_bytes: budget,
             pack_bucket_trigger: 8,
+            compression: AlvarCompression::None,
             ..test_config()
         },
     );
@@ -513,6 +514,7 @@ fn automatic_packing_does_not_stall_when_two_segments_exceed_single_cycle_budget
         AlvarConfig {
             gc_min_budget_bytes: 16 * 1024,
             pack_bucket_trigger: 8,
+            compression: AlvarCompression::None,
             ..test_config()
         },
     );

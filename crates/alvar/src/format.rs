@@ -15,6 +15,14 @@
 
 use std::path::Path;
 
+use byteview::ByteView;
+
+/// Upper bound on a single decompressed value or index block (1 GiB safety cap).
+pub const MAX_DECOMPRESSED_BYTES: usize = 1 << 30;
+
+/// Minimum savings required before storing a payload LZ4-compressed (64 bytes and 12.5%).
+const MIN_COMPRESSION_SAVINGS_BYTES: usize = 64;
+
 pub const SEGMENT_MAGIC: [u8; 8] = *b"MOORSEG\0";
 pub const SEGMENT_FORMAT_VERSION: u16 = 1;
 pub const SEGMENT_HEADER_LEN: usize = 64;
@@ -65,6 +73,147 @@ impl RecordKind {
             other => Err(format!("unknown segment record kind {other}")),
         }
     }
+}
+
+/// On-disk payload compression codec for `DataRecord` values and `IndexBlock` trailers.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(u8)]
+pub enum ValueCodec {
+    #[default]
+    None = 0,
+    Lz4 = 1,
+}
+
+impl ValueCodec {
+    pub fn from_u8(v: u8) -> Result<Self, String> {
+        match v {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Lz4),
+            other => Err(format!("unknown value compression codec {other}")),
+        }
+    }
+}
+
+/// Minimum input size before running the 16 KiB stack compressibility probe.
+const PROBE_THRESHOLD_BYTES: usize = 64 * 1024;
+const PROBE_HALF_BYTES: usize = 8 * 1024;
+const PROBE_SAMPLE_BYTES: usize = PROBE_HALF_BYTES * 2;
+const PROBE_OUT_BYTES: usize = lz4_flex::block::get_maximum_output_size(PROBE_SAMPLE_BYTES);
+
+/// Attempt to LZ4-compress `input` into `out` (4-byte LE uncompressed length + raw LZ4 block).
+///
+/// Returns `Some(total_len)` (with compressed bytes in `&out[..total_len]`) only if
+/// `input.len() >= min_bytes` and the compressed payload saves at least 64 bytes and 12.5%
+/// compared to `input`. Does not shrink `out`, avoiding repeated zero-fill overhead across calls.
+pub fn try_compress_lz4_into(input: &[u8], min_bytes: usize, out: &mut Vec<u8>) -> Option<usize> {
+    if input.len() < min_bytes || input.len() > MAX_DECOMPRESSED_BYTES {
+        return None;
+    }
+    let uncompressed_len = u32::try_from(input.len()).ok()?;
+
+    // For large inputs (>= 64 KiB), probe two 8 KiB slices (at 1/4 and 3/4) on the stack first so
+    // incompressible blobs (encrypted/media/PRNG) bail out in ~15 us without allocating or
+    // scanning the full payload.
+    if input.len() >= PROBE_THRESHOLD_BYTES {
+        let mut sample = [0u8; PROBE_SAMPLE_BYTES];
+        let q1 = input.len() / 4;
+        let q3 = (input.len() * 3) / 4 - PROBE_HALF_BYTES;
+        sample[..PROBE_HALF_BYTES].copy_from_slice(&input[q1..q1 + PROBE_HALF_BYTES]);
+        sample[PROBE_HALF_BYTES..].copy_from_slice(&input[q3..q3 + PROBE_HALF_BYTES]);
+        let mut probe_out = [0u8; PROBE_OUT_BYTES];
+        let Ok(probe_written) = lz4_flex::block::compress_into(&sample, &mut probe_out) else {
+            return None;
+        };
+        if probe_written.saturating_mul(16) > PROBE_SAMPLE_BYTES * 15 {
+            return None;
+        }
+    }
+
+    let needed = 4 + lz4_flex::block::get_maximum_output_size(input.len());
+    if out.len() < needed {
+        out.resize(needed, 0);
+    }
+    out[0..4].copy_from_slice(&uncompressed_len.to_le_bytes());
+    let written = lz4_flex::block::compress_into(input, &mut out[4..needed]).ok()?;
+    let total = 4 + written;
+    if total.saturating_add(MIN_COMPRESSION_SAVINGS_BYTES) <= input.len()
+        && total.saturating_mul(8) <= input.len().saturating_mul(7)
+    {
+        Some(total)
+    } else {
+        None
+    }
+}
+
+/// Decompress a size-prepended LZ4 block into `out`, resizing `out` to the exact decoded length.
+pub fn decompress_lz4_into(stored: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+    if stored.len() < 4 {
+        return Err(format!(
+            "truncated LZ4 payload ({} bytes, need at least 4)",
+            stored.len()
+        ));
+    }
+    let uncompressed_len = u32::from_le_bytes(stored[0..4].try_into().unwrap()) as usize;
+    if uncompressed_len > MAX_DECOMPRESSED_BYTES {
+        return Err(format!(
+            "LZ4 uncompressed length {uncompressed_len} exceeds cap {MAX_DECOMPRESSED_BYTES}"
+        ));
+    }
+    out.resize(uncompressed_len, 0);
+    if uncompressed_len == 0 {
+        if stored.len() != 4 {
+            return Err(format!(
+                "non-empty LZ4 stream for 0-byte payload ({} bytes)",
+                stored.len() - 4
+            ));
+        }
+        return Ok(());
+    }
+    let actual = lz4_flex::block::decompress_into(&stored[4..], out)
+        .map_err(|e| format!("LZ4 decompression failed: {e}"))?;
+    if actual != uncompressed_len {
+        return Err(format!(
+            "LZ4 decompressed length mismatch: expected {uncompressed_len}, got {actual}"
+        ));
+    }
+    Ok(())
+}
+
+/// Decompress a size-prepended LZ4 block directly into a newly allocated [`ByteView`].
+pub fn decompress_lz4_to_byteview(stored: &[u8]) -> Result<ByteView, String> {
+    if stored.len() < 4 {
+        return Err(format!(
+            "truncated LZ4 payload ({} bytes, need at least 4)",
+            stored.len()
+        ));
+    }
+    let uncompressed_len = u32::from_le_bytes(stored[0..4].try_into().unwrap()) as usize;
+    if uncompressed_len > MAX_DECOMPRESSED_BYTES {
+        return Err(format!(
+            "LZ4 uncompressed length {uncompressed_len} exceeds cap {MAX_DECOMPRESSED_BYTES}"
+        ));
+    }
+    let mut view = ByteView::with_size(uncompressed_len);
+    if uncompressed_len == 0 {
+        if stored.len() != 4 {
+            return Err(format!(
+                "non-empty LZ4 stream for 0-byte payload ({} bytes)",
+                stored.len() - 4
+            ));
+        }
+        return Ok(view);
+    }
+    {
+        let mut mutator = view.get_mut().expect("fresh ByteView must be unique");
+        let actual = lz4_flex::block::decompress_into(&stored[4..], &mut mutator)
+            .map_err(|e| format!("LZ4 decompression failed: {e}"))?;
+        if actual != uncompressed_len {
+            return Err(format!(
+                "LZ4 decompressed length mismatch: expected {uncompressed_len}, got {actual}"
+            ));
+        }
+    }
+    Ok(view)
 }
 
 pub fn segment_file_name(seg_id: u64) -> String {
@@ -165,19 +314,20 @@ impl SegmentHeader {
     }
 }
 
-/// Encode only the 28-byte `DataRecord` header (including CRC32 over header + key + value)
+/// Encode only the 28-byte `DataRecord` header (including CRC32 over header + key + stored value)
 /// and return `(header, total_record_bytes)`.
 pub fn encode_record_header(
     table: TableId,
     kind: RecordKind,
+    codec: ValueCodec,
     origin_id: u64,
     key: &[u8],
-    value: &[u8],
+    stored_value: &[u8],
 ) -> Result<([u8; RECORD_HEADER_LEN], u32), String> {
     let key_len =
         u32::try_from(key.len()).map_err(|_| "segment key exceeds u32::MAX".to_string())?;
-    let val_len =
-        u32::try_from(value.len()).map_err(|_| "segment value exceeds u32::MAX".to_string())?;
+    let val_len = u32::try_from(stored_value.len())
+        .map_err(|_| "segment value exceeds u32::MAX".to_string())?;
     let total = (RECORD_HEADER_LEN as u64)
         .checked_add(key_len as u64)
         .and_then(|n| n.checked_add(val_len as u64))
@@ -188,7 +338,8 @@ pub fn encode_record_header(
     hdr[0..4].copy_from_slice(&RECORD_MAGIC);
     hdr[4] = table;
     hdr[5] = kind as u8;
-    // [6..8] reserved = 0
+    hdr[6] = codec as u8;
+    // [7] reserved = 0
     hdr[8..12].copy_from_slice(&key_len.to_le_bytes());
     hdr[12..16].copy_from_slice(&val_len.to_le_bytes());
     hdr[16..24].copy_from_slice(&origin_id.to_le_bytes());
@@ -196,26 +347,27 @@ pub fn encode_record_header(
     let mut hasher = crc32fast::Hasher::new();
     hasher.update(&hdr[0..24]);
     hasher.update(key);
-    hasher.update(value);
+    hasher.update(stored_value);
     let crc = hasher.finalize();
     hdr[24..28].copy_from_slice(&crc.to_le_bytes());
     Ok((hdr, total))
 }
 
-/// Encode a `DataRecord` header + key + value into `out` and return total bytes written.
+/// Encode a `DataRecord` header + key + stored value into `out` and return total bytes written.
 pub fn encode_record_into(
     out: &mut Vec<u8>,
     table: TableId,
     kind: RecordKind,
+    codec: ValueCodec,
     origin_id: u64,
     key: &[u8],
-    value: &[u8],
+    stored_value: &[u8],
 ) -> Result<u32, String> {
-    let (hdr, total) = encode_record_header(table, kind, origin_id, key, value)?;
+    let (hdr, total) = encode_record_header(table, kind, codec, origin_id, key, stored_value)?;
     out.reserve(total as usize);
     out.extend_from_slice(&hdr);
     out.extend_from_slice(key);
-    out.extend_from_slice(value);
+    out.extend_from_slice(stored_value);
     Ok(total)
 }
 
@@ -223,6 +375,7 @@ pub fn encode_record_into(
 pub struct DecodedRecord<'a> {
     pub table: TableId,
     pub kind: RecordKind,
+    pub codec: ValueCodec,
     #[allow(dead_code)]
     pub origin_id: u64,
     pub key: &'a [u8],
@@ -239,6 +392,13 @@ pub fn decode_record(buf: &[u8]) -> Result<DecodedRecord<'_>, String> {
     }
     let table = buf[4];
     let kind = RecordKind::from_u8(buf[5])?;
+    let codec = ValueCodec::from_u8(buf[6])?;
+    if buf[7] != 0 {
+        return Err(format!("unsupported segment record flags {:#x}", buf[7]));
+    }
+    if kind == RecordKind::Delete && codec != ValueCodec::None {
+        return Err(format!("unexpected codec {codec:?} on Delete record"));
+    }
     let key_len = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
     let val_len = u32::from_le_bytes(buf[12..16].try_into().unwrap()) as usize;
     let origin_id = u64::from_le_bytes(buf[16..24].try_into().unwrap());
@@ -272,6 +432,7 @@ pub fn decode_record(buf: &[u8]) -> Result<DecodedRecord<'_>, String> {
     Ok(DecodedRecord {
         table,
         kind,
+        codec,
         origin_id,
         key,
         value,
@@ -402,6 +563,7 @@ pub struct SegmentFooter {
     pub index_len: u64,
     pub record_count: u64,
     pub index_crc32: u32,
+    pub index_codec: ValueCodec,
     pub total_file_bytes: u64,
 }
 
@@ -412,7 +574,8 @@ impl SegmentFooter {
         buf[8..16].copy_from_slice(&self.index_len.to_le_bytes());
         buf[16..24].copy_from_slice(&self.record_count.to_le_bytes());
         buf[24..28].copy_from_slice(&self.index_crc32.to_le_bytes());
-        // [28..32] reserved = 0
+        buf[28] = self.index_codec as u8;
+        // [29..32] reserved = 0
         buf[32..40].copy_from_slice(&self.total_file_bytes.to_le_bytes());
         let crc = crc32fast::hash(&buf[0..40]);
         buf[40..44].copy_from_slice(&crc.to_le_bytes());
@@ -431,11 +594,16 @@ impl SegmentFooter {
                 "segment footer CRC mismatch (expected {expected_crc:#x}, got {stored_crc:#x})"
             ));
         }
+        let index_codec = ValueCodec::from_u8(buf[28])?;
+        if buf[29..32] != [0, 0, 0] {
+            return Err("unsupported segment footer reserved flags".to_string());
+        }
         Ok(Self {
             index_offset: u64::from_le_bytes(buf[0..8].try_into().unwrap()),
             index_len: u64::from_le_bytes(buf[8..16].try_into().unwrap()),
             record_count: u64::from_le_bytes(buf[16..24].try_into().unwrap()),
             index_crc32: u32::from_le_bytes(buf[24..28].try_into().unwrap()),
+            index_codec,
             total_file_bytes: u64::from_le_bytes(buf[32..40].try_into().unwrap()),
         })
     }

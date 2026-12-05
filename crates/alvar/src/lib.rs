@@ -20,9 +20,9 @@ mod store;
 #[cfg(test)]
 mod tests;
 
-pub use format::{MANIFEST_0_NAME, MANIFEST_1_NAME, RecordKind, SegmentTier, TableId};
+pub use format::{MANIFEST_0_NAME, MANIFEST_1_NAME, RecordKind, SegmentTier, TableId, ValueCodec};
 pub use fs::{OsStoreFile, OsStoreFs, StoreFile, StoreFs};
 pub use store::{
-    AlvarApplyTx, AlvarConfig, AlvarError, AlvarMeta, AlvarSnapshot, AlvarStore, ScanAllVisitor,
-    ScanVisitor, UnlinkPinGuard,
+    AlvarApplyTx, AlvarCompression, AlvarConfig, AlvarError, AlvarMeta, AlvarSnapshot, AlvarStore,
+    ScanAllVisitor, ScanVisitor, UnlinkPinGuard,
 };

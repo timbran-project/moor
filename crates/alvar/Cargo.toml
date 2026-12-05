@@ -16,6 +16,7 @@ ahash.workspace = true
 byteview.workspace = true
 crc32fast.workspace = true
 libc.workspace = true
+lz4_flex.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
 thiserror.workspace = true

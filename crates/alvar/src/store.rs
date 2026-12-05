@@ -34,9 +34,10 @@ use crate::{
     format::{
         IndexEntry, MANIFEST_0_NAME, MANIFEST_1_NAME, Manifest, ManifestSegment, RECORD_HEADER_LEN,
         RecordKind, SEGMENT_FOOTER_LEN, SEGMENT_HEADER_LEN, SegmentFooter, SegmentHeader,
-        SegmentTier, TableId, decode_index_block, decode_index_block_borrowed, decode_record,
-        encode_index_entry_into, encode_record_header, encode_record_into, is_tmp_file,
-        parse_segment_file_id, segment_file_name, segment_tmp_file_name,
+        SegmentTier, TableId, ValueCodec, decode_index_block, decode_index_block_borrowed,
+        decode_record, decompress_lz4_into, decompress_lz4_to_byteview, encode_index_entry_into,
+        encode_record_header, encode_record_into, is_tmp_file, parse_segment_file_id,
+        segment_file_name, segment_tmp_file_name, try_compress_lz4_into,
     },
     fs::{OsStoreFile, OsStoreFs, StoreFile, StoreFs, read_exact_at, write_all_at},
 };
@@ -69,6 +70,17 @@ pub struct AlvarMeta {
     pub user_meta: Vec<u8>,
 }
 
+/// Payload compression strategy for newly written [`AlvarStore`] segments.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AlvarCompression {
+    /// Store all values and index blocks uncompressed.
+    None,
+    /// LZ4-compress values and index blocks at or above `compression_min_bytes` when compression
+    /// saves at least 12.5% and 64 bytes; incompressible payloads fall back to raw storage.
+    #[default]
+    Lz4,
+}
+
 /// Tuning and schema parameters for [`AlvarStore`].
 #[derive(Clone, Debug)]
 pub struct AlvarConfig {
@@ -98,6 +110,10 @@ pub struct AlvarConfig {
     pub gc_catchup_factor: f64,
     /// New tombstones (or retained tombstones after 8 dropped segments) before index-assisted prune.
     pub tombstone_prune_threshold: u64,
+    /// Compression codec for newly written values and segment index blocks.
+    pub compression: AlvarCompression,
+    /// Minimum uncompressed byte length before attempting compression.
+    pub compression_min_bytes: usize,
 }
 
 impl AlvarConfig {
@@ -126,6 +142,8 @@ impl Default for AlvarConfig {
             gc_min_budget_bytes: 32 * 1024 * 1024,
             gc_catchup_factor: 1.5,
             tombstone_prune_threshold: 50_000,
+            compression: AlvarCompression::Lz4,
+            compression_min_bytes: 1024,
         }
     }
 }
@@ -147,6 +165,7 @@ struct SegmentEntry<F: StoreFile> {
     index_len: u64,
     record_count: u64,
     index_crc32: u32,
+    index_codec: ValueCodec,
     file: Arc<F>,
     live_bytes: AtomicU64,
     live_records: AtomicU64,
@@ -645,6 +664,9 @@ struct SegmentWriter<FS: StoreFs> {
     flushed_hint_offset: u64,
     write_buf: Vec<u8>,
     index_buf: Vec<u8>,
+    compress_buf: Vec<u8>,
+    compression: AlvarCompression,
+    compression_min_bytes: usize,
     record_count: u64,
     live_bytes: u64,
     live_records: u64,
@@ -659,6 +681,7 @@ struct FinishedSegment<F: StoreFile> {
 }
 
 impl<FS: StoreFs> SegmentWriter<FS> {
+    #[allow(clippy::too_many_arguments)]
     fn create(
         fs: FS,
         segments_dir: PathBuf,
@@ -666,6 +689,8 @@ impl<FS: StoreFs> SegmentWriter<FS> {
         tier: SegmentTier,
         log_id: [u8; 16],
         applied_version: u64,
+        compression: AlvarCompression,
+        compression_min_bytes: usize,
     ) -> Result<Self, String> {
         let tmp_path = segments_dir.join(segment_tmp_file_name(seg_id));
         let mut file = fs.open_create_new(&tmp_path).map_err(|e| {
@@ -694,6 +719,9 @@ impl<FS: StoreFs> SegmentWriter<FS> {
             flushed_hint_offset: 0,
             write_buf: Vec::with_capacity(WRITE_FLUSH_BUFFER_BYTES),
             index_buf: Vec::new(),
+            compress_buf: Vec::new(),
+            compression,
+            compression_min_bytes,
             record_count: 0,
             live_bytes: 0,
             live_records: 0,
@@ -733,35 +761,70 @@ impl<FS: StoreFs> SegmentWriter<FS> {
     }
 
     fn append_put(&mut self, table: TableId, key: &[u8], value: &[u8]) -> Result<KeyLoc, String> {
+        if self.compression == AlvarCompression::Lz4 {
+            let mut compress_buf = std::mem::take(&mut self.compress_buf);
+            let res = if let Some(len) =
+                try_compress_lz4_into(value, self.compression_min_bytes, &mut compress_buf)
+            {
+                self.append_put_encoded(table, key, ValueCodec::Lz4, &compress_buf[..len])
+            } else {
+                self.append_put_encoded(table, key, ValueCodec::None, value)
+            };
+            self.compress_buf = compress_buf;
+            res
+        } else {
+            self.append_put_encoded(table, key, ValueCodec::None, value)
+        }
+    }
+
+    /// Write a `Put` record whose stored value bytes are already encoded with `codec` (used both
+    /// by `append_put` and by zero-recompression copying GC).
+    fn append_put_encoded(
+        &mut self,
+        table: TableId,
+        key: &[u8],
+        codec: ValueCodec,
+        stored_value: &[u8],
+    ) -> Result<KeyLoc, String> {
         let record_offset = self.current_offset();
-        let val_len = value.len() as u32;
-        let record_bytes = if value.len() >= WRITE_FLUSH_BUFFER_BYTES {
-            // Stream large values directly to the file after flushing header + key so we avoid
+        let val_len = stored_value.len() as u32;
+        let record_bytes = if stored_value.len() >= WRITE_FLUSH_BUFFER_BYTES {
+            // Stream large payloads directly to the file after flushing header + key so we avoid
             // copying multi-MiB payloads into `write_buf` and inflating peak RSS.
-            let (hdr, total) = encode_record_header(table, RecordKind::Put, 0, key, value)?;
+            let (hdr, total) =
+                encode_record_header(table, RecordKind::Put, codec, 0, key, stored_value)?;
             self.write_buf.extend_from_slice(&hdr);
             self.write_buf.extend_from_slice(key);
             self.flush_buf()?;
 
             let mut written = 0usize;
             let chunk_size = STREAM_WRITEBACK_HINT_BYTES as usize;
-            while written < value.len() {
-                let end = (written + chunk_size).min(value.len());
+            while written < stored_value.len() {
+                let end = (written + chunk_size).min(stored_value.len());
                 let file = self.file.as_mut().expect("writer file open");
-                write_all_at(file, self.write_offset, &value[written..end]).map_err(|e| {
-                    format!(
-                        "failed to write large value to segment {}: {e}",
-                        self.seg_id
-                    )
-                })?;
+                write_all_at(file, self.write_offset, &stored_value[written..end]).map_err(
+                    |e| {
+                        format!(
+                            "failed to write large value to segment {}: {e}",
+                            self.seg_id
+                        )
+                    },
+                )?;
                 self.write_offset = self.write_offset.saturating_add((end - written) as u64);
                 written = end;
                 self.maybe_hint_writeback();
             }
             total
         } else {
-            let total =
-                encode_record_into(&mut self.write_buf, table, RecordKind::Put, 0, key, value)?;
+            let total = encode_record_into(
+                &mut self.write_buf,
+                table,
+                RecordKind::Put,
+                codec,
+                0,
+                key,
+                stored_value,
+            )?;
             if self.write_buf.len() >= WRITE_FLUSH_BUFFER_BYTES {
                 self.flush_buf()?;
             }
@@ -793,6 +856,7 @@ impl<FS: StoreFs> SegmentWriter<FS> {
             &mut self.write_buf,
             table,
             RecordKind::Delete,
+            ValueCodec::None,
             origin_id,
             key,
             &[],
@@ -818,8 +882,19 @@ impl<FS: StoreFs> SegmentWriter<FS> {
     fn finish(mut self) -> Result<FinishedSegment<FS::File>, String> {
         self.flush_buf()?;
         let index_offset = self.write_offset;
-        let index_len = self.index_buf.len() as u64;
-        let index_crc32 = crc32fast::hash(&self.index_buf);
+        let (index_bytes, index_codec): (&[u8], ValueCodec) = if self.compression
+            == AlvarCompression::Lz4
+            && let Some(len) = try_compress_lz4_into(
+                &self.index_buf,
+                self.compression_min_bytes,
+                &mut self.compress_buf,
+            ) {
+            (&self.compress_buf[..len], ValueCodec::Lz4)
+        } else {
+            (&self.index_buf, ValueCodec::None)
+        };
+        let index_len = index_bytes.len() as u64;
+        let index_crc32 = crc32fast::hash(index_bytes);
         let total_file_bytes = index_offset
             .saturating_add(index_len)
             .saturating_add(SEGMENT_FOOTER_LEN as u64);
@@ -828,14 +903,15 @@ impl<FS: StoreFs> SegmentWriter<FS> {
             index_len,
             record_count: self.record_count,
             index_crc32,
+            index_codec,
             total_file_bytes,
         }
         .encode();
 
         {
             let file = self.file.as_mut().expect("writer file open");
-            if !self.index_buf.is_empty() {
-                write_all_at(file, index_offset, &self.index_buf).map_err(|e| {
+            if !index_bytes.is_empty() {
+                write_all_at(file, index_offset, index_bytes).map_err(|e| {
                     format!(
                         "failed writing index block for segment {}: {e}",
                         self.seg_id
@@ -875,6 +951,7 @@ impl<FS: StoreFs> SegmentWriter<FS> {
             index_len,
             record_count: self.record_count,
             index_crc32,
+            index_codec,
             file: Arc::new(ro_file),
             live_bytes: AtomicU64::new(self.live_bytes),
             live_records: AtomicU64::new(self.live_records),
@@ -936,6 +1013,8 @@ impl<FS: StoreFs> AlvarApplyTx<'_, FS> {
                 SegmentTier::Small,
                 self.log_id,
                 self.applied_version_hint,
+                self.store.config.compression,
+                self.store.config.compression_min_bytes,
             )?);
         }
         Ok(self.small_writer.as_mut().unwrap())
@@ -952,6 +1031,8 @@ impl<FS: StoreFs> AlvarApplyTx<'_, FS> {
                 SegmentTier::Large,
                 self.log_id,
                 self.applied_version_hint,
+                self.store.config.compression,
+                self.store.config.compression_min_bytes,
             )?);
         }
         Ok(self.large_writer.as_mut().unwrap())
@@ -1924,15 +2005,16 @@ impl<FS: StoreFs> AlvarStoreInner<FS> {
                 }
             }
 
-            // Read surviving records from this victim in coalesced multi-MiB chunks rather than
-            // issuing one pread per record.
-            read_segment_puts_coalesced(
+            // Read surviving records from this victim in coalesced multi-MiB chunks and copy the
+            // already-encoded (possibly LZ4-compressed) payloads verbatim without decompressing
+            // or recompressing them.
+            read_segment_puts_coalesced_raw(
                 &*victim.file,
                 &live_puts,
                 |&(_, _, loc)| loc,
                 |(table, k, _)| (*table, k.as_ref()),
                 &mut read_buf,
-                |(table, key, loc), val_slice| {
+                |(table, key, loc), codec, stored_val| {
                     // Roll output segment at target_segment_bytes so huge compactions don't
                     // emit a single multi-GiB file.
                     let should_roll = writer.as_ref().is_some_and(|w| {
@@ -1955,12 +2037,14 @@ impl<FS: StoreFs> AlvarStoreInner<FS> {
                             tier,
                             log_id,
                             applied_version,
+                            self.config.compression,
+                            self.config.compression_min_bytes,
                         )?);
                     }
                     let new_loc = writer
                         .as_mut()
                         .unwrap()
-                        .append_put(*table, key, val_slice)?;
+                        .append_put_encoded(*table, key, codec, stored_val)?;
                     live_copied_bytes =
                         live_copied_bytes.saturating_add(new_loc.record_bytes as u64);
                     moved_keys.push((*table, key.clone(), new_loc));
@@ -2025,6 +2109,8 @@ impl<FS: StoreFs> AlvarStoreInner<FS> {
                     tier,
                     log_id,
                     applied_version,
+                    self.config.compression,
+                    self.config.compression_min_bytes,
                 )?);
             }
             writer
@@ -2248,6 +2334,7 @@ fn load_manifest_segments<FS: StoreFs>(
         index_len: u64,
         record_count: u64,
         index_crc32: u32,
+        index_codec: ValueCodec,
         file: Arc<F>,
         live_bytes: u64,
         live_records: u64,
@@ -2429,6 +2516,7 @@ fn load_manifest_segments<FS: StoreFs>(
                 index_len: footer.index_len,
                 record_count: footer.record_count,
                 index_crc32: footer.index_crc32,
+                index_codec: footer.index_codec,
                 file: Arc::new(file),
                 live_bytes,
                 live_records,
@@ -2452,6 +2540,7 @@ fn load_manifest_segments<FS: StoreFs>(
                     index_len: pending.index_len,
                     record_count: pending.record_count,
                     index_crc32: pending.index_crc32,
+                    index_codec: pending.index_codec,
                     file: pending.file,
                     live_bytes: AtomicU64::new(pending.live_bytes),
                     live_records: AtomicU64::new(pending.live_records),
@@ -2552,17 +2641,27 @@ fn verify_segment_puts_coalesced<F: StoreFile>(
                 e,
             )
         })?;
+        let mut decompress_buf = Vec::new();
         for (table, key, loc) in &items[i..j] {
             let rel_off = (loc.record_offset - span_start) as usize;
             let rec_end = rel_off + loc.record_bytes as usize;
-            verify_put_record_slice(&buf[rel_off..rec_end], *loc, *table, key).map_err(
-                |detail| {
+            let (codec, stored_val) =
+                verify_put_record_slice(&buf[rel_off..rec_end], *loc, *table, key).map_err(
+                    |detail| {
+                        SegmentLoadError::Corrupt(AlvarError::Format {
+                            path: seg_path.to_path_buf(),
+                            detail,
+                        })
+                    },
+                )?;
+            if codec == ValueCodec::Lz4 {
+                decompress_lz4_into(stored_val, &mut decompress_buf).map_err(|detail| {
                     SegmentLoadError::Corrupt(AlvarError::Format {
                         path: seg_path.to_path_buf(),
                         detail,
                     })
-                },
-            )?;
+                })?;
+            }
         }
         i = j;
     }
@@ -2651,12 +2750,17 @@ fn read_and_verify_index_raw_classified<F: StoreFile>(
     footer: &SegmentFooter,
     buf: &mut Vec<u8>,
 ) -> Result<(), SegmentLoadError> {
-    buf.resize(footer.index_len as usize, 0);
-    if !buf.is_empty() {
-        read_exact_at(file, footer.index_offset, buf)
+    let mut compressed_buf = Vec::new();
+    let target = match footer.index_codec {
+        ValueCodec::None => &mut *buf,
+        ValueCodec::Lz4 => &mut compressed_buf,
+    };
+    target.resize(footer.index_len as usize, 0);
+    if !target.is_empty() {
+        read_exact_at(file, footer.index_offset, target)
             .map_err(|e| classify_read_err(seg_path, "failed to read segment index block", e))?;
     }
-    let crc = crc32fast::hash(buf);
+    let crc = crc32fast::hash(target);
     if crc != footer.index_crc32 {
         return Err(SegmentLoadError::Corrupt(AlvarError::Format {
             path: seg_path.to_path_buf(),
@@ -2666,6 +2770,14 @@ fn read_and_verify_index_raw_classified<F: StoreFile>(
             ),
         }));
     }
+    if footer.index_codec == ValueCodec::Lz4 {
+        decompress_lz4_into(&compressed_buf, buf).map_err(|detail| {
+            SegmentLoadError::Corrupt(AlvarError::Format {
+                path: seg_path.to_path_buf(),
+                detail,
+            })
+        })?;
+    }
     Ok(())
 }
 
@@ -2673,17 +2785,25 @@ fn read_segment_index_raw<F: StoreFile>(
     seg: &SegmentEntry<F>,
     buf: &mut Vec<u8>,
 ) -> Result<(), String> {
-    buf.resize(seg.index_len as usize, 0);
-    if !buf.is_empty() {
-        read_exact_at(&*seg.file, seg.index_offset, buf)
+    let mut compressed_buf = Vec::new();
+    let target = match seg.index_codec {
+        ValueCodec::None => &mut *buf,
+        ValueCodec::Lz4 => &mut compressed_buf,
+    };
+    target.resize(seg.index_len as usize, 0);
+    if !target.is_empty() {
+        read_exact_at(&*seg.file, seg.index_offset, target)
             .map_err(|e| format!("failed to read segment index block: {e}"))?;
     }
-    let crc = crc32fast::hash(buf);
+    let crc = crc32fast::hash(target);
     if crc != seg.index_crc32 {
         return Err(format!(
             "segment index block CRC mismatch (expected {:#x}, got {crc:#x})",
             seg.index_crc32
         ));
+    }
+    if seg.index_codec == ValueCodec::Lz4 {
+        decompress_lz4_into(&compressed_buf, buf)?;
     }
     Ok(())
 }
@@ -2699,7 +2819,7 @@ fn verify_put_record_slice<'a>(
     loc: KeyLoc,
     expected_table: TableId,
     expected_key: &[u8],
-) -> Result<&'a [u8], String> {
+) -> Result<(ValueCodec, &'a [u8]), String> {
     let rec = decode_record(rec_slice)?;
     if rec.kind != RecordKind::Put {
         return Err(format!(
@@ -2722,14 +2842,14 @@ fn verify_put_record_slice<'a>(
             rec.value.len()
         ));
     }
-    Ok(rec.value)
+    Ok((rec.codec, rec.value))
 }
 
 /// Read a slice of live `Put` records from a single segment (sorted ascending by `record_offset`),
 /// coalescing adjacent records separated by at most [`COALESCE_MAX_GAP_BYTES`] into contiguous
-/// reads up to [`COALESCE_MAX_CHUNK_BYTES`]. Records larger than `COALESCE_MAX_CHUNK_BYTES` are
-/// read whole in a single `pread`.
-fn read_segment_puts_coalesced<F, T, LocFn, MetaFn, VisitFn>(
+/// reads up to [`COALESCE_MAX_CHUNK_BYTES`], and yielding each verified `(codec, stored_value)`
+/// pair without decompressing.
+fn read_segment_puts_coalesced_raw<F, T, LocFn, MetaFn, VisitFn>(
     file: &F,
     items: &[T],
     loc_of: LocFn,
@@ -2741,7 +2861,7 @@ where
     F: StoreFile,
     LocFn: Fn(&T) -> KeyLoc,
     MetaFn: Fn(&T) -> (TableId, &[u8]),
-    VisitFn: FnMut(&T, &[u8]) -> Result<(), String>,
+    VisitFn: FnMut(&T, ValueCodec, &[u8]) -> Result<(), String>,
 {
     let mut i = 0usize;
     while i < items.len() {
@@ -2778,12 +2898,46 @@ where
             let rel_off = (loc.record_offset - span_start) as usize;
             let rec_end = rel_off + loc.record_bytes as usize;
             let (table, key) = meta_of(item);
-            let val = verify_put_record_slice(&buf[rel_off..rec_end], loc, table, key)?;
-            visit(item, val)?;
+            let (codec, stored_val) =
+                verify_put_record_slice(&buf[rel_off..rec_end], loc, table, key)?;
+            visit(item, codec, stored_val)?;
         }
         i = j;
     }
     Ok(())
+}
+
+/// Read a slice of live `Put` records from a single segment, coalescing adjacent reads and
+/// transparently decompressing LZ4-encoded values into a reusable scratch buffer.
+fn read_segment_puts_coalesced<F, T, LocFn, MetaFn, VisitFn>(
+    file: &F,
+    items: &[T],
+    loc_of: LocFn,
+    meta_of: MetaFn,
+    buf: &mut Vec<u8>,
+    mut visit: VisitFn,
+) -> Result<(), String>
+where
+    F: StoreFile,
+    LocFn: Fn(&T) -> KeyLoc,
+    MetaFn: Fn(&T) -> (TableId, &[u8]),
+    VisitFn: FnMut(&T, &[u8]) -> Result<(), String>,
+{
+    let mut decompress_buf = Vec::new();
+    read_segment_puts_coalesced_raw(
+        file,
+        items,
+        loc_of,
+        meta_of,
+        buf,
+        |item, codec, stored_val| match codec {
+            ValueCodec::None => visit(item, stored_val),
+            ValueCodec::Lz4 => {
+                decompress_lz4_into(stored_val, &mut decompress_buf)?;
+                visit(item, &decompress_buf)
+            }
+        },
+    )
 }
 
 struct PositionedReader<'a, F: StoreFile> {
@@ -2815,14 +2969,19 @@ fn read_put_value_at<F: StoreFile>(
             loc.seg_id, loc.record_offset
         )
     })?;
-    verify_put_record_slice(&view, loc, expected_table, expected_key)?;
+    let (codec, _) = verify_put_record_slice(&view, loc, expected_table, expected_key)?;
     let val_start = RECORD_HEADER_LEN + expected_key.len();
     let val_end = val_start + loc.val_len as usize;
-    // Slice zero-copy into `view` unless the record header + key overhead is large (> 4 KiB),
-    // which avoids retaining an oversized key allocation for a smaller value.
-    if view.len().saturating_sub(loc.val_len as usize) > 4096 {
-        Ok(ByteView::from(&view[val_start..val_end]))
-    } else {
-        Ok(view.slice(val_start..val_end))
+    match codec {
+        ValueCodec::None => {
+            // Slice zero-copy into `view` unless the record header + key overhead is large (> 4 KiB),
+            // which avoids retaining an oversized key allocation for a smaller value.
+            if view.len().saturating_sub(loc.val_len as usize) > 4096 {
+                Ok(ByteView::from(&view[val_start..val_end]))
+            } else {
+                Ok(view.slice(val_start..val_end))
+            }
+        }
+        ValueCodec::Lz4 => decompress_lz4_to_byteview(&view[val_start..val_end]),
     }
 }

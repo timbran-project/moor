@@ -4260,6 +4260,7 @@ dependencies = [
  "byteview",
  "crc32fast",
  "libc",
+ "lz4_flex",
  "parking_lot",
  "rand 0.10.4",
  "tempfile",

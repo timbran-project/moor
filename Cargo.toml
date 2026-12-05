@@ -140,6 +140,7 @@ yaml_serde = "0.10"
 
 # Database & Persistence
 fjall = "3.1"
+lz4_flex = "0.13"
 redb = "5.0"
 
 # Networking & Communication

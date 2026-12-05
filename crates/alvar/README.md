@@ -20,12 +20,12 @@ guarded by an advisory directory lock (`flock`):
   `fdatasync`ed, renamed, and `fsync(dir)`ed:
   - `SegmentHeader` (64 bytes): magic (`MOORSEG\0`), format version, tier (`Small` or `Large`),
     `log_id`, `seg_id`, `applied_version`, and CRC32.
-  - Sequence of `DataRecord` frames (28-byte header `MSDR` + key + value + CRC32) for `Put` and
-    `Delete` (tombstone) entries tagged by `TableId`.
-  - Embedded `IndexBlock` trailer listing every record's table, key, kind, offset, and length so
-    open and GC do not need to scan value payloads.
+  - Sequence of `DataRecord` frames (28-byte header `MSDR` + `ValueCodec` + key + stored value +
+    CRC32) for `Put` and `Delete` (tombstone) entries tagged by `TableId`.
+  - Embedded `IndexBlock` trailer (optionally LZ4-compressed) listing every record's table, key,
+    kind, offset, and stored length so open and GC do not need to scan value payloads.
   - `SegmentFooter` (48 bytes, magic `MSEG`) storing index offset/length, record count, index CRC32,
-    and total file length.
+    index `ValueCodec`, and total file length.
 - **Dual-copy manifests (`MANIFEST.0` and `MANIFEST.1`):** magic (`MOORMNF\0`), generation,
   `log_id`, caller `schema_version`, `applied_version`, opaque caller `user_meta`, `next_seg_id`,
   live segment list `(seg_id, tier, size_bytes)`, and CRC32. Open recovers from the higher valid
@@ -36,6 +36,12 @@ guarded by an advisory directory lock (`flock`):
 - **Size tiering:** Values `<= 16 KiB` (configurable via `AlvarConfig::tier_threshold_bytes`) write
   to `Small` segments; larger values write to `Large` segments so small metadata churn and multi-MiB
   blobs do not fragment the same files.
+- **Per-record and index LZ4 compression:** Enabled by default (`AlvarCompression::Lz4`,
+  `compression_min_bytes = 1024`). Values and `IndexBlock` trailers at or above the threshold are
+  stored LZ4-compressed only when compression saves at least 12.5% and 64 bytes; smaller or
+  incompressible payloads stay raw (`ValueCodec::None`, preserving zero-copy `ByteView` point
+  reads). Copying GC moves verified raw records verbatim without decompressing or recompressing
+  them.
 - **Bounded online GC:** Runs incrementally after apply commits without blocking readers:
   - Drops 100%-dead segments with zero copying.
   - Merges undersized segments across both tiers using 4-bucket geometric packing to bound file
