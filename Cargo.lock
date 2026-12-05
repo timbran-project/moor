@@ -4253,6 +4253,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "moor-alvar"
+version = "2.1.0-dev"
+dependencies = [
+ "ahash",
+ "byteview",
+ "crc32fast",
+ "libc",
+ "lz4_flex",
+ "parking_lot",
+ "rand 0.10.4",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "moor-builtin-docs-macro"
 version = "2.1.0-dev"
 dependencies = [
@@ -4393,16 +4409,19 @@ dependencies = [
  "flume",
  "imbl",
  "micromeasure",
+ "moor-alvar",
  "moor-common",
  "moor-edn",
  "moor-schema",
  "moor-var",
+ "moor-wal",
  "oneshot",
  "parking_lot",
  "pastey",
  "planus",
  "probe",
  "rand 0.10.4",
+ "redb",
  "semver",
  "serde",
  "shuttle",
@@ -4569,18 +4588,23 @@ dependencies = [
  "eyre",
  "futures",
  "micromeasure",
+ "mimalloc",
  "moor-common",
  "moor-compiler",
  "moor-db",
  "moor-edn",
  "moor-kernel",
+ "moor-objdef",
  "moor-runtime-api",
  "moor-schema",
  "moor-var",
  "moor-zmq-client",
+ "planus",
  "r0z-async",
  "rand 0.10.4",
  "semver",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",
@@ -4789,6 +4813,16 @@ dependencies = [
  "strum",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "moor-wal"
+version = "2.1.0-dev"
+dependencies = [
+ "crc32fast",
+ "libc",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -6008,6 +6042,15 @@ dependencies = [
  "time",
  "x509-parser",
  "yasna",
+]
+
+[[package]]
+name = "redb"
+version = "5.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "11175cc688ba1b9d3cec4fe582fd82cb97e2a82e28ccc8101b7b8030a8003280"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

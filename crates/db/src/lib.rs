@@ -44,7 +44,13 @@ pub use cache::{ANCESTRY_CACHE_STATS, PROP_CACHE_STATS, VERB_CACHE_STATS};
 pub use cache::{
     ancestry_cache::AncestryCache, prop_cache::PropResolutionCache, verb_cache::VerbResolutionCache,
 };
-pub use config::{DatabaseConfig, TableConfig};
+pub use config::{
+    DEFAULT_REDB_CACHE_SIZE_BYTES, DEFAULT_REDB_MAX_GROUP_COMMITS, DEFAULT_REDB_SYNC_INTERVAL_MS,
+    DEFAULT_WAL_APPLY_BYTES, DEFAULT_WAL_APPLY_DIRTY_KEYS, DEFAULT_WAL_APPLY_INTERVAL_SECS,
+    DEFAULT_WAL_MAX_UNAPPLIED_BYTES, DEFAULT_WAL_SEGMENT_SIZE_BYTES, DatabaseBackend,
+    DatabaseConfig, DatabaseConfigOverrides, RedbConfig, RedbDurability, TableConfig, WalCommitAck,
+    WalConfig,
+};
 pub use model::{
     AnonymousObjectMetadata, BytesHolder, EntityMetadataKey, PropertyKey, StringHolder,
     SystemTimeHolder, UUIDHolder, VerbKey,
@@ -77,6 +83,26 @@ pub struct StorageMaintenanceStats {
     pub journal_count: usize,
     pub journal_bytes: u64,
     pub disk_bytes: u64,
+    /// Number of committed transactions currently queued in the background persistence pipeline.
+    pub pending_commits: usize,
+    /// Encoded payload bytes currently waiting in the background persistence pipeline.
+    pub pending_bytes: u64,
+    /// Number of completed WAL -> backing-store apply cycles (WAL-backed stores only).
+    pub wal_apply_cycles: u64,
+    /// Duration of the most recent WAL -> backing-store apply cycle (WAL-backed stores only).
+    pub wal_last_apply_duration: Duration,
+    /// Maximum duration observed across all WAL -> backing-store apply cycles (WAL-backed stores only).
+    pub wal_max_apply_duration: Duration,
+    /// Unique keys applied in the most recent apply cycle (WAL-backed stores only).
+    pub wal_last_apply_keys: u64,
+    /// Key + value bytes written to the backing store in the most recent apply cycle (WAL-backed stores only).
+    pub wal_last_apply_bytes: u64,
+    /// Cumulative keys written across all apply cycles (WAL-backed stores only).
+    pub wal_total_apply_keys: u64,
+    /// Cumulative key + value bytes written across all apply cycles (WAL-backed stores only).
+    pub wal_total_apply_bytes: u64,
+    /// Current unapplied WAL bytes tracked for backpressure (WAL-backed stores only).
+    pub wal_unapplied_bytes: u64,
 }
 
 impl StorageMaintenanceStats {

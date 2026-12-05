@@ -1,0 +1,26 @@
+[package]
+name = "moor-alvar"
+version = "2.1.0-dev"
+authors.workspace = true
+categories.workspace = true
+edition.workspace = true
+keywords.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Log-structured immutable-segment key-value store with dual manifests and online GC"
+
+[dependencies]
+ahash.workspace = true
+byteview.workspace = true
+crc32fast.workspace = true
+libc.workspace = true
+lz4_flex.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -22,11 +22,15 @@ mod transaction;
 pub use check::{CheckRelation, PotentialConflict, ProposedOp};
 pub use commit_bloom::CommitBloom;
 pub use indexes::RelationIndex;
+#[cfg(test)]
+pub(crate) use indexes::{HashRelationIndex, SecondaryIndexRelation};
 pub use relation::Relation;
 pub(crate) use resolve::Resolution;
 pub use resolve::{ConflictResolver, FailOnConflict};
 pub(crate) use transaction::OpType;
 pub(crate) use transaction::OwnedPart;
+#[cfg(test)]
+pub(crate) use transaction::{Op, WorkingSetTuples};
 pub use transaction::{RelationTransaction, WorkingSet};
 
 use std::fmt::{Debug, Display};
