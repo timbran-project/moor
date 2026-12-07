@@ -57,6 +57,14 @@ fn run_gc_mark_phase(
         .get_anonymous_objects()
         .map_err(|e| GarbageCollectionFailed(format!("Failed to get anonymous objects: {e}")))?;
 
+    if all_anon_objects.is_empty() {
+        debug!(
+            "GC mark: no anonymous objects exist, skipping reference scan in {:.2}ms",
+            start_time.elapsed().as_millis()
+        );
+        return Ok(HashSet::new());
+    }
+
     // Get all DB references to anonymous objects
     let db_refs = gc
         .scan_anonymous_object_references()
@@ -115,4 +123,47 @@ fn run_gc_mark_phase(
         );
     }
     Ok(unreachable_objects)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use moor_common::model::{CommitResult, WorldStateError};
+    use moor_db::GCError;
+
+    struct NoAnonymousObjectsGc;
+
+    impl moor_db::GCInterface for NoAnonymousObjectsGc {
+        fn get_anonymous_objects(&self) -> Result<HashSet<Obj>, WorldStateError> {
+            Ok(HashSet::new())
+        }
+
+        fn scan_anonymous_object_references(
+            &mut self,
+        ) -> Result<Vec<(Obj, HashSet<Obj>)>, WorldStateError> {
+            panic!("scan_anonymous_object_references must not run when no anonymous objects exist")
+        }
+
+        fn collect_unreachable_anonymous_objects(
+            &mut self,
+            _: &HashSet<Obj>,
+        ) -> Result<usize, WorldStateError> {
+            unreachable!("mark phase does not sweep")
+        }
+
+        fn commit(self: Box<Self>) -> Result<CommitResult, GCError> {
+            unreachable!("mark phase is read only")
+        }
+
+        fn rollback(self: Box<Self>) -> Result<(), GCError> {
+            unreachable!("mark phase is read only")
+        }
+    }
+
+    #[test]
+    fn mark_skips_reference_scan_when_no_anonymous_objects_exist() {
+        let unreachable =
+            run_gc_mark_phase(Box::new(NoAnonymousObjectsGc), HashSet::new()).unwrap();
+        assert!(unreachable.is_empty());
+    }
 }
