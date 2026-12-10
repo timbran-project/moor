@@ -273,8 +273,8 @@ fn exercise(core: &str) {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         let events = fixture.env.transport.get_client_events();
-        assert!(!events.iter().any(|(id, event)| *id == connected_id && matches!(event, ClientEvent::TaskOutcome { task_id: completed, outcome } if *completed == task_id && matches!(outcome.ending, TaskEnding::Completed(_)))));
-        if events.iter().any(|(id, event)| *id == connected_id && matches!(event, ClientEvent::TaskOutcome { task_id: completed, outcome } if *completed == task_id && matches!(outcome.ending, TaskEnding::Aborted(AbortReason::Exception(_))))) { break; }
+        assert!(!events.iter().any(|(id, event)| *id == connected_id && matches!(event, ClientEvent::TaskOutcome { task_id: completed, outcome, .. } if *completed == task_id && matches!(outcome.ending, TaskEnding::Completed(_)))));
+        if events.iter().any(|(id, event)| *id == connected_id && matches!(event, ClientEvent::TaskOutcome { task_id: completed, outcome, .. } if *completed == task_id && matches!(outcome.ending, TaskEnding::Aborted(AbortReason::Exception(_))))) { break; }
         assert!(std::time::Instant::now() < deadline, "no denial event");
         std::thread::sleep(Duration::from_millis(10));
     }

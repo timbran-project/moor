@@ -16,7 +16,9 @@ use std::sync::Arc;
 use flume::Sender;
 use uuid::Uuid;
 
-use moor_common::tasks::{ConnectionDetails, NarrativeEvent, Session, SessionError};
+use moor_common::tasks::{
+    ConnectionDetails, NarrativeEvent, Session, SessionError, TaskId, TaskOutcome,
+};
 use moor_runtime_api::api::ClientEvent;
 use moor_var::{Obj, Symbol, Var};
 
@@ -33,6 +35,9 @@ pub struct RpcSession {
     events: SessionEventBuffer,
     connection_state: Arc<dyn ConnectionStateSource>,
     send: Sender<SessionActions>,
+    /// The client submitted this session's task, and is told each time it stops. Any client is
+    /// told of the stop that follows its answer to a `read()`.
+    client_task: bool,
 }
 
 pub enum SessionActions {
@@ -53,6 +58,8 @@ pub enum SessionActions {
     Disconnect(Uuid, Obj),
     UserDisconnected(crate::connections::RemovedConnection),
     SetClientAttribute(Uuid, Obj, Symbol, Var),
+    /// Tell a client that a task it started, or whose `read()` it answered, stopped running. The
+    /// session queues the task's request for input first, so the client sees that first.
     PublishTaskCompletion(Uuid, ClientEvent),
 }
 
@@ -72,7 +79,14 @@ impl RpcSession {
             events: SessionEventBuffer::new(event_log, active_player, history_player),
             connection_state,
             send: sender,
+            client_task: false,
         }
+    }
+
+    /// The session of a task that the client submitted: a command or a verb call.
+    pub fn for_client_task(mut self) -> Self {
+        self.client_task = true;
+        self
     }
 }
 
@@ -126,6 +140,21 @@ impl Session for RpcSession {
             })
             .map_err(|e| SessionError::CommitError(e.to_string()))?;
         Ok(())
+    }
+
+    fn task_stopped(&self, task_id: TaskId, outcome: &TaskOutcome, answered_input: Option<Uuid>) {
+        if !self.client_task && answered_input.is_none() {
+            return;
+        }
+        let event = ClientEvent::TaskOutcome {
+            task_id: task_id as u64,
+            outcome: outcome.clone(),
+            input_request_id: answered_input,
+        };
+        // The daemon is shutting down if this fails, and no client is left to tell.
+        let _ = self
+            .send
+            .send(SessionActions::PublishTaskCompletion(self.client_id, event));
     }
 
     fn send_event(&self, player: Obj, event: Box<NarrativeEvent>) -> Result<(), SessionError> {
@@ -422,6 +451,38 @@ mod tests {
 
         assert_eq!(h.log.event_count_for_player(h.player), 1);
         assert_eq!(h.log.event_count_for_player(new_player), 0);
+    }
+
+    /// The task and answered input request of the next published task outcome, if there is one.
+    fn published_outcome(actions: &flume::Receiver<SessionActions>) -> Option<(u64, Option<Uuid>)> {
+        match actions.try_recv().ok()? {
+            SessionActions::PublishTaskCompletion(
+                _,
+                ClientEvent::TaskOutcome {
+                    task_id,
+                    input_request_id,
+                    ..
+                },
+            ) => Some((task_id, input_request_id)),
+            _ => panic!("expected a task outcome"),
+        }
+    }
+
+    #[test]
+    fn a_client_hears_of_a_task_it_did_not_submit_only_after_answering_it() {
+        let h = harness();
+        let suspended = TaskOutcome::suspended();
+        let answered = Uuid::new_v4();
+
+        h.session.task_stopped(1, &suspended, None);
+        assert_eq!(published_outcome(&h.actions), None);
+        h.session.task_stopped(1, &suspended, Some(answered));
+        assert_eq!(published_outcome(&h.actions), Some((1, Some(answered))));
+
+        // A client hears of every stop of a task it submitted.
+        let session = Arc::into_inner(h.session).unwrap().for_client_task();
+        session.task_stopped(2, &suspended, None);
+        assert_eq!(published_outcome(&h.actions), Some((2, None)));
     }
 
     #[test]

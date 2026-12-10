@@ -1286,10 +1286,14 @@ table SystemMessageEvent {
 table DisconnectEvent {
 }
 
-// A task the client submitted ended or suspended.
+// A task stopped running: it ended, suspended, or is waiting for input. Sent to the connection
+// that started the task, each time it stops, and to a connection that answered the task's
+// read(), the next time it stops. A request for input the task made is sent first.
 table TaskOutcomeEvent {
     task_id: uint64;
     outcome: TaskOutcome (required);
+    // The input request the task was last given an answer to, when it has not stopped since.
+    input_request_id: MoorCommon.Uuid;
 }
 
 table PlayerSwitchedEvent {

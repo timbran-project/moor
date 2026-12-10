@@ -160,3 +160,73 @@ fn read_can_target_another_player_with_wizard_authority() {
         .unwrap();
     assert_eq!(wait_result(&handle).unwrap(), v_str("remote"));
 }
+
+/// Wait for the task to have asked for `count` lines of input, and return the latest request.
+fn wait_for_input_request(session: &MockClientSession, count: usize) -> uuid::Uuid {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let requests = session.input_requests();
+        if requests.len() >= count {
+            return requests[count - 1].1;
+        }
+        assert!(Instant::now() < deadline, "input request timed out");
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn session_hears_each_time_its_task_stops() {
+    let verb = Symbol::mk("read_twice_helper");
+    let (client, _sched) = setup_scheduler(&[TestVerb {
+        name: verb,
+        program: compile(
+            "first = read(); second = read(); return {first, second};",
+            CompileOptions::default(),
+        )
+        .unwrap(),
+        argspec: VerbArgsSpec::this_none_this(),
+    }]);
+    let player = Obj::mk_id(4);
+    let session = Arc::new(MockClientSession::new());
+    let handle = client
+        .submit_verb_task(
+            &player,
+            &ObjectRef::Id(SYSTEM_OBJECT),
+            verb,
+            List::mk_list(&[]),
+            v_empty_str(),
+            &SYSTEM_OBJECT,
+            session.clone(),
+        )
+        .unwrap();
+
+    let first_request = wait_for_input_request(&session, 1);
+    client
+        .submit_requested_input(&player, &player, first_request, v_str("one"))
+        .unwrap();
+    let second_request = wait_for_input_request(&session, 2);
+    client
+        .submit_requested_input(&player, &player, second_request, v_str("two"))
+        .unwrap();
+    let result = moor_var::v_list(&[v_str("one"), v_str("two")]);
+    assert_eq!(wait_result(&handle).unwrap(), result);
+
+    // The session that started the task hears of each stop, and has the task's request for
+    // input before it hears that the task stopped to ask. A stop names the answer the task was
+    // running on, once.
+    let task_id = handle.task_id();
+    let suspended = TaskOutcome::suspended();
+    assert_eq!(
+        session.task_stops(),
+        vec![
+            (task_id, suspended.clone(), None, 1),
+            (task_id, suspended, Some(first_request), 2),
+            (
+                task_id,
+                TaskOutcome::completed(result),
+                Some(second_request),
+                2
+            ),
+        ]
+    );
+}
