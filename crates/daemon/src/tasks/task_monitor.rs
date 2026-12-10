@@ -20,49 +20,28 @@ use std::{
     },
     time::Duration,
 };
-use uuid::Uuid;
 
-use crate::rpc::{DeferredCalls, SessionActions};
+use crate::rpc::DeferredCalls;
 use flume::Sender;
 use moor_common::tasks::{TaskEnding, TaskId};
 use moor_kernel::tasks::TaskHandle;
-use moor_runtime_api::api::ClientEvent;
 
-/// Who is told about a monitored task.
-#[derive(Clone)]
-enum TaskOwner {
-    /// A connected client, through published events.
-    Client(Uuid),
-    /// A captured call waiting for this task.
-    Deferred(Arc<DeferredCalls>),
-}
-
-/// Monitors task completions and handles their lifecycle
+/// Waits for the results of tasks that captured calls are waiting on. A connection hears of its
+/// own tasks through its session.
 pub struct TaskMonitor {
-    task_handles: papaya::HashMap<TaskId, (TaskOwner, TaskHandle)>,
-    mailbox_sender: Sender<SessionActions>,
+    task_handles: papaya::HashMap<TaskId, (Arc<DeferredCalls>, TaskHandle)>,
     wake_signal: (Sender<()>, flume::Receiver<()>),
 }
 
 impl TaskMonitor {
-    pub fn new(mailbox_sender: Sender<SessionActions>) -> Arc<Self> {
+    pub fn new() -> Arc<Self> {
         let wake_signal = flume::unbounded();
         let monitor = Self {
             task_handles: papaya::HashMap::new(),
-            mailbox_sender,
             wake_signal,
         };
 
         Arc::new(monitor)
-    }
-
-    pub fn add_task(
-        &self,
-        task_id: TaskId,
-        client_id: Uuid,
-        task_handle: TaskHandle,
-    ) -> Result<(), String> {
-        self.insert_task(task_id, TaskOwner::Client(client_id), task_handle)
     }
 
     /// Monitor a task on behalf of a captured call, which was added to `deferred` first.
@@ -72,20 +51,11 @@ impl TaskMonitor {
         task_handle: TaskHandle,
         deferred: Arc<DeferredCalls>,
     ) -> Result<(), String> {
-        self.insert_task(task_id, TaskOwner::Deferred(deferred), task_handle)
-    }
-
-    fn insert_task(
-        &self,
-        task_id: TaskId,
-        owner: TaskOwner,
-        task_handle: TaskHandle,
-    ) -> Result<(), String> {
         // Insert the task handle into the map
         let guard = self.task_handles.guard();
         if self
             .task_handles
-            .insert(task_id, (owner, task_handle), &guard)
+            .insert(task_id, (deferred, task_handle), &guard)
             .is_some()
         {
             Err(format!("Task ID {task_id} already exists"))
@@ -106,13 +76,13 @@ impl TaskMonitor {
             // Collect all the receives into one select
             let task_count = self.task_handles.len();
             let mut receives = Vec::with_capacity(task_count);
-            let mut task_client_ids = Vec::with_capacity(task_count);
+            let mut task_owners = Vec::with_capacity(task_count);
 
             {
                 let guard = self.task_handles.guard();
-                for (task_id, (owner, task_handle)) in self.task_handles.iter(&guard) {
+                for (task_id, (deferred, task_handle)) in self.task_handles.iter(&guard) {
                     receives.push(task_handle.receiver().clone());
-                    task_client_ids.push((*task_id, owner.clone()));
+                    task_owners.push((*task_id, deferred.clone()));
                 }
             }
 
@@ -130,7 +100,7 @@ impl TaskMonitor {
 
             match selector.wait_timeout(Duration::from_millis(1000)) {
                 Ok(Some((index, result))) => {
-                    self.process_task_completion(index, result, &task_client_ids);
+                    self.process_task_completion(index, result, &task_owners);
                 }
                 Ok(None) => {
                     // New tasks were added. One rebuild covers them all.
@@ -147,53 +117,20 @@ impl TaskMonitor {
         &self,
         index: usize,
         result: Result<moor_kernel::tasks::TaskResult, flume::RecvError>,
-        task_client_ids: &[(TaskId, TaskOwner)],
+        task_owners: &[(TaskId, Arc<DeferredCalls>)],
     ) {
-        let task_id = task_client_ids[index].0;
+        let (task_id, deferred) = &task_owners[index];
         let guard = self.task_handles.guard();
-        let client_id = match &task_client_ids[index].1 {
-            TaskOwner::Client(client_id) => *client_id,
-            TaskOwner::Deferred(deferred) => {
-                match result {
-                    Ok((task_id, outcome)) => {
-                        let suspended = outcome.ending == TaskEnding::Suspended;
-                        deferred.task_result(task_id, outcome);
-                        if !suspended {
-                            self.task_handles.remove(&task_id, &guard);
-                        }
-                    }
-                    Err(_) => {
-                        deferred.result_channel_closed(task_id);
-                        self.task_handles.remove(&task_id, &guard);
-                    }
-                }
-                return;
-            }
+        let Ok((task_id, outcome)) = result else {
+            deferred.result_channel_closed(*task_id);
+            self.task_handles.remove(task_id, &guard);
+            return;
         };
-        match result {
-            Ok((task_id, outcome)) => {
-                // A suspended task is still running, so its handle stays until it ends.
-                let ended = outcome.ending != TaskEnding::Suspended;
-                let client_event = ClientEvent::TaskOutcome {
-                    task_id: task_id as u64,
-                    outcome,
-                };
-                if let Err(e) = self
-                    .mailbox_sender
-                    .send(SessionActions::PublishTaskCompletion(
-                        client_id,
-                        client_event,
-                    ))
-                {
-                    tracing::error!(error = ?e, client_id = ?client_id, "Failed to send task outcome for publishing");
-                }
-                if ended {
-                    self.task_handles.remove(&task_id, &guard);
-                }
-            }
-            Err(_e) => {
-                self.task_handles.remove(&task_id, &guard);
-            }
+        // A suspended task is still running, so its handle stays until it ends.
+        let ended = outcome.ending != TaskEnding::Suspended;
+        deferred.task_result(task_id, outcome);
+        if ended {
+            self.task_handles.remove(&task_id, &guard);
         }
     }
 }
@@ -207,13 +144,17 @@ mod tests {
 
     #[test]
     fn a_new_task_is_noticed_while_other_tasks_are_waiting() {
-        let (mailbox_sender, mailbox) = flume::unbounded();
-        let monitor = TaskMonitor::new(mailbox_sender);
+        let monitor = TaskMonitor::new();
+        let deferred = DeferredCalls::new(1, 1, 1);
         let kill_switch = Arc::new(AtomicBool::new(false));
 
         let (_waiting_send, waiting_receive) = flume::unbounded();
         monitor
-            .add_task(1, Uuid::new_v4(), TaskHandle::new_mock(1, waiting_receive))
+            .add_deferred_task(
+                1,
+                TaskHandle::new_mock(1, waiting_receive),
+                deferred.clone(),
+            )
             .unwrap();
 
         let thread = std::thread::spawn({
@@ -230,22 +171,18 @@ mod tests {
             .unwrap();
         let added = Instant::now();
         monitor
-            .add_task(2, Uuid::new_v4(), TaskHandle::new_mock(2, finished_receive))
+            .add_deferred_task(2, TaskHandle::new_mock(2, finished_receive), deferred)
             .unwrap();
 
-        let published = mailbox.recv_timeout(Duration::from_secs(5));
+        // The monitor drops a task's handle once it has passed the result on.
+        while monitor.task_handles.pin().contains_key(&2) && added.elapsed().as_secs() < 5 {
+            std::thread::yield_now();
+        }
         let elapsed = added.elapsed();
         kill_switch.store(true, Ordering::Relaxed);
         monitor.wake_signal.0.send(()).unwrap();
         thread.join().unwrap();
 
-        assert!(matches!(
-            published,
-            Ok(SessionActions::PublishTaskCompletion(
-                _,
-                ClientEvent::TaskOutcome { task_id: 2, outcome }
-            )) if outcome == TaskOutcome::completed(v_int(1))
-        ));
         assert!(
             elapsed < Duration::from_millis(500),
             "new task's result took {elapsed:?} to be noticed"

@@ -15,6 +15,7 @@ import { ClientEvent } from "@moor/schema/generated/moor-rpc/client-event";
 import { ClientEventUnion } from "@moor/schema/generated/moor-rpc/client-event-union";
 import { PlayerSwitchedEvent } from "@moor/schema/generated/moor-rpc/player-switched-event";
 import { RequestInputEvent } from "@moor/schema/generated/moor-rpc/request-input-event";
+import { TaskOutcomeEvent } from "@moor/schema/generated/moor-rpc/task-outcome-event";
 import * as flatbuffers from "flatbuffers";
 import { actionBody } from "./actions.js";
 import { buildAuthHeaders } from "./auth.js";
@@ -37,7 +38,10 @@ export interface SseResumeState {
     fresh?: boolean;
     sequence: bigint;
     inputRequests: string[];
+    /** A task was given a command or a prompt reply and has not stopped running since. */
     pendingTask: boolean;
+    /** The prompt that was answered, when `pendingTask` is for a prompt reply. */
+    answeredInput?: string;
 }
 
 interface SseFrame {
@@ -183,6 +187,7 @@ export class SseSessionTransport implements SessionTransport {
             this.resume.sequence = acknowledged;
             this.resume.inputRequests = [];
             this.resume.pendingTask = false;
+            this.resume.answeredInput = undefined;
         }
         if (this.resume.sequence < acknowledged) throw new ExpiredStream("Local delivery cursor is behind the server");
         const stream = await this.request(
@@ -241,9 +246,16 @@ export class SseSessionTransport implements SessionTransport {
                 this.resume.inputRequests.push(uuidString(input.requestId()?.dataArray()));
                 break;
             }
-            case ClientEventUnion.TaskOutcomeEvent:
+            case ClientEventUnion.TaskOutcomeEvent: {
+                const outcome = event.event(new TaskOutcomeEvent()) as TaskOutcomeEvent;
+                const answered = outcome.inputRequestId();
+                const reported = answered ? uuidString(answered.dataArray()) : undefined;
+                // A reply to a later prompt of the same task has its own outcome coming.
+                if (reported !== this.resume.answeredInput) break;
                 this.resume.pendingTask = false;
+                this.resume.answeredInput = undefined;
                 break;
+            }
             case ClientEventUnion.PlayerSwitchedEvent: {
                 const switched = event.event(new PlayerSwitchedEvent()) as PlayerSwitchedEvent;
                 const token = switched.newAuthToken()?.token();
@@ -309,7 +321,9 @@ export class SseSessionTransport implements SessionTransport {
                 const data = this.outgoing.splice(index, 1)[0];
                 const action = actionBody(data);
                 if (!inputId && !action && typeof data !== "string") throw new Error("Command must be text");
-                if (!inputId) this.resume.pendingTask = true;
+                // Later lines wait until the task this goes to stops running.
+                this.resume.pendingTask = true;
+                this.resume.answeredInput = inputId;
                 // Commands are never retried automatically: a lost reply can follow successful execution.
                 await this.request(inputId ? `/v1/session/input/${inputId}` : "/v1/session/command", {
                     method: "POST",
