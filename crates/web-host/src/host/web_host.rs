@@ -616,7 +616,7 @@ impl WebHost {
             client_token,
             auth_token,
             daemon_client,
-            pending_task: None,
+            fed_task: None,
             close_code: None,
             is_logout: false,
             webrtc: self.webrtc.clone(),

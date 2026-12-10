@@ -51,7 +51,7 @@ use moor_runtime_api::{
     AuthToken, ClientToken,
     api::{
         ClientEvent, ClientEventSubscription, ClientReply, ClientRequest,
-        ConnectType as ApiConnectType, HostReply, HostRequest, InvocationMode,
+        ConnectType as ApiConnectType, FedTask, HostReply, HostRequest, InvocationMode,
     },
     session_pong::PongTask,
 };
@@ -150,7 +150,8 @@ pub(crate) struct TelnetConnection {
     pub(crate) narrative_sub: Box<dyn ClientEventSubscription>,
     pub(crate) auth_token: Option<AuthToken>,
     pub(crate) daemon_client: Arc<dyn moor_runtime_api::api::RuntimeClient>,
-    pub(crate) pending_task: Option<PendingTask>,
+    /// What this connection last gave to a task that is still running. Lines wait for it.
+    pub(crate) fed_task: Option<FedTask>,
 
     /// Output prefix for command-output delimiters
     pub(crate) output_prefix: Option<String>,
@@ -168,8 +169,6 @@ pub(crate) struct TelnetConnection {
     pub(crate) disable_oob: bool,
     /// Pending line mode to switch to (for text_area input)
     pub(crate) pending_line_mode: Option<LineMode>,
-    /// Currently collecting input (allows input even when pending_task is set)
-    pub(crate) collecting_input: bool,
     /// Raw file descriptor for the socket (used for setting socket options like keep-alive)
     pub(crate) socket_fd: RawFd,
     /// Whether the client supports UTF-8 (for fancy characters in output)
@@ -331,12 +330,6 @@ fn describe_compile_error(compile_error: CompileError) -> String {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct PendingTask {
-    task_id: usize,
-    start_time: Instant,
-}
-
 pub enum ReadEvent {
     Command(String),
     InputReply(Var),
@@ -345,7 +338,6 @@ pub enum ReadEvent {
     PendingEvent,
 }
 
-const TASK_TIMEOUT: Duration = Duration::from_secs(10);
 /// Shown when a request gets no answer. A retry could run it twice, so it says what we know.
 const SERVER_BUSY_MESSAGE: &str = "The server is busy. Your command may not have run.";
 /// How long a client may refuse output before its session is ended.
@@ -1121,27 +1113,14 @@ impl TelnetConnection {
         let mut program_input = Vec::new();
         let mut textarea_input = Vec::new();
         loop {
-            // We should not send the next line until we've received a narrative event for the
-            // previous.
+            // A line goes to a task that is asking for input. Otherwise it waits until the task
+            // this connection last fed has stopped running: that task may ask for the line, and
+            // if it does not, the line is a command. Telnet negotiation waits with it.
+            let reading_for_task =
+                !expecting_input.is_empty() || matches!(line_mode, LineMode::CollectingTextArea(_));
             let input_future = async {
-                if let Some(pt) = &self.pending_task
-                    && expecting_input.is_empty()
-                    && !self.collecting_input
-                    && pt.start_time.elapsed() > TASK_TIMEOUT
-                {
-                    error!(
-                        "Task {} stuck without response for more than {TASK_TIMEOUT:?}",
-                        pt.task_id
-                    );
-                    self.pending_task = None;
-                } else if let Some(pt) = &self.pending_task
-                    && expecting_input.is_empty()
-                    && !self.collecting_input
-                {
-                    // Yield this branch so event reception and the I/O driver can progress.
-                    let remaining = TASK_TIMEOUT.saturating_sub(pt.start_time.elapsed());
-                    tokio::time::sleep(remaining).await;
-                    return ReadEvent::PendingEvent;
+                if self.fed_task.is_some() && !reading_for_task {
+                    return std::future::pending().await;
                 }
 
                 let Some(Ok(item)) = self.read.next().await else {
@@ -1182,14 +1161,10 @@ impl TelnetConnection {
                                 buffer.push(line);
                             } else {
                                 line_mode = self.handle_command(&mut program_input, &mut textarea_input, &mut expecting_input, line_mode, line).await?;
-                                // Update collecting_input flag after command processing
-                                self.collecting_input = !expecting_input.is_empty() || matches!(line_mode, LineMode::CollectingTextArea(_));
                             }
                         }
                         ReadEvent::InputReply(input_data) =>{
                             self.process_requested_input_line(input_data, &mut expecting_input).await?;
-                            // Update collecting_input flag after processing input
-                            self.collecting_input = !expecting_input.is_empty() || matches!(line_mode, LineMode::CollectingTextArea(_));
                         }
                         ReadEvent::Telnet(event) => {
                             self.handle_telnet_event(event).await?;
@@ -1214,8 +1189,6 @@ impl TelnetConnection {
                     if let Some(new_mode) = self.pending_line_mode.take() {
                         line_mode = new_mode;
                     }
-                    // Update collecting_input flag based on state
-                    self.collecting_input = !expecting_input.is_empty() || matches!(line_mode, LineMode::CollectingTextArea(_));
                 }
             }
         }
@@ -1347,20 +1320,10 @@ impl TelnetConnection {
                     }
                 };
 
-                match reply {
-                    ClientReply::TaskSubmitted { task_id } => {
-                        self.pending_task = Some(PendingTask {
-                            task_id: task_id as usize,
-                            start_time: Instant::now(),
-                        });
-                    }
-                    ClientReply::InputThanks => {
-                        // Input was accepted
-                    }
-                    _ => {
-                        bail!("Unexpected RPC reply for text_area input");
-                    }
-                }
+                let ClientReply::InputThanks = reply else {
+                    bail!("Unexpected RPC reply for text_area input");
+                };
+                self.fed_task = Some(FedTask::Input(*request_id));
 
                 // Remove from expecting_input queue
                 expecting_input.retain(|(id, _)| id != request_id);
@@ -1589,7 +1552,7 @@ impl TelnetConnection {
                 }
             }
             ClientEvent::Disconnect => {
-                self.pending_task = None;
+                self.fed_task = None;
                 self.send_line("** Disconnected **").await?;
                 self.flush().await?;
                 self.write
@@ -1598,14 +1561,14 @@ impl TelnetConnection {
                     .with_context(|| "Unable to close connection")?;
                 Ok(None)
             }
-            ClientEvent::TaskOutcome { task_id, outcome } => {
-                let ti = task_id as usize;
-                if let Some(pending_event) = self.pending_task.take()
-                    && pending_event.task_id != ti
-                {
-                    error!(
-                        "Inbound task response {ti} does not belong to the event we submitted and are expecting {pending_event:?}"
-                    );
+            ClientEvent::TaskOutcome {
+                task_id,
+                outcome,
+                input_request_id,
+            } => {
+                // An answer to a later read() of the same task has its own outcome coming.
+                if self.fed_task == Some(FedTask::reported_by(task_id, input_request_id)) {
+                    self.fed_task = None;
                 }
                 // A suspended task's output continues later, so its suffix waits too.
                 let ended = outcome.ending != TaskEnding::Suspended;
@@ -1685,7 +1648,8 @@ impl TelnetConnection {
         // Send output prefix before executing command
         self.send_output_prefix().await?;
 
-        let reply = if line.starts_with(OUT_OF_BAND_PREFIX) && !self.disable_oob {
+        let out_of_band = line.starts_with(OUT_OF_BAND_PREFIX) && !self.disable_oob;
+        let reply = if out_of_band {
             let argstr = v_str(&line);
             let words = parse_into_words(&line);
             let args = Var::from(List::from_iter(words.into_iter().map(v_string)));
@@ -1734,19 +1698,12 @@ impl TelnetConnection {
             }
         };
 
-        match reply {
-            ClientReply::TaskSubmitted { task_id } => {
-                self.pending_task = Some(PendingTask {
-                    task_id: task_id as usize,
-                    start_time: Instant::now(),
-                });
-            }
-            ClientReply::InputThanks => {
-                bail!("Received input thanks unprovoked, out of order")
-            }
-            _ => {
-                bail!("Unexpected RPC reply type");
-            }
+        let ClientReply::TaskSubmitted { task_id } = reply else {
+            bail!("Unexpected RPC reply to a command");
+        };
+        // Out-of-band commands are outside the line sequence, so no line waits for them.
+        if !out_of_band {
+            self.fed_task = Some(FedTask::Command(task_id));
         }
         Ok(())
     }
@@ -1824,16 +1781,10 @@ impl TelnetConnection {
         match reply {
             ClientReply::InputThanks => {
                 expecting_input.pop_front();
-            }
-            ClientReply::TaskSubmitted { task_id } => {
-                self.pending_task = Some(PendingTask {
-                    task_id: task_id as usize,
-                    start_time: Instant::now(),
-                });
-                bail!("Got TaskSubmitted when expecting input-thanks")
+                self.fed_task = Some(FedTask::Input(input_request_id));
             }
             _ => {
-                bail!("Unexpected RPC reply type");
+                bail!("Unexpected RPC reply to an input reply");
             }
         }
         Ok(())

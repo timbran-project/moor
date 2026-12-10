@@ -387,7 +387,9 @@ async fn dispatcher_loop(
         match event_msg.event {
             ClientEvent::EventsAvailable => break,
             // ----- Task-correlated events → resolve waiters -----
-            ClientEvent::TaskOutcome { task_id, outcome } => {
+            ClientEvent::TaskOutcome {
+                task_id, outcome, ..
+            } => {
                 let sender = waiters.lock().unwrap().remove(&task_id);
                 if let Some(sender) = sender {
                     let _ = sender.send(outcome);
@@ -505,6 +507,7 @@ mod tests {
             ClientEvent::TaskOutcome {
                 task_id,
                 outcome: TaskOutcome::completed(v_int(42)),
+                input_request_id: None,
             },
         )
         .await;
@@ -537,6 +540,7 @@ mod tests {
             ClientEvent::TaskOutcome {
                 task_id,
                 outcome: aborted.clone(),
+                input_request_id: None,
             },
         )
         .await;
@@ -569,6 +573,7 @@ mod tests {
             ClientEvent::TaskOutcome {
                 task_id: task_id_unmatched,
                 outcome: TaskOutcome::completed(v_int(0)),
+                input_request_id: None,
             },
         )
         .await;
@@ -584,6 +589,7 @@ mod tests {
             ClientEvent::TaskOutcome {
                 task_id: task_id_registered,
                 outcome: TaskOutcome::completed(v_int(7)),
+                input_request_id: None,
             },
         )
         .await;

@@ -296,14 +296,16 @@ impl Scheduler {
             }
         };
 
-        if !matches!(wake_condition, WakeCondition::Immediate(_))
-            && let Some(sender) = lc
+        if !matches!(wake_condition, WakeCondition::Immediate(_)) {
+            if let Some(sender) = lc
                 .task_q
                 .active
                 .get(&task_id)
                 .and_then(|tc| tc.result_sender.as_ref())
-        {
-            let _ = sender.send((task_id, TaskOutcome::suspended()));
+            {
+                let _ = sender.send((task_id, TaskOutcome::suspended()));
+            }
+            lc.task_q.task_stopped(task_id, &TaskOutcome::suspended());
         }
 
         let needs_timer_wake = matches!(
@@ -394,6 +396,8 @@ impl Scheduler {
             active.result_sender,
             active.registration,
         );
+        // The session has the input request by now, so it reaches the client first.
+        lc.task_q.task_stopped(task_id, &TaskOutcome::suspended());
     }
 }
 

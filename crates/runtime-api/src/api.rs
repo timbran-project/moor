@@ -298,6 +298,26 @@ pub struct EventStreamState {
     pub payloads: Vec<Arc<[u8]>>,
 }
 
+/// What a connection gave to a task: a command, or an answer to its `read()`. A host holds the
+/// connection's next line until a [`ClientEvent::TaskOutcome`] reports on the same thing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FedTask {
+    /// The task that a command started.
+    Command(u64),
+    /// The input request that was answered.
+    Input(Uuid),
+}
+
+impl FedTask {
+    /// What a [`ClientEvent::TaskOutcome`] with these fields reports on.
+    pub fn reported_by(task_id: u64, input_request_id: Option<Uuid>) -> Self {
+        match input_request_id {
+            Some(request_id) => Self::Input(request_id),
+            None => Self::Command(task_id),
+        }
+    }
+}
+
 /// Events the daemon publishes to one client session.
 #[derive(Debug, Clone)]
 pub enum ClientEvent {
@@ -316,10 +336,16 @@ pub enum ClientEvent {
         message: String,
     },
     Disconnect,
-    /// A task the client submitted ended or suspended.
+    /// A task stopped running: it ended, suspended, or is waiting for input. Sent to the
+    /// connection that started the task, each time it stops, and to a connection that answered
+    /// the task's `read()`, the next time it stops. A request for input the task made comes
+    /// first, so a line held for the task can go to that request.
     TaskOutcome {
         task_id: u64,
         outcome: TaskOutcome,
+        /// The input request the task was last given an answer to, when it has not stopped
+        /// since.
+        input_request_id: Option<Uuid>,
     },
     PlayerSwitched {
         new_player: Obj,
