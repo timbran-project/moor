@@ -34,25 +34,35 @@ afterEach(() => {
     vi.useRealTimers();
 });
 
-function suspendedOutcomeEvent(b: Builder): number {
+// The prompt that every RequestInputEvent in these tests opens.
+const prompt = "22222222-2222-2222-2222-222222222222";
+
+function promptUuid(b: Builder): number {
+    return Uuid.createUuid(b, Uuid.createDataVector(b, new Uint8Array(16).fill(0x22)));
+}
+
+/** The task suspended. `answered` says it was running on a reply to the prompt. */
+function suspendedOutcomeEvent(b: Builder, answered: boolean): number {
     const ending = TaskSuspended.createTaskSuspended(b);
     const outcome = TaskOutcome.createTaskOutcome(b, Kept.Yes, TaskEnding.TaskSuspended, ending);
+    const inputRequestId = answered ? promptUuid(b) : 0;
     TaskOutcomeEvent.startTaskOutcomeEvent(b);
     TaskOutcomeEvent.addTaskId(b, 7n);
     TaskOutcomeEvent.addOutcome(b, outcome);
+    if (answered) TaskOutcomeEvent.addInputRequestId(b, inputRequestId);
     return TaskOutcomeEvent.endTaskOutcomeEvent(b);
 }
 
-function eventBytes(sequence: bigint, kind = ClientEventUnion.DisconnectEvent): Uint8Array<ArrayBuffer> {
+function eventBytes(
+    sequence: bigint,
+    kind = ClientEventUnion.DisconnectEvent,
+    answered = false,
+): Uint8Array<ArrayBuffer> {
     const b = new Builder();
     const event = kind === ClientEventUnion.RequestInputEvent
-        ? RequestInputEvent.createRequestInputEvent(
-            b,
-            Uuid.createUuid(b, Uuid.createDataVector(b, new Uint8Array(16).fill(0x22))),
-            0,
-        )
+        ? RequestInputEvent.createRequestInputEvent(b, promptUuid(b), 0)
         : kind === ClientEventUnion.TaskOutcomeEvent
-        ? suspendedOutcomeEvent(b)
+        ? suspendedOutcomeEvent(b, answered)
         : DisconnectEvent.createDisconnectEvent(b);
     ClientEvent.startClientEvent(b);
     ClientEvent.addSequence(b, sequence);
@@ -108,8 +118,8 @@ function fixture(resume: SseResumeState = { sequence: 0n, inputRequests: [], pen
         fetcher,
     );
     const frame = (text: string) => controller.enqueue(new TextEncoder().encode(text));
-    const deliver = (sequence: bigint, kind = ClientEventUnion.DisconnectEvent) => {
-        const data = btoa(String.fromCharCode(...eventBytes(sequence, kind)));
+    const deliver = (sequence: bigint, kind = ClientEventUnion.DisconnectEvent, answered = false) => {
+        const data = btoa(String.fromCharCode(...eventBytes(sequence, kind, answered)));
         frame(`id: ${streamId}:${sequence}\nevent: delivery\ndata: ${data}\n\n`);
     };
     cleanups.push(() => {
@@ -138,8 +148,9 @@ it("parses split UTF-8 frames, CRLF, comments, and multiple data lines", async (
 
 it("sends structured actions with their context instead of using them as prompt replies", async () => {
     const f = fixture();
+    f.transport.onmessage = vi.fn();
     await vi.waitFor(() => expect(f.transport.readyState).toBe(1));
-    f.resume.inputRequests.push("prompt");
+    f.resume.inputRequests.push(prompt);
     const action = {
         kind: "command",
         command: "go east",
@@ -147,15 +158,44 @@ it("sends structured actions with their context instead of using them as prompt 
     };
     f.transport.send(encodeAction(action));
     expect(f.requests).not.toContain("/v1/session/command");
-    expect(f.resume.inputRequests).toEqual(["prompt"]);
+    expect(f.resume.inputRequests).toEqual([prompt]);
     f.transport.send("the prompt answer");
+    await vi.waitFor(() => expect(f.requests).toContain(`/v1/session/input/${prompt}`));
+    // The action is a command, so it waits for the task that took the answer to stop.
+    expect(f.requests).not.toContain("/v1/session/command");
+    f.deliver(1n, ClientEventUnion.TaskOutcomeEvent, true);
     await vi.waitFor(() => expect(f.requests).toContain("/v1/session/command"));
     const request = f.fetcher.mock.calls.find(([path]) => path === "/v1/session/command")![1]!;
     expect(request.headers).toMatchObject({ "Content-Type": "application/json", "X-Moor-Client-Token": "token" });
     expect(JSON.parse(new TextDecoder().decode(request.body as Uint8Array))).toEqual(action);
-    const reply = f.fetcher.mock.calls.find(([path]) => path === "/v1/session/input/prompt")![1]!;
+    const reply = f.fetcher.mock.calls.find(([path]) => path === `/v1/session/input/${prompt}`)![1]!;
     expect(reply.body).toBe("the prompt answer");
     expect(f.resume.inputRequests).toEqual([]);
+});
+
+it("holds a line sent after a prompt reply until the task stops again", async () => {
+    const f = fixture();
+    f.transport.onmessage = vi.fn();
+    const commands = () => f.requests.filter(path => path === "/v1/session/command");
+    await vi.waitFor(() => expect(f.transport.readyState).toBe(1));
+    f.transport.send("edit");
+    await vi.waitFor(() => expect(commands()).toHaveLength(1));
+
+    // The task asks for a line. The daemon reports that it stopped to ask.
+    f.deliver(1n, ClientEventUnion.RequestInputEvent);
+    f.deliver(2n, ClientEventUnion.TaskOutcomeEvent);
+    await vi.waitFor(() => expect(f.resume.sequence).toBe(2n));
+    f.transport.send("a line");
+    f.transport.send("east");
+    await vi.waitFor(() => expect(f.requests).toContain(`/v1/session/input/${prompt}`));
+
+    // An outcome that names no reply is not the outcome of this one.
+    f.deliver(3n, ClientEventUnion.TaskOutcomeEvent);
+    await vi.waitFor(() => expect(f.resume.sequence).toBe(3n));
+    expect(commands()).toHaveLength(1);
+
+    f.deliver(4n, ClientEventUnion.TaskOutcomeEvent, true);
+    await vi.waitFor(() => expect(commands()).toHaveLength(2));
 });
 
 it("delivers the exact FlatBuffer without a payload GET and ACKs only after processing", async () => {

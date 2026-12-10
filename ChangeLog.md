@@ -17,6 +17,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `age_encrypt()` and `age_decrypt()` now reject a key whose prefix is in the wrong case: an `age1`
   public key written in capital letters, or an `AGE-SECRET-KEY-1` private key written in lower case.
   Such a key counts as an invalid key. Keys from `age_generate_keypair()` are not affected.
+- A line sent while a task is between one `read()` and the next no longer runs as a command. The
+  telnet and web hosts used to stop holding lines 10 seconds after a command started, or as soon as
+  any earlier task of the connection ended, so a verb that reads many lines could lose some to the
+  command parser. The hosts now hold lines until the task that was given a command or a `read()`
+  answer stops running. This also covers a background task that reads. A line no longer waits for an
+  out-of-band command on telnet (#677).
+- Task outcome events now reach a client in order with the task's output and input requests. A
+  client is also sent a "suspended" outcome when its task waits in `read()`, and the next outcome of
+  a task whose `read()` it answered, which names the answered request. The web SDK's event stream
+  client uses this to hold lines the same way the hosts do. Upgrade the hosts and the web client
+  together with the daemon.
 - `recycle()`, `delete_property()` and `chparent()` now remove the stored data they used to leave
   behind: a recycled object's verb code and its own values for inherited properties, a deleted
   property's values and permissions on every object that had it, and what a reparented object and
