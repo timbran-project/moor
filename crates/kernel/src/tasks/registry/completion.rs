@@ -63,6 +63,7 @@ impl TaskQ {
     ) {
         let task_id = registration.task_id();
         drop(registration);
+        self.task_stopped(task_id, &result);
         self.settled_results.push((task_id, result.clone()));
         let Some(result_sender) = result_sender else {
             warn!(

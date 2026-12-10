@@ -124,9 +124,37 @@ impl Scheduler {
             command: command.to_string(),
         };
 
-        self.submit_task(
-            &mut lc, task_id, &player, &player, task_start, None, session,
-        )
+        self.submit_reported_task(&mut lc, task_id, &player, &player, task_start, session)
+    }
+
+    /// Submit a task that a connection started with a command or a verb call. The task's
+    /// session is told each time the task stops running.
+    fn submit_reported_task(
+        &self,
+        lc: &mut TaskLifecycle,
+        task_id: TaskId,
+        player: &Obj,
+        authority_principal: &Obj,
+        task_start: TaskStart,
+        session: Arc<dyn Session>,
+    ) -> Result<TaskHandle, SchedulerError> {
+        // Recorded before the task can run, so its first stop is not missed.
+        lc.task_q.report_stops(task_id, session.clone());
+        let submitted = self.submit_task(
+            lc,
+            task_id,
+            player,
+            authority_principal,
+            task_start,
+            None,
+            session,
+        );
+        if submitted.is_err() {
+            // A task that failed to start has ended and told its session. One that was refused
+            // never existed, and its caller has the error.
+            lc.task_q.reported_tasks.remove(&task_id);
+        }
+        submitted
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -178,13 +206,12 @@ impl Scheduler {
             argstr,
         };
 
-        self.submit_task(
+        self.submit_reported_task(
             &mut lc,
             task_id,
             &player,
             &authority_principal,
             task_start,
-            None,
             session,
         )
     }
