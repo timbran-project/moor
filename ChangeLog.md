@@ -77,6 +77,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A line sent while a task is between one `read()` and the next no longer runs as a command. The
+  telnet and web hosts used to stop holding lines 10 seconds after a command started, or as soon as
+  any earlier task of the connection ended, so a verb that reads many lines could lose some to the
+  command parser. The hosts now hold lines until the task that was given a command or a `read()`
+  answer stops running. This also covers a background task that reads. A line no longer waits for an
+  out-of-band command on telnet (#677).
+- Task outcome events now reach a client in order with the task's output and input requests. A
+  client is also sent a "suspended" outcome when its task waits in `read()`, and the next outcome of
+  a task whose `read()` it answered, which names the answered request. The web SDK's event stream
+  client uses this to hold lines the same way the hosts do. Upgrade the hosts and the web client
+  together with the daemon.
 - Checkpoint exports now read directly from the published in-memory world state instead of holding a
   Fjall storage snapshot. Long exports no longer pin old Fjall journals and data files or inflate
   disk usage while writes continue (#672).

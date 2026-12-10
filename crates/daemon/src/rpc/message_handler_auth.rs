@@ -221,7 +221,7 @@ mod tests {
             Arc::new(RwLock::new(Default::default())),
             sender.clone(),
             Arc::new(MockEventLog::new()),
-            TaskMonitor::new(sender),
+            TaskMonitor::new(),
             crate::rpc::DeferredCalls::new(1, 1, 1),
             Arc::new(MockTransport::new()),
         )
