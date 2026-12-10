@@ -89,7 +89,7 @@ impl RpcServer {
         let (mailbox_sender, mailbox_receive) = flume::unbounded();
 
         // Create the task monitor with mailbox sender
-        let task_monitor = TaskMonitor::new(mailbox_sender.clone());
+        let task_monitor = TaskMonitor::new();
         let deferred_calls = DeferredCalls::new(
             config.runtime.max_captured_calls(),
             config.runtime.max_pending_logins(),

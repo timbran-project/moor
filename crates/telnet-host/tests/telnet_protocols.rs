@@ -1569,3 +1569,40 @@ fn msdp_round_trip() {
         )]
     );
 }
+
+// 16. Lines sent ahead of read().
+
+#[test]
+#[serial(telnet_protocols)]
+fn lines_sent_with_a_command_reach_its_reads() {
+    let f = fixture();
+    let mut c = Client::connect(f.passive);
+    c.login();
+    c.send(
+        b"; lines = {}; while ((l = read()) != \".\") lines = {@lines, l}; endwhile \
+          notify(player, \"got \" + toliteral(lines));\r\nhello\r\nworld\r\n.\r\n",
+    );
+    c.expect_text_contains(b"got {\"hello\", \"world\"}\r\n");
+}
+
+#[test]
+#[serial(telnet_protocols)]
+fn lines_sent_together_reach_the_reads_of_a_background_task() {
+    let f = fixture();
+    let mut c = Client::connect(f.passive);
+    c.login();
+    // The delay lets the command's reply arrive before the task's output.
+    let before_reply = c.run(
+        "fork (1) notify(player, \"ready\"); a = read(player); b = read(player); \
+         notify(player, \"got \" + a + b); endfork",
+    );
+    if !contains(&text_of(&before_reply), b"ready\r\n") {
+        c.expect_text_contains(b"ready\r\n");
+    }
+    // The task's request for input follows its output.
+    c.assert_no_bytes_for(QUIET);
+    // The command that forked the task has ended. The second line still waits for the task to
+    // ask for it, and is not run as a command.
+    c.send(b"one\r\ntwo\r\n");
+    c.expect_text_contains(b"got onetwo\r\n");
+}

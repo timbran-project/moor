@@ -73,6 +73,11 @@ impl Scheduler {
             return Err(InputRequestNotFound(input_request_id.as_u128()));
         };
 
+        // Recorded before the task can run, so its next stop is not missed. If the task cannot
+        // be woken it ends, and its session is told of that too.
+        lc.task_q
+            .input_answered(sr.task.task_id, sr.session.clone(), input_request_id);
+
         // Wake and bake.
         lc.wake_suspended_task(
             sr,
