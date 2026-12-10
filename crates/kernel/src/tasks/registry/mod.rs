@@ -24,16 +24,17 @@ use ahash::AHasher;
 use fast_telemetry::{ExportMetrics, Gauge, LabelEnum, LabeledGauge, MetricVisitor};
 use moor_common::{
     model::TaskPermissions,
-    tasks::{TaskId, TaskOutcome},
+    tasks::{Session, TaskEnding, TaskId, TaskOutcome},
     util::Timestamp,
 };
 use moor_var::{E_INVARG, E_PERM, ErrorCode, Obj, Var};
 use std::{
     collections::{HashMap, VecDeque},
     hash::BuildHasherDefault,
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
 };
 use tracing::error;
+use uuid::Uuid;
 
 mod active;
 mod cancellation;
@@ -89,9 +90,65 @@ pub struct TaskQ {
     /// settle native-schedule firings against. Every terminal path funnels
     /// through `send_task_result_direct`, so recording there catches them all.
     pub(crate) settled_results: Vec<(TaskId, TaskOutcome)>,
+    /// Tasks whose stops a connection is told of. Keyed by task id, shared across active and
+    /// suspended.
+    pub(crate) reported_tasks: HashMap<TaskId, ReportedTask, BuildHasherDefault<AHasher>>,
+}
+
+/// A task whose stops are reported to a connection.
+pub(crate) struct ReportedTask {
+    session: Arc<dyn Session>,
+    /// The connection started the task, and hears of every stop until the task ends. Otherwise
+    /// it answered the task's `read()`, and hears of the next stop only.
+    started: bool,
+    /// The input request the task was last given an answer to, when it has not stopped since.
+    answered_input: Option<Uuid>,
 }
 
 impl TaskQ {
+    /// A connection started `task_id` with a command or a verb call.
+    pub(crate) fn report_stops(&mut self, task_id: TaskId, session: Arc<dyn Session>) {
+        self.reported_tasks.insert(
+            task_id,
+            ReportedTask {
+                session,
+                started: true,
+                answered_input: None,
+            },
+        );
+    }
+
+    /// A connection answered the input request of `task_id`, which is about to run again.
+    pub(crate) fn input_answered(
+        &mut self,
+        task_id: TaskId,
+        session: Arc<dyn Session>,
+        input_request_id: Uuid,
+    ) {
+        self.reported_tasks
+            .entry(task_id)
+            .or_insert(ReportedTask {
+                session,
+                started: false,
+                answered_input: None,
+            })
+            .answered_input = Some(input_request_id);
+    }
+
+    /// The task ended, suspended, or asked for input. Tell the connection that is waiting to
+    /// hear of it, if there is one.
+    pub(crate) fn task_stopped(&mut self, task_id: TaskId, outcome: &TaskOutcome) {
+        let Some(reported) = self.reported_tasks.get_mut(&task_id) else {
+            return;
+        };
+        reported
+            .session
+            .task_stopped(task_id, outcome, reported.answered_input.take());
+        if !reported.started || outcome.ending != TaskEnding::Suspended {
+            self.reported_tasks.remove(&task_id);
+        }
+    }
+
     /// Count the active and suspended tasks for export. This walks the suspended tasks, so the
     /// timer loop calls it about once a second rather than every tick.
     pub(crate) fn record_population(&self) {
@@ -118,6 +175,7 @@ impl TaskQ {
             task_message_queues: HashMap::default(),
             live_tasks,
             settled_results: Vec::new(),
+            reported_tasks: Default::default(),
         }
     }
 

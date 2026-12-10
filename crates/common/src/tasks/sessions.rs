@@ -19,7 +19,7 @@ use std::{
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::tasks::NarrativeEvent;
+use crate::tasks::{NarrativeEvent, TaskId, TaskOutcome};
 use moor_var::{Error, Obj, SYSTEM_OBJECT, Symbol, Var};
 
 /// Detailed information about a connection
@@ -135,6 +135,23 @@ pub trait Session: Send + Sync {
         input_request_id: Uuid,
         metadata: Option<Vec<(Symbol, Var)>>,
     ) -> Result<(), SessionError>;
+
+    /// Tell the connection that a task stopped running. `outcome` is how the task ended, or
+    /// that it suspended; a task waiting for input is suspended. The connection that started
+    /// a task hears each time it stops. A connection that answered a task's `read()` hears the
+    /// next time it stops. `answered_input` is the input request the task was last given an
+    /// answer to, when it has not stopped since. A request for input made by the task is sent
+    /// before this.
+    ///
+    /// The scheduler calls this while it holds its lock, so it must not block or call the
+    /// scheduler.
+    fn task_stopped(
+        &self,
+        _task_id: TaskId,
+        _outcome: &TaskOutcome,
+        _answered_input: Option<Uuid>,
+    ) {
+    }
 
     /// Spool output to the given player's connection.
     /// The actual output will not be sent until the task commits, and will be thrown out on
@@ -456,10 +473,15 @@ struct Inner {
 /// An input request captured by [`MockClientSession`].
 pub type MockInputRequest = (Obj, Uuid, Option<Vec<(Symbol, Var)>>);
 
+/// A task stop reported to [`MockClientSession`]: the task, its outcome, the input request that
+/// was answered, and how many input requests the session had received by then.
+pub type MockTaskStop = (TaskId, TaskOutcome, Option<Uuid>, usize);
+
 pub struct MockClientSession {
     inner: RwLock<Inner>,
     system: Arc<RwLock<Vec<String>>>,
     input_requests: Arc<RwLock<Vec<MockInputRequest>>>,
+    task_stops: Arc<RwLock<Vec<MockTaskStop>>>,
 }
 impl MockClientSession {
     pub fn new() -> Self {
@@ -471,6 +493,7 @@ impl MockClientSession {
             }),
             system: Arc::new(Default::default()),
             input_requests: Arc::new(Default::default()),
+            task_stops: Arc::new(Default::default()),
         }
     }
     pub fn received(&self) -> Vec<NarrativeEvent> {
@@ -486,6 +509,9 @@ impl MockClientSession {
     }
     pub fn input_requests(&self) -> Vec<MockInputRequest> {
         self.input_requests.read().unwrap().clone()
+    }
+    pub fn task_stops(&self) -> Vec<MockTaskStop> {
+        self.task_stops.read().unwrap().clone()
     }
     /// Make every later commit fail, as a session whose client has gone away does.
     pub fn fail_commits(&self) {
@@ -526,6 +552,7 @@ impl Session for MockClientSession {
             }),
             system: self.system.clone(),
             input_requests: self.input_requests.clone(),
+            task_stops: self.task_stops.clone(),
         }))
     }
 
@@ -544,6 +571,16 @@ impl Session for MockClientSession {
             .unwrap()
             .push((player, input_request_id, metadata));
         Ok(())
+    }
+
+    fn task_stopped(&self, task_id: TaskId, outcome: &TaskOutcome, answered_input: Option<Uuid>) {
+        let input_requests_seen = self.input_requests.read().unwrap().len();
+        self.task_stops.write().unwrap().push((
+            task_id,
+            outcome.clone(),
+            answered_input,
+            input_requests_seen,
+        ));
     }
 
     fn send_event(&self, _player: Obj, msg: Box<NarrativeEvent>) -> Result<(), SessionError> {

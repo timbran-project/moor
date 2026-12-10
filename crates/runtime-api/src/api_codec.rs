@@ -233,12 +233,17 @@ pub fn encode_client_event(
         ClientEvent::Disconnect => {
             moor_rpc::ClientEventUnion::DisconnectEvent(Box::new(moor_rpc::DisconnectEvent {}))
         }
-        ClientEvent::TaskOutcome { task_id, outcome } => {
+        ClientEvent::TaskOutcome {
+            task_id,
+            outcome,
+            input_request_id,
+        } => {
             let outcome = task_outcome_to_flatbuffer_struct(outcome)
                 .map_err(|e| RpcMessageError::InternalError(e.to_string()))?;
             moor_rpc::ClientEventUnion::TaskOutcomeEvent(Box::new(moor_rpc::TaskOutcomeEvent {
                 task_id: *task_id,
                 outcome: Box::new(outcome),
+                input_request_id: input_request_id.map(uuid_fb),
             }))
         }
         ClientEvent::PlayerSwitched {
@@ -412,7 +417,17 @@ pub fn decode_client_event_ref(
             let outcome = task_outcome_from_ref(outcome_ref).map_err(|e| {
                 RpcError::CouldNotDecode(format!("Failed to decode task outcome: {e}"))
             })?;
-            Ok(ClientEvent::TaskOutcome { task_id, outcome })
+            let input_request_id = task_outcome
+                .input_request_id()
+                .map_err(|e| RpcError::CouldNotDecode(format!("Invalid input request id: {e}")))?
+                .map(convert::uuid_from_ref)
+                .transpose()
+                .map_err(|e| RpcError::CouldNotDecode(format!("Invalid input request id: {e}")))?;
+            Ok(ClientEvent::TaskOutcome {
+                task_id,
+                outcome,
+                input_request_id,
+            })
         }
         moor_rpc::ClientEventUnionRef::PlayerSwitchedEvent(switch) => {
             let new_player = extract_obj(&switch, "new_player", |s| s.new_player())

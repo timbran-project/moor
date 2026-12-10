@@ -23,7 +23,7 @@ use std::{
 use async_trait::async_trait;
 use axum::extract::ws::Message;
 use futures_util::{Sink, Stream};
-use moor_common::util::TokenBucket;
+use moor_common::{tasks::TaskOutcome, util::TokenBucket};
 use moor_runtime_api::session_pong::{PongIdentity, PongTask};
 use moor_runtime_api::{
     AuthToken, ClientToken, RpcError,
@@ -38,7 +38,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use super::websocket::HEARTBEAT_RESPONSE;
-use super::{ClientSession, HEARTBEAT_TIMEOUT, MAX_DEFERRED_COMMANDS, TASK_TIMEOUT};
+use super::{ClientSession, HEARTBEAT_TIMEOUT, MAX_DEFERRED_COMMANDS};
 
 /// Records requests in order, and submits a new task for each command.
 struct Runtime {
@@ -61,6 +61,7 @@ impl RuntimeClient for Runtime {
                 *next += 1;
                 ClientReply::TaskSubmitted { task_id: *next }
             }
+            ClientRequest::RequestedInput { .. } => ClientReply::InputThanks,
             _ => ClientReply::ClientAttributeSet,
         };
         let _ = self.requests.send(request);
@@ -139,7 +140,7 @@ impl Harness {
             auth_token: AuthToken("auth".into()),
             daemon_client,
             handler_object: Obj::mk_id(0),
-            pending_task: None,
+            fed_task: None,
             close_code: None,
             is_logout: false,
             webrtc: None,
@@ -185,17 +186,39 @@ impl Harness {
         );
     }
 
-    fn complete(&mut self, task_id: u64) {
+    fn event(&mut self, event: ClientEvent) {
         self.sequence += 1;
         self.events
             .send(ClientEventMessage {
                 sequence: self.sequence,
-                event: ClientEvent::TaskOutcome {
-                    task_id,
-                    outcome: moor_common::tasks::TaskOutcome::completed(v_int(0)),
-                },
+                event,
             })
             .unwrap();
+    }
+
+    /// The task ends. `answered` is the input request it was last given an answer to, if it
+    /// has not stopped since.
+    fn complete(&mut self, task_id: u64, answered: Option<Uuid>) {
+        self.event(ClientEvent::TaskOutcome {
+            task_id,
+            outcome: TaskOutcome::completed(v_int(0)),
+            input_request_id: answered,
+        });
+    }
+
+    /// The task calls read(). The daemon reports that it stopped running after the request.
+    fn request_input(&mut self, task_id: u64, answered: Option<Uuid>) -> Uuid {
+        let request_id = Uuid::new_v4();
+        self.event(ClientEvent::RequestInput {
+            request_id,
+            metadata: vec![],
+        });
+        self.event(ClientEvent::TaskOutcome {
+            task_id,
+            outcome: TaskOutcome::suspended(),
+            input_request_id: answered,
+        });
+        request_id
     }
 
     /// The next binary message sent to the client, skipping control messages.
@@ -276,7 +299,7 @@ async fn client_data_is_not_held_behind_a_running_task() {
         "the next command ran before the task finished, or client data waited: {request:?}"
     );
 
-    harness.complete(1);
+    harness.complete(1, None);
     assert_eq!(command(&harness.next_request().await), Some("east"));
     harness.close().await;
 }
@@ -294,7 +317,7 @@ async fn a_slow_command_does_not_stop_heartbeats() {
     assert_eq!(command(&harness.next_request().await), Some("look"));
 
     // The session is still up, and still taking commands in order.
-    harness.complete(1);
+    harness.complete(1, None);
     harness.send(Message::Text("east".into()));
     assert_eq!(command(&harness.next_request().await), Some("east"));
     harness.close().await;
@@ -324,24 +347,70 @@ async fn a_second_command_waits_for_a_slow_first_one() {
     settle().await;
     harness.no_request();
 
-    harness.complete(1);
+    harness.complete(1, None);
     assert_eq!(command(&harness.next_request().await), Some("east"));
     harness.close().await;
 }
 
+fn answered_request(request: &ClientRequest) -> Option<Uuid> {
+    match request {
+        ClientRequest::RequestedInput { request_id, .. } => Some(*request_id),
+        _ => None,
+    }
+}
+
 #[tokio::test(start_paused = true)]
-async fn a_stuck_task_releases_waiting_commands() {
+async fn a_command_waits_while_a_task_reads_line_after_line() {
+    let mut harness = Harness::start();
+    harness.send(Message::Text("edit".into()));
+    assert_eq!(command(&harness.next_request().await), Some("edit"));
+
+    // The task has run for a long time when its first line is answered.
+    let first = harness.request_input(1, None);
+    settle().await;
+    harness.send(Message::Binary(vec![HEARTBEAT_RESPONSE].into()));
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    harness.send(Message::Text("hello".into()));
+    assert_eq!(answered_request(&harness.next_request().await), Some(first));
+
+    // A command sent before the task asks for its next line waits for the task.
+    harness.send(Message::Text("east".into()));
+    settle().await;
+    harness.no_request();
+    let second = harness.request_input(1, Some(first));
+    settle().await;
+    harness.no_request();
+
+    harness.send(Message::Text("world".into()));
+    assert_eq!(
+        answered_request(&harness.next_request().await),
+        Some(second)
+    );
+    settle().await;
+    harness.no_request();
+
+    // The task ends, which is the outcome of the second answer.
+    harness.complete(1, Some(second));
+    assert_eq!(command(&harness.next_request().await), Some("east"));
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn an_outcome_for_another_task_or_answer_does_not_release_a_command() {
     let mut harness = Harness::start();
     harness.send(Message::Text("look".into()));
     assert_eq!(command(&harness.next_request().await), Some("look"));
     harness.send(Message::Text("east".into()));
+
+    // An earlier task that went to the background ends, and the outcome of an old answer
+    // arrives.
+    harness.complete(7, None);
+    harness.complete(1, Some(Uuid::new_v4()));
     settle().await;
     harness.no_request();
 
-    // The paused clock advances to the deadline once the session is idle.
-    let started = tokio::time::Instant::now();
+    harness.complete(1, None);
     assert_eq!(command(&harness.next_request().await), Some("east"));
-    assert!(started.elapsed() >= TASK_TIMEOUT - Duration::from_millis(100));
     harness.close().await;
 }
 
@@ -358,7 +427,7 @@ async fn a_full_command_queue_stops_reading_the_socket() {
     harness.no_request();
 
     // The finished task lets one command run, which makes room to read the frame.
-    harness.complete(1);
+    harness.complete(1, None);
     assert_eq!(command(&harness.next_request().await), Some("wait 0"));
     assert!(matches!(
         harness.next_request().await,

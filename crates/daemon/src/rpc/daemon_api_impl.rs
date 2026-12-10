@@ -581,7 +581,10 @@ impl RuntimeApi for RpcMessageHandler {
                         args = ?args,
                         "Submitting connected invoke-verb request"
                     );
-                    let session = Arc::new(self.new_rpc_session(client_id, connection, player));
+                    let session = Arc::new(
+                        self.new_rpc_session(client_id, connection, player)
+                            .for_client_task(),
+                    );
                     let task_handle = match scheduler_client.submit_verb_task(
                         &player,
                         &object,
@@ -597,13 +600,9 @@ impl RuntimeApi for RpcMessageHandler {
                             return Err(RpcMessageError::InternalError(e.to_string()));
                         }
                     };
-                    let task_id = task_handle.task_id();
-                    if let Err(e) = self.task_monitor.add_task(task_id, client_id, task_handle) {
-                        error!(error = ?e, "Error adding task to monitor");
-                        return Err(RpcMessageError::InternalError(e.to_string()));
-                    }
+                    // The session tells the client each time the task stops.
                     Ok(ClientReply::TaskSubmitted {
-                        task_id: task_id as u64,
+                        task_id: task_handle.task_id() as u64,
                     })
                 }
                 InvocationMode::CaptureOutput { .. } => {
@@ -1306,7 +1305,10 @@ impl RpcMessageHandler {
                 "Connection not found".to_string(),
             ))?;
 
-        let session = Arc::new(self.new_rpc_session(client_id, connection, *player));
+        let session = Arc::new(
+            self.new_rpc_session(client_id, connection, *player)
+                .for_client_task(),
+        );
 
         if let Err(e) = self
             .connections
@@ -1325,15 +1327,9 @@ impl RpcMessageHandler {
             Err(e) => return Err(RpcMessageError::Rejected(e)),
         };
 
-        let task_id = parse_command_task_handle.task_id();
-        if let Err(e) = self
-            .task_monitor
-            .add_task(task_id, client_id, parse_command_task_handle)
-        {
-            error!(error = ?e, "Error adding task to monitor");
-        }
+        // The session tells the client each time the task stops.
         Ok(ClientReply::TaskSubmitted {
-            task_id: task_id as u64,
+            task_id: parse_command_task_handle.task_id() as u64,
         })
     }
 

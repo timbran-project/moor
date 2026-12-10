@@ -24,7 +24,7 @@ use futures_util::{Sink, Stream, StreamExt};
 use moor_runtime_api::{
     AuthToken, ClientToken, RpcError,
     api::{
-        ClientEvent, ClientEventSubscription, ClientReply, ClientRequest, InvocationMode,
+        ClientEvent, ClientEventSubscription, ClientReply, ClientRequest, FedTask, InvocationMode,
         RuntimeClient,
     },
     api_codec::encode_client_event_bytes,
@@ -62,9 +62,6 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
 const HEARTBEAT_REQUEST: u8 = 0x02;
 
-/// How long a command waits for the previous task's completion before running anyway.
-const TASK_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// Commands held while a task runs or a prompt is open. When either bound is reached,
 /// the session stops reading the WebSocket until commands drain.
 const MAX_DEFERRED_COMMANDS: usize = 64;
@@ -93,7 +90,8 @@ pub struct ClientSession {
     pub(crate) auth_token: AuthToken,
     pub(crate) daemon_client: Arc<dyn RuntimeClient>,
     pub(crate) handler_object: Obj,
-    pub(crate) pending_task: Option<PendingTask>,
+    /// What this connection last gave to a task that is still running. Commands wait for it.
+    pub(crate) fed_task: Option<FedTask>,
     pub(crate) close_code: Option<u16>,
     pub(crate) is_logout: bool,
     /// The host's WebRTC service, when enabled.
@@ -107,12 +105,6 @@ pub struct ClientSession {
     /// Whether JSON booleans from the client become BOOL values, as the server's
     /// use_boolean_returns says, rather than 1 and 0.
     pub(crate) use_boolean_returns: bool,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct PendingTask {
-    pub(crate) task_id: usize,
-    pub(crate) start_time: tokio::time::Instant,
 }
 
 impl ClientSession {
@@ -198,7 +190,7 @@ impl ClientSession {
         let mut channel_open: Option<watch::Receiver<bool>> = None;
         loop {
             if expecting_input.is_empty()
-                && self.pending_task.is_none()
+                && self.fed_task.is_none()
                 && submission.is_none()
                 && let Some(action) = deferred_actions.pop_front()
             {
@@ -217,11 +209,6 @@ impl ClientSession {
                 break;
             }
 
-            let task_deadline = self
-                .pending_task
-                .as_ref()
-                .filter(|_| expecting_input.is_empty())
-                .map(|task| task.start_time + TASK_TIMEOUT);
             let can_defer = deferred_actions.len() + held_client_data.len() < MAX_DEFERRED_COMMANDS
                 && deferred_bytes < MAX_DEFERRED_BYTES;
 
@@ -235,7 +222,7 @@ impl ClientSession {
                             // Keep commands behind the running task, and separate from read()
                             // replies, including prompt races.
                             if expecting_input.is_empty()
-                                && self.pending_task.is_none()
+                                && self.fed_task.is_none()
                                 && submission.is_none()
                             {
                                 submission = self.submit_command_line(line);
@@ -290,19 +277,6 @@ impl ClientSession {
                         self.submit_client_data(WireFormat::of_frame_body(&body), &body).await;
                     }
                 }
-                _ = async {
-                    match task_deadline {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    if let Some(task) = self.pending_task.take() {
-                        error!(
-                            "Task {} stuck without response for more than {TASK_TIMEOUT:?}",
-                            task.task_id
-                        );
-                    }
-                }
                 _ = heartbeat_interval.tick() => {
                     // Send application-level heartbeat request
                     // Client must respond with HEARTBEAT_RESPONSE to prove JS is processing
@@ -353,9 +327,12 @@ impl ClientSession {
                         ClientEvent::RequestInput { request_id, .. } => {
                             expecting_input.push_back(*request_id);
                         }
-                        ClientEvent::TaskOutcome { .. } => {
-                            // Clear the pending task so we can process the next command
-                            self.pending_task = None;
+                        ClientEvent::TaskOutcome { task_id, input_request_id, .. } => {
+                            // An answer to a later read() of the same task has its own outcome
+                            // coming.
+                            if self.fed_task == Some(FedTask::reported_by(*task_id, *input_request_id)) {
+                                self.fed_task = None;
+                            }
                         }
                         ClientEvent::PlayerSwitched {
                             new_player,
@@ -472,7 +449,7 @@ impl ClientSession {
 
         match reply {
             ClientReply::TaskSubmitted { task_id } => {
-                self.set_pending_task(task_id as usize);
+                self.fed_task = Some(FedTask::Command(task_id));
             }
             ClientReply::InputThanks => {
                 warn!("Received input thanks unprovoked, out of order")
@@ -492,7 +469,7 @@ impl ClientSession {
             return;
         };
 
-        let Some(input_request_id) = expecting_input.front() else {
+        let Some(&input_request_id) = expecting_input.front() else {
             warn!("Attempt to send reply to input request without an input request");
             return;
         };
@@ -504,7 +481,7 @@ impl ClientSession {
                 ClientRequest::RequestedInput {
                     client_token: self.client_token.clone(),
                     auth_token: self.auth_token.clone(),
-                    request_id: *input_request_id,
+                    request_id: input_request_id,
                     input: cmd,
                 },
             )
@@ -518,12 +495,9 @@ impl ClientSession {
         };
 
         match reply {
-            ClientReply::TaskSubmitted { task_id } => {
-                self.set_pending_task(task_id as usize);
-                warn!("Got TaskSubmitted when expecting input-thanks")
-            }
             ClientReply::InputThanks => {
                 expecting_input.pop_front();
+                self.fed_task = Some(FedTask::Input(input_request_id));
             }
             _ => {
                 error!("Unexpected daemon to client reply");
@@ -669,14 +643,6 @@ impl ClientSession {
             }
         }
         outbox.send_latest(key, bytes)
-    }
-
-    fn set_pending_task(&mut self, task_id: usize) -> bool {
-        self.pending_task = Some(PendingTask {
-            task_id,
-            start_time: tokio::time::Instant::now(),
-        });
-        true
     }
 }
 
