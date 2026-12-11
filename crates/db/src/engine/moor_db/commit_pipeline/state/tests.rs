@@ -417,9 +417,9 @@ fn rebase_reuses_admission_when_the_queue_has_no_free_permits() {
     winner.set_object_flags(&obj, BitEnum::new()).unwrap();
     success(winner.commit().unwrap());
     db.wait_for_persistence().unwrap();
-    reserved.push(db.batch_writer.admit_commit(Timestamp(999)).unwrap());
+    reserved.push(db.batch_writer.admit_commit(Timestamp(999), 0).unwrap());
     assert!(matches!(
-        db.batch_writer.admit_commit(Timestamp(1000)),
+        db.batch_writer.admit_commit(Timestamp(1000), 0),
         Err(CommitAdmissionError::Timeout { .. })
     ));
 

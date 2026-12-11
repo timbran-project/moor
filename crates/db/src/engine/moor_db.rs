@@ -29,13 +29,15 @@ use crate::{
 use crate::{
     engine::relation_defs::define_relations,
     provider::{
-        batch_writer::BatchWriter, fjall_format, fjall_provider::FjallProvider,
+        batch_writer::{BatchWriter, CommitAdmission, CommitAdmissionError},
         in_memory_snapshot_loader::InMemorySnapshotLoader,
+        kv_provider::KvProvider,
+        kv_store::{KvDatabase, KvPartition},
         property_value_provider::PropertyValueProvider,
         property_value_store::PROPERTY_VALUE_CHAIN_LIMITS,
+        wal::coordinator::WalCoordinator,
     },
 };
-use fjall::{Database, KeyspaceCreateOptions};
 use moor_common::model::loader::SnapshotInterface;
 use moor_common::util::CachePadded;
 use moor_common::util::Instant;
@@ -225,7 +227,7 @@ impl Caches {
     }
 }
 
-const SEQUENCE_COUNT: usize = 15;
+pub(crate) const SEQUENCE_COUNT: usize = 15;
 
 pub(crate) struct SequenceState {
     values: [CachePadded<AtomicI64>; SEQUENCE_COUNT],
@@ -279,18 +281,108 @@ impl SequenceState {
     }
 }
 
+/// Persistence backend pipeline owned by `MoorDB`.
+pub(super) enum PersistencePipeline {
+    /// Existing direct BatchWriter (Fjall and direct redb).
+    Direct(BatchWriter),
+    /// Write-ahead log + lazily applied chunked backing store.
+    WalBacked(WalCoordinator),
+}
+
+impl PersistencePipeline {
+    pub(super) fn is_wal_backed(&self) -> bool {
+        matches!(self, Self::WalBacked(_))
+    }
+
+    pub(super) fn admit_commit(
+        &self,
+        transaction: Timestamp,
+        estimated_bytes: u64,
+    ) -> Result<CommitAdmission, CommitAdmissionError> {
+        match self {
+            Self::Direct(bw) => bw.admit_commit(transaction),
+            Self::WalBacked(wal) => wal.admit_commit(transaction, estimated_bytes),
+        }
+    }
+
+    pub(super) fn set_commit_queue_policy(&self, warn_after: Duration, timeout: Duration) {
+        match self {
+            Self::Direct(bw) => bw.set_commit_queue_policy(warn_after, timeout),
+            Self::WalBacked(wal) => wal.set_commit_queue_policy(warn_after, timeout),
+        }
+    }
+
+    pub(super) fn backlog_stats(&self) -> (usize, u64) {
+        match self {
+            Self::Direct(bw) => bw.backlog_stats(),
+            Self::WalBacked(wal) => wal.backlog_stats(),
+        }
+    }
+
+    pub(super) fn wal_disk_bytes(&self) -> u64 {
+        match self {
+            Self::Direct(_) => 0,
+            Self::WalBacked(wal) => wal.wal_disk_bytes(),
+        }
+    }
+
+    pub(super) fn wal_apply_metrics(&self) -> crate::provider::wal::coordinator::WalApplyMetrics {
+        match self {
+            Self::Direct(_) => Default::default(),
+            Self::WalBacked(wal) => wal.apply_metrics(),
+        }
+    }
+
+    pub(super) fn wait_for_version(&self, through_version: u64) -> Result<(), String> {
+        match self {
+            Self::Direct(bw) => bw.wait_for_version(through_version),
+            Self::WalBacked(wal) => wal.wait_durable(through_version),
+        }
+    }
+
+    pub(super) fn completed_version(&self) -> u64 {
+        match self {
+            Self::Direct(bw) => bw.completed_version(),
+            Self::WalBacked(wal) => wal.wal_durable_version(),
+        }
+    }
+
+    pub(super) fn stop(&self, published_version: u64) -> Result<(), String> {
+        match self {
+            Self::Direct(bw) => bw.stop(),
+            Self::WalBacked(wal) => wal.stop(published_version),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn force_wal_fatal_for_test(&self, detail: &str) {
+        match self {
+            Self::Direct(_) => panic!("force_wal_fatal_for_test is WalBacked-only"),
+            Self::WalBacked(wal) => wal.force_fatal_for_test(detail),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_all_admission(&self) -> Vec<CommitAdmission> {
+        match self {
+            Self::Direct(bw) => bw.hold_all_admission(),
+            Self::WalBacked(_) => panic!("hold_all_admission test helper is Direct-only"),
+        }
+    }
+}
+
 /// Core storage engine for transactional world-state access.
 pub struct MoorDB {
     monotonic: CachePadded<AtomicU64>,
-    keyspace: Database,
+    keyspace: KvDatabase,
     relations: Arc<Relations>,
-    snapshot_planes: SnapshotPlanes,
+    snapshot_planes: Arc<SnapshotPlanes>,
     sequences: Arc<SequenceState>,
-    sequences_partition: fjall::Keyspace,
-    /// Single background writer for all fjall operations
-    batch_writer: BatchWriter,
+    sequences_partition: KvPartition,
+    /// Background persistence pipeline (direct BatchWriter or WAL + lazy backing store)
+    batch_writer: PersistencePipeline,
     /// Keeps temp directory alive for the lifetime of the database when using
-    /// an ephemeral path. Dropped after fjall shuts down in `Drop`.
+    /// an ephemeral path. Dropped after storage shuts down in `Drop`.
     _tmpdir: Option<TempDir>,
 }
 
@@ -321,12 +413,22 @@ impl MoorDB {
     /// Create an in-memory `SnapshotInterface` over the current published world state.
     pub fn create_snapshot(&self) -> Result<Box<dyn SnapshotInterface>, crate::tx::Error> {
         let root = self.snapshot_planes.load_root();
+        if let PersistencePipeline::WalBacked(wal) = &self.batch_writer
+            && let Err(err) = wal.wait_durable(root.version)
+        {
+            // The in-memory snapshot needs no storage access and may be the only copy of
+            // commits that did not reach the WAL during an emergency checkpoint. Proceed
+            // with a warning instead of aborting the export.
+            tracing::warn!(
+                version = root.version,
+                error = %err,
+                "WAL durability wait failed before snapshot export; exporting in-memory snapshot anyway"
+            );
+        }
         Ok(Box::new(InMemorySnapshotLoader::new(root)))
     }
 
-    /// Wait for the current published world state to be committed into Fjall.
-    ///
-    /// This is an application-level handoff boundary, not an fsync request.
+    /// Wait for the current published world state to be committed into storage (or WAL-durable).
     pub fn wait_for_persistence(&self) -> Result<(), String> {
         let published_version = self.snapshot_planes.load_root().version;
         self.batch_writer.wait_for_version(published_version)
@@ -343,15 +445,15 @@ impl MoorDB {
         let published_version = self.snapshot_planes.load_root().version;
 
         info!(
-            "Stopping batch writer (published version: {})",
+            "Stopping persistence pipeline (published version: {})",
             published_version
         );
-        let stop_result = self.batch_writer.stop();
+        let stop_result = self.batch_writer.stop(published_version);
 
         let final_completed = self.batch_writer.completed_version();
         if published_version > 0 && final_completed < published_version {
             let detail = format!(
-                "batch writer stopped before completing all writes: expected {published_version}, got {final_completed}"
+                "persistence pipeline stopped before completing all writes: expected {published_version}, got {final_completed}"
             );
             error!("{detail}");
             self.relations.stop_all();
@@ -380,78 +482,144 @@ impl MoorDB {
         let path = path.unwrap_or_else(|| tmpdir.as_ref().unwrap().path());
         let path_buf = path.to_path_buf();
 
-        fjall_format::fjall_check_format(path).map_err(|e| DatabaseOpenError::Format {
-            path: path_buf.clone(),
-            detail: e.to_string(),
-        })?;
-
-        let keyspace = Database::builder(path)
-            .open()
-            .map_err(|e| DatabaseOpenError::Open {
-                path: path_buf.clone(),
-                detail: e.to_string(),
-            })?;
-
-        let sequences_partition = keyspace
-            .keyspace("sequences", KeyspaceCreateOptions::default)
-            .map_err(|e| DatabaseOpenError::Keyspace {
-                path: path_buf.clone(),
-                keyspace: "sequences",
-                detail: e.to_string(),
-            })?;
+        let (keyspace, mut fresh) = KvDatabase::open(path, &config)?;
+        let sequences_partition = keyspace.open_sequences_partition(&path_buf)?;
 
         let sequences = Arc::new(SequenceState::new());
+        let relations = Relations::init(&keyspace, &config, &path_buf)?;
 
-        let mut fresh = false;
-        if !keyspace.keyspace_exists("object_location") {
-            fresh = true;
-        }
-
-        if !fresh {
-            // Load sequences from existing database
-            for i in 0..SEQUENCE_COUNT {
-                let seq_value = sequences_partition
-                    .get(i.to_le_bytes())
-                    .map_err(|e| DatabaseOpenError::ReadSequence {
+        let (snapshot_planes, batch_writer, start_tx_num) = match &keyspace {
+            KvDatabase::WalRedb(store) => {
+                let wal_dir = path_buf.join("wal");
+                let (initial_root, wal, recovered_dirty, store_applied_version, seq_state) =
+                    relations.seed_from_wal_backing_store(
+                        store,
+                        &wal_dir,
+                        &config.wal,
+                        &sequences,
+                        Arc::new(Caches::new()),
+                        &path_buf,
+                    )?;
+                if initial_root.version > 0 || !initial_root.object_flags.is_empty() {
+                    fresh = false;
+                }
+                let start_tx_num = initial_root
+                    .committed_ts
+                    .0
+                    .checked_add(1)
+                    .ok_or_else(|| DatabaseOpenError::TransactionTimestampExhausted {
                         path: path_buf.clone(),
-                        index: i,
-                        detail: e.to_string(),
                     })?
-                    .map(|b| {
-                        b.get(..8)
-                            .and_then(|bytes| bytes.try_into().ok())
-                            .map(i64::from_le_bytes)
-                            .ok_or_else(|| DatabaseOpenError::DecodeSequence {
+                    .max(1);
+                let snapshot_planes = Arc::new(SnapshotPlanes::new(Arc::new(initial_root)));
+                let wal_coordinator = WalCoordinator::start(
+                    wal,
+                    store.clone(),
+                    Arc::clone(&snapshot_planes)
+                        as Arc<dyn crate::provider::wal::coordinator::SnapshotRootSource>,
+                    store_applied_version,
+                    seq_state,
+                    recovered_dirty,
+                    config.wal.clone(),
+                );
+                (
+                    snapshot_planes,
+                    PersistencePipeline::WalBacked(wal_coordinator),
+                    start_tx_num,
+                )
+            }
+            KvDatabase::Alvar(store) => {
+                let wal_dir = path_buf.join("wal");
+                let (initial_root, wal, recovered_dirty, store_applied_version, seq_state) =
+                    relations.seed_from_wal_backing_store(
+                        store,
+                        &wal_dir,
+                        &config.wal,
+                        &sequences,
+                        Arc::new(Caches::new()),
+                        &path_buf,
+                    )?;
+                if initial_root.version > 0 || !initial_root.object_flags.is_empty() {
+                    fresh = false;
+                }
+                let start_tx_num = initial_root
+                    .committed_ts
+                    .0
+                    .checked_add(1)
+                    .ok_or_else(|| DatabaseOpenError::TransactionTimestampExhausted {
+                        path: path_buf.clone(),
+                    })?
+                    .max(1);
+                let snapshot_planes = Arc::new(SnapshotPlanes::new(Arc::new(initial_root)));
+                let wal_coordinator = WalCoordinator::start(
+                    wal,
+                    store.clone(),
+                    Arc::clone(&snapshot_planes)
+                        as Arc<dyn crate::provider::wal::coordinator::SnapshotRootSource>,
+                    store_applied_version,
+                    seq_state,
+                    recovered_dirty,
+                    config.wal.clone(),
+                );
+                (
+                    snapshot_planes,
+                    PersistencePipeline::WalBacked(wal_coordinator),
+                    start_tx_num,
+                )
+            }
+            KvDatabase::Fjall(_) | KvDatabase::Redb(_) => {
+                if !fresh {
+                    // Load sequences from existing database
+                    for i in 0..SEQUENCE_COUNT {
+                        let seq_value = sequences_partition
+                            .get(&i.to_le_bytes())
+                            .map_err(|detail| DatabaseOpenError::ReadSequence {
                                 path: path_buf.clone(),
                                 index: i,
-                                len: b.len(),
+                                detail,
+                            })?
+                            .map(|b| {
+                                b.get(..8)
+                                    .and_then(|bytes| bytes.try_into().ok())
+                                    .map(i64::from_le_bytes)
+                                    .ok_or_else(|| DatabaseOpenError::DecodeSequence {
+                                        path: path_buf.clone(),
+                                        index: i,
+                                        len: b.len(),
+                                    })
                             })
-                    })
-                    .transpose()?
-                    .unwrap_or(-1);
-                sequences.set_initial(i, seq_value);
-            }
-        }
+                            .transpose()?
+                            .unwrap_or(-1);
+                        sequences.set_initial(i, seq_value);
+                    }
+                }
 
-        let relations = Relations::init(&keyspace, &config, &path_buf)?;
-        let initial_root =
-            relations.snapshot(0, Timestamp(0), Arc::new(Caches::new()), &path_buf)?;
-        // Seeding rebuilt the property-value chains; the batch writer continues from them.
-        let property_value_chains = relations.object_propvalues.provider().take_seeded_chains();
-        let start_tx_num = initial_root
-            .committed_ts
-            .0
-            .checked_add(1)
-            .ok_or_else(|| DatabaseOpenError::TransactionTimestampExhausted {
-                path: path_buf.clone(),
-            })?
-            .max(1);
-        let snapshot_planes = SnapshotPlanes::new(Arc::new(initial_root));
-        let batch_writer = BatchWriter::with_property_value_state(
-            keyspace.clone(),
-            property_value_chains,
-            PROPERTY_VALUE_CHAIN_LIMITS,
-        );
+                let initial_root =
+                    relations.snapshot(0, Timestamp(0), Arc::new(Caches::new()), &path_buf)?;
+                // Seeding rebuilt the property-value chains; the batch writer continues from them.
+                let property_value_chains =
+                    relations.object_propvalues.provider().take_seeded_chains();
+                let start_tx_num = initial_root
+                    .committed_ts
+                    .0
+                    .checked_add(1)
+                    .ok_or_else(|| DatabaseOpenError::TransactionTimestampExhausted {
+                        path: path_buf.clone(),
+                    })?
+                    .max(1);
+                let snapshot_planes = Arc::new(SnapshotPlanes::new(Arc::new(initial_root)));
+                let batch_writer = BatchWriter::with_property_value_state(
+                    keyspace.clone(),
+                    property_value_chains,
+                    PROPERTY_VALUE_CHAIN_LIMITS,
+                );
+                (
+                    snapshot_planes,
+                    PersistencePipeline::Direct(batch_writer),
+                    start_tx_num,
+                )
+            }
+        };
 
         let s = Arc::new(Self {
             monotonic: CachePadded::new(AtomicU64::new(start_tx_num)),
@@ -469,21 +637,30 @@ impl MoorDB {
 
     /// Return current on-disk database usage in bytes.
     pub fn usage_bytes(&self) -> usize {
-        self.keyspace.disk_space().unwrap_or_default() as usize
+        self.keyspace
+            .disk_space()
+            .saturating_add(self.batch_writer.wal_disk_bytes()) as usize
     }
 
-    /// Return a point-in-time view of Fjall's background maintenance state.
+    /// Return a point-in-time view of storage maintenance state.
     pub fn storage_maintenance_stats(&self) -> StorageMaintenanceStats {
-        StorageMaintenanceStats {
-            write_buffer_bytes: self.keyspace.write_buffer_size(),
-            outstanding_flushes: self.keyspace.outstanding_flushes(),
-            active_compactions: self.keyspace.active_compactions(),
-            compactions_completed: self.keyspace.compactions_completed(),
-            compaction_time: self.keyspace.time_compacting(),
-            journal_count: self.keyspace.journal_count(),
-            journal_bytes: self.keyspace.journal_disk_space().unwrap_or_default(),
-            disk_bytes: self.keyspace.disk_space().unwrap_or_default(),
-        }
+        let mut stats = self.keyspace.storage_maintenance_stats();
+        let wal_bytes = self.batch_writer.wal_disk_bytes();
+        stats.journal_bytes = stats.journal_bytes.saturating_add(wal_bytes);
+        stats.disk_bytes = stats.disk_bytes.saturating_add(wal_bytes);
+        let (pending_commits, pending_bytes) = self.batch_writer.backlog_stats();
+        stats.pending_commits = pending_commits;
+        stats.pending_bytes = pending_bytes;
+        let apply = self.batch_writer.wal_apply_metrics();
+        stats.wal_apply_cycles = apply.apply_cycles;
+        stats.wal_last_apply_duration = apply.last_apply_duration;
+        stats.wal_max_apply_duration = apply.max_apply_duration;
+        stats.wal_last_apply_keys = apply.last_apply_keys;
+        stats.wal_last_apply_bytes = apply.last_apply_bytes;
+        stats.wal_total_apply_keys = apply.total_apply_keys;
+        stats.wal_total_apply_bytes = apply.total_apply_bytes;
+        stats.wal_unapplied_bytes = apply.unapplied_bytes;
+        stats
     }
 
     /// Flush and major-compact only the selected relation keyspaces.
@@ -491,8 +668,103 @@ impl MoorDB {
         &self,
         relations: &[DatabaseRelation],
     ) -> Result<Vec<RelationCompactionResult>, String> {
-        self.wait_for_persistence()?;
-        Ok(self.relations.compact_relations(relations))
+        match (&self.keyspace, &self.batch_writer) {
+            (KvDatabase::Fjall(_), PersistencePipeline::Direct(_)) => {
+                self.wait_for_persistence()?;
+                Ok(self.relations.compact_relations(&self.keyspace, relations))
+            }
+            (KvDatabase::Redb(redb), PersistencePipeline::Direct(bw)) => {
+                if relations.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let published_version = self.snapshot_planes.load_root().version;
+                match bw.compact_redb(published_version) {
+                    Ok((bytes_before, bytes_after)) => Ok(relations
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .map(|(index, relation)| {
+                            if index == 0 {
+                                RelationCompactionResult::completed(
+                                    relation,
+                                    bytes_before,
+                                    bytes_after,
+                                )
+                            } else {
+                                // redb compacts the entire database file once; report reclaimed
+                                // bytes on the first entry only to avoid double-counting.
+                                RelationCompactionResult::completed(
+                                    relation,
+                                    bytes_after,
+                                    bytes_after,
+                                )
+                            }
+                        })
+                        .collect()),
+                    Err(error) => {
+                        let bytes = redb.disk_space();
+                        Ok(relations
+                            .iter()
+                            .copied()
+                            .map(|relation| {
+                                RelationCompactionResult::failed(
+                                    relation,
+                                    bytes,
+                                    bytes,
+                                    error.clone(),
+                                )
+                            })
+                            .collect())
+                    }
+                }
+            }
+            (
+                KvDatabase::WalRedb(_) | KvDatabase::Alvar(_),
+                PersistencePipeline::WalBacked(wal),
+            ) => {
+                if relations.is_empty() {
+                    return Ok(Vec::new());
+                }
+                match wal.compact() {
+                    Ok((bytes_before, bytes_after)) => Ok(relations
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .map(|(index, relation)| {
+                            if index == 0 {
+                                RelationCompactionResult::completed(
+                                    relation,
+                                    bytes_before,
+                                    bytes_after,
+                                )
+                            } else {
+                                RelationCompactionResult::completed(
+                                    relation,
+                                    bytes_after,
+                                    bytes_after,
+                                )
+                            }
+                        })
+                        .collect()),
+                    Err(error) => {
+                        let bytes = self.keyspace.disk_space();
+                        Ok(relations
+                            .iter()
+                            .copied()
+                            .map(|relation| {
+                                RelationCompactionResult::failed(
+                                    relation,
+                                    bytes,
+                                    bytes,
+                                    error.clone(),
+                                )
+                            })
+                            .collect())
+                    }
+                }
+            }
+            _ => unreachable!("mismatched keyspace and persistence pipeline"),
+        }
     }
 
     /// Mark all relations as fully loaded from their backing providers.
@@ -539,7 +811,7 @@ mod tests {
     use crate::provider::property_value_store::{
         PropertyValueRecordKind, decode_property_value_record, decode_property_value_record_key,
     };
-    use fjall::PersistMode;
+    use fjall::{Database, KeyspaceCreateOptions, PersistMode};
     use moor_common::model::HasUuid;
     use moor_common::{
         model::{CommitResult, ObjAttrs, ObjectKind, PropFlag},
@@ -555,8 +827,9 @@ mod tests {
             .provider()
             .partition()
             .iter()
+            .unwrap()
             .map(|entry| {
-                let (key, value) = entry.into_inner().unwrap();
+                let (key, value) = entry.unwrap();
                 let key = decode_property_value_record_key(&key).unwrap();
                 let value = decode_property_value_record(&value).unwrap();
                 (
@@ -1232,8 +1505,20 @@ mod tests {
         assert!(matches!(tx.commit().unwrap(), CommitResult::Success { .. }));
         db.wait_for_persistence().unwrap();
 
-        let selected = db.relations.object_propvalues.provider().partition();
-        let unrelated = db.relations.object_name.provider().partition();
+        let selected = db
+            .relations
+            .object_propvalues
+            .provider()
+            .partition()
+            .as_fjall()
+            .unwrap();
+        let unrelated = db
+            .relations
+            .object_name
+            .provider()
+            .partition()
+            .as_fjall()
+            .unwrap();
         let selected_tables_before = selected.table_count();
         let unrelated_tables_before = unrelated.table_count();
 
@@ -1385,5 +1670,40 @@ mod tests {
                 .value,
             Some(v_int(2))
         );
+    }
+
+    #[test]
+    fn wal_emergency_checkpoint_exports_in_memory_root_after_fatal_storage_error() {
+        let cfg = DatabaseConfig {
+            backend: crate::DatabaseBackend::WalRedb,
+            ..DatabaseConfig::default()
+        };
+        let db = MoorDB::try_open(None, cfg).unwrap().0;
+
+        let mut tx = db.start_transaction();
+        let obj = tx
+            .create_object(
+                ObjectKind::NextObjid,
+                ObjAttrs::new(
+                    NOTHING,
+                    NOTHING,
+                    NOTHING,
+                    BitEnum::new_with(ObjFlag::Read),
+                    "rescued",
+                ),
+            )
+            .unwrap();
+        assert!(matches!(tx.commit().unwrap(), CommitResult::Success { .. }));
+
+        // Simulate a fatal storage failure (e.g. disk full on WAL or backing store).
+        db.batch_writer
+            .force_wal_fatal_for_test("injected disk full");
+
+        // Emergency checkpoint export must still succeed from the in-memory root.
+        let snapshot = db
+            .create_snapshot()
+            .expect("emergency checkpoint export must succeed even when WAL is fatal");
+        let attrs = snapshot.get_object(&obj).unwrap();
+        assert_eq!(attrs.name().as_deref(), Some("rescued"));
     }
 }

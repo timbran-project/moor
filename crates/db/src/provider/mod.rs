@@ -11,15 +11,43 @@
 // You should have received a copy of the GNU Affero General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
+//! Persistence layer backing `MoorDB`.
+//!
+//! `MoorDB` holds the active world state in memory for transactional reads and conflict checks,
+//! and delegates startup seeding, durable writes, and checkpoint export to the persistence layer
+//! sharing [`codec`]:
+//!
+//! - **Direct KV pipeline (`fjall`, `redb`):**
+//!   - [`kv_store`], [`kv_provider`], and [`property_value_provider`] seed relations on open and
+//!     encode committed working sets for [`batch_writer`].
+//! - **WAL-fronted pipeline (`wal-redb`, `alvar`):**
+//!   - [`wal`] (`WalCoordinator`, `wal::codec`, `wal::backing_store`) appends commits to
+//!     `moor-wal` and coalesces dirty keys into periodic durable applies against a monomorphized
+//!     `BackingStore`.
+//! - **Checkpoint export (all backends):**
+//!   - [`in_memory_snapshot_loader`] exports checkpoints directly from the published in-memory
+//!     `WorldStateSnapshot` without touching or pinning the storage backend.
+//!
+//! Engine-specific implementations sit side-by-side under [`backends`] (`fjall`, `redb`, `alvar`).
+
 use crate::{Error, RelationIndex, Timestamp, WorkingSet};
 
+pub(crate) mod backends;
 pub mod batch_writer;
-pub mod fjall_format;
-pub(crate) mod fjall_maintenance;
-pub mod fjall_provider;
+pub(crate) mod codec;
 pub mod in_memory_snapshot_loader;
+pub(crate) mod kv_provider;
+pub(crate) mod kv_store;
 pub(crate) mod property_value_provider;
 pub(crate) mod property_value_store;
+pub(crate) mod wal;
+
+/// Current database format version shared across all storage backends.
+/// This version is independent of the mooR release version.
+pub(crate) const CURRENT_DB_VERSION: &str = "3.0.0";
+
+/// Database version marker key stored in backend metadata/sequences tables.
+pub(crate) const VERSION_KEY: &[u8] = b"__db_version__";
 
 /// The `Provider` trait is a generic interface for a value store that backs the transactional
 /// front.

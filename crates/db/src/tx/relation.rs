@@ -101,6 +101,10 @@ where
         &self.source
     }
 
+    pub(crate) fn new_empty_index(&self) -> Box<dyn RelationIndex<Domain, Codomain>> {
+        (self.index_factory)()
+    }
+
     pub fn seeded_index(&self) -> Result<Box<dyn RelationIndex<Domain, Codomain>>, Error> {
         self.seeded_index_with_max_timestamp()
             .map(|(index, _)| index)

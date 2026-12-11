@@ -23,7 +23,7 @@ use std::{
 use ::tracing::{error, info, warn};
 use clap::Parser;
 use clap::builder::ValueHint;
-use clap_derive::{Parser, ValueEnum};
+use clap_derive::{Args as ClapArgs, Parser, ValueEnum};
 use eyre::{Report, bail, eyre};
 use mimalloc::MiMalloc;
 use moor_common::{build, tracing, util::config_path};
@@ -32,7 +32,7 @@ use moor_daemon::{
     VERSION_BANNER_MSG, ensure_enrollment_token, generate_keypair,
     load_or_generate_daemon_curve_keypair,
 };
-use moor_db::DatabaseConfig;
+use moor_db::{DatabaseBackend, DatabaseConfig, DatabaseConfigOverrides, RedbDurability};
 use moor_kernel::config::{
     Config, FeaturesConfig, ImportExportConfig, ImportFormat, RuntimeConfig,
 };
@@ -69,6 +69,94 @@ impl From<Format> for ImportFormat {
         match value {
             Format::Textdump => ImportFormat::Textdump,
             Format::Objdef => ImportFormat::Objdef,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum DatabaseBackendArg {
+    Fjall,
+    Redb,
+    WalRedb,
+    Alvar,
+}
+
+impl From<DatabaseBackendArg> for DatabaseBackend {
+    fn from(value: DatabaseBackendArg) -> Self {
+        match value {
+            DatabaseBackendArg::Fjall => DatabaseBackend::Fjall,
+            DatabaseBackendArg::Redb => DatabaseBackend::Redb,
+            DatabaseBackendArg::WalRedb => DatabaseBackend::WalRedb,
+            DatabaseBackendArg::Alvar => DatabaseBackend::Alvar,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum RedbDurabilityArg {
+    Immediate,
+    None,
+}
+
+impl From<RedbDurabilityArg> for RedbDurability {
+    fn from(value: RedbDurabilityArg) -> Self {
+        match value {
+            RedbDurabilityArg::Immediate => RedbDurability::Immediate,
+            RedbDurabilityArg::None => RedbDurability::None,
+        }
+    }
+}
+
+#[derive(ClapArgs, Clone, Debug, Default)]
+struct DatabaseBackendArgs {
+    #[arg(
+        long = "db-backend",
+        value_name = "BACKEND",
+        value_enum,
+        help = "Storage backend for the world database (fjall, redb, wal-redb, or alvar)"
+    )]
+    db_backend: Option<DatabaseBackendArg>,
+
+    #[arg(
+        long = "redb-cache-size-mb",
+        value_name = "MIB",
+        help = "Page cache size in MiB when using the redb backend (default: 32)"
+    )]
+    redb_cache_size_mb: Option<usize>,
+
+    #[arg(
+        long = "redb-durability",
+        value_name = "MODE",
+        value_enum,
+        help = "Write transaction durability mode when using the redb backend (immediate or none)"
+    )]
+    redb_durability: Option<RedbDurabilityArg>,
+
+    #[arg(
+        long = "redb-max-group-commits",
+        value_name = "COUNT",
+        value_parser = clap::value_parser!(u64).range(1..),
+        help = "Maximum consecutive commits grouped per redb write transaction (default: 64)"
+    )]
+    redb_max_group_commits: Option<u64>,
+
+    #[arg(
+        long = "redb-sync-interval-ms",
+        value_name = "MS",
+        value_parser = clap::value_parser!(u64).range(1..),
+        help = "Maximum interval in ms between durable syncs when --redb-durability=none (default: 1000)"
+    )]
+    redb_sync_interval_ms: Option<u64>,
+}
+
+impl DatabaseBackendArgs {
+    fn overrides(&self) -> DatabaseConfigOverrides {
+        DatabaseConfigOverrides {
+            backend: self.db_backend.map(Into::into),
+            redb_cache_size_mb: self.redb_cache_size_mb,
+            redb_durability: self.redb_durability.map(Into::into),
+            redb_max_group_commits: self.redb_max_group_commits.map(|n| n as usize),
+            redb_sync_interval_ms: self.redb_sync_interval_ms,
         }
     }
 }
@@ -130,6 +218,9 @@ struct Args {
         default_value = "world.db"
     )]
     db: PathBuf,
+
+    #[command(flatten)]
+    db_backend: DatabaseBackendArgs,
 
     #[arg(
         short,
@@ -419,7 +510,7 @@ async fn run() -> Result<(), Report> {
         CombinedConfig::default(),
         args.config_file.as_deref(),
     )?;
-    apply_cli_overrides(&args, &mut combined_config);
+    apply_cli_overrides(&args, &mut combined_config)?;
     let (config, services_config) = combined_config.into_parts();
     config.validate().map_err(|e| eyre!(e))?;
     let config = Arc::new(
@@ -637,7 +728,7 @@ async fn run() -> Result<(), Report> {
     Ok(())
 }
 
-fn apply_cli_overrides(args: &Args, config: &mut CombinedConfig) {
+fn apply_cli_overrides(args: &Args, config: &mut CombinedConfig) -> Result<(), Report> {
     if let Some(import) = args.import.as_ref() {
         config.import_export.input_path = Some(import.clone());
     }
@@ -676,6 +767,12 @@ fn apply_cli_overrides(args: &Args, config: &mut CombinedConfig) {
     if let Some(web_listen_address) = args.web_listen_address.as_ref() {
         config.services.web.listen_address = web_listen_address.clone();
     }
+    let db_overrides = args.db_backend.overrides();
+    if config.database.is_some() || !db_overrides.is_empty() {
+        let db_config = config.database.get_or_insert_with(DatabaseConfig::default);
+        db_overrides.apply(db_config).map_err(|e| eyre!(e))?;
+    }
+    Ok(())
 }
 
 fn load_or_create_keypair(
@@ -871,7 +968,7 @@ mod tests {
             "import_export:\n  input_path: core\n  import_format: Objdef\n  git_upstream: origin/main\n",
         ).unwrap();
         let args = super::Args::try_parse_from(["moor", "--baseline-objdef-dir", "base"]).unwrap();
-        super::apply_cli_overrides(&args, &mut config);
+        super::apply_cli_overrides(&args, &mut config).unwrap();
         let (config, _) = config.into_parts();
         config.validate().unwrap();
         assert!(config.import_export.git_upstream.is_none());
@@ -881,7 +978,7 @@ mod tests {
         );
 
         let mut config = CombinedConfig::default();
-        super::apply_cli_overrides(&args, &mut config);
+        super::apply_cli_overrides(&args, &mut config).unwrap();
         assert!(config.into_parts().0.validate().is_err());
     }
 
@@ -891,7 +988,7 @@ mod tests {
         let mut config = CombinedConfig::default();
         assert!(!config.services.git_worker.enabled);
         let args = super::Args::try_parse_from(["moor", "--enable-git-worker"]).unwrap();
-        super::apply_cli_overrides(&args, &mut config);
+        super::apply_cli_overrides(&args, &mut config).unwrap();
         assert!(config.services.git_worker.enabled);
         let config = load("services:\n  git_worker:\n    enabled: true\n    max_concurrent_requests: 2\n    limits:\n      max_seconds: 10\n").unwrap();
         assert!(config.services.git_worker.enabled);
@@ -899,6 +996,14 @@ mod tests {
         assert_eq!(config.services.git_worker.limits.max_seconds, 10);
         assert_eq!(config.services.git_worker.limits.max_entries, 4096);
         assert!(load("services:\n  git_worker:\n    limits:\n      max_second: 10\n").is_err());
+    }
+
+    #[test]
+    fn redb_cli_flags_rejected_on_fjall_backend() {
+        use clap::Parser;
+        let mut config = CombinedConfig::default();
+        let args = super::Args::try_parse_from(["moor", "--redb-durability", "none"]).unwrap();
+        assert!(super::apply_cli_overrides(&args, &mut config).is_err());
     }
 
     #[test]
