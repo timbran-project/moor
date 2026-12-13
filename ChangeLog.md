@@ -77,6 +77,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Exporting or checkpointing objects in objdef format now refuses object metadata
+  (`import_export_id`, `import_export_hierarchy`, `objdef_package`, and
+  `objdef_unpackaged_directory`) that contains `/`, `\`, `.`, `..`, or an absolute path, so object
+  metadata cannot write files outside the export directory.
 - A line sent while a task is between one `read()` and the next no longer runs as a command. The
   telnet and web hosts used to stop holding lines 10 seconds after a command started, or as soon as
   any earlier task of the connection ended, so a verb that reads many lines could lose some to the

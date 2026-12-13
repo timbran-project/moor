@@ -34,7 +34,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs::{File, OpenOptions},
     io::Write,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::{Duration, Instant},
 };
 use thiserror::Error;
@@ -80,6 +80,13 @@ pub enum ObjectDumpError {
         "Cannot dump object {obj}: verb {verb_index} has an empty name; repair it with set_verb_info({obj}, {verb_index}, ...) before retrying the checkpoint"
     )]
     EmptyVerbName { obj: Obj, verb_index: usize },
+
+    #[error("Cannot dump object {obj}: invalid {field} path component {value:?}")]
+    InvalidExportPath {
+        obj: Obj,
+        field: &'static str,
+        value: String,
+    },
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -530,12 +537,52 @@ pub fn collect_transaction_index_names(
     Ok(extract_object_constants_from_identities(&identities).0)
 }
 
+/// Validate that a metadata-derived filename or directory segment is a single normal path
+/// component that cannot traverse outside the export root.
+fn validate_path_component(
+    obj: Obj,
+    field: &'static str,
+    component: &str,
+) -> Result<(), ObjectDumpError> {
+    let mut components = Path::new(component).components();
+    let is_single_normal =
+        matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none();
+    if !is_single_normal
+        || component.contains('/')
+        || component.contains('\\')
+        || component.contains('\0')
+    {
+        return Err(ObjectDumpError::InvalidExportPath {
+            obj,
+            field,
+            value: component.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_export_paths(
+    file_names: &HashMap<Obj, String>,
+    hierarchies: &HashMap<Obj, Vec<String>>,
+) -> Result<(), ObjectDumpError> {
+    for (oid, name) in file_names {
+        validate_path_component(*oid, "import_export_id", name)?;
+    }
+    for (oid, hierarchy) in hierarchies {
+        for component in hierarchy {
+            validate_path_component(*oid, "import_export_hierarchy", component)?;
+        }
+    }
+    Ok(())
+}
+
 fn regular_object_file_name(
     object: &ObjectDefinition,
     file_names: &HashMap<Obj, String>,
-) -> String {
+) -> Result<String, ObjectDumpError> {
     if let Some(name) = file_names.get(&object.oid) {
-        return format!("{name}.moo");
+        validate_path_component(object.oid, "import_export_id", name)?;
+        return Ok(format!("{name}.moo"));
     }
 
     let prefix = if object.flags.contains(ObjFlag::User) {
@@ -543,7 +590,7 @@ fn regular_object_file_name(
     } else {
         "object"
     };
-    format!("{}_{}.moo", prefix, object.oid.as_u64())
+    Ok(format!("{}_{}.moo", prefix, object.oid.as_u64()))
 }
 
 struct ObjectDumpSink<'a> {
@@ -597,12 +644,17 @@ impl<'a> ObjectDumpSink<'a> {
         })
     }
 
-    fn target_directory(&mut self, hierarchy: &[String]) -> Result<PathBuf, ObjectDumpError> {
+    fn target_directory(
+        &mut self,
+        oid: Obj,
+        hierarchy: &[String],
+    ) -> Result<PathBuf, ObjectDumpError> {
         if let Some(path) = self.directories.get(hierarchy) {
             return Ok(path.clone());
         }
         let mut path = self.directory_path.to_path_buf();
         for component in hierarchy {
+            validate_path_component(oid, "import_export_hierarchy", component)?;
             path.push(component);
         }
         std::fs::create_dir_all(&path)?;
@@ -621,9 +673,9 @@ impl<'a> ObjectDumpSink<'a> {
             .get(&object.oid)
             .cloned()
             .unwrap_or_default();
-        let target_dir = self.target_directory(&hierarchy)?;
+        let target_dir = self.target_directory(object.oid, &hierarchy)?;
         if !object.oid.is_anonymous() {
-            let path = target_dir.join(regular_object_file_name(object, self.file_names));
+            let path = target_dir.join(regular_object_file_name(object, self.file_names)?);
             let mut file = File::create(path)?;
             return crate::write::write_validated_dump_object(
                 self.index_names,
@@ -680,12 +732,15 @@ impl ExportLayout {
         declared: &[PackageDeclaration],
         unpackaged_directory: Option<&str>,
         index_names: &HashMap<Obj, String>,
-    ) -> Self {
+    ) -> Result<Self, ObjectDumpError> {
         let mut targets = HashMap::new();
-        let packages = identities
-            .iter()
-            .filter_map(|identity| identity.package.clone())
-            .collect::<HashSet<_>>();
+        let mut packages = HashSet::new();
+        for identity in identities {
+            if let Some(package) = &identity.package {
+                validate_path_component(identity.oid, "objdef_package", package)?;
+                packages.insert(package.clone());
+            }
+        }
         if packages.is_empty() {
             targets.insert(
                 None,
@@ -696,7 +751,7 @@ impl ExportLayout {
                     constants: index_names.clone(),
                 },
             );
-            return Self { targets };
+            return Ok(Self { targets });
         }
         // A world that is exactly one package is written into the output directory itself, as a
         // single package directory is read: exporting Cowbell gives back a directory like src/.
@@ -738,11 +793,17 @@ impl ExportLayout {
             );
         }
         if identities.iter().any(|identity| identity.package.is_none()) {
+            let unpackaged_dir = match unpackaged_directory {
+                Some(dir) => {
+                    validate_path_component(SYSTEM_OBJECT, "objdef_unpackaged_directory", dir)?;
+                    dir
+                }
+                None => UNPACKAGED_DIRECTORY,
+            };
             targets.insert(
                 None,
                 ExportTarget {
-                    directory: directory_path
-                        .join(unpackaged_directory.unwrap_or(UNPACKAGED_DIRECTORY)),
+                    directory: directory_path.join(unpackaged_dir),
                     declaration: None,
                     index_names: index_names.clone(),
                     // Only the global constants: a package's objects are defined in its own file.
@@ -754,7 +815,7 @@ impl ExportLayout {
                 },
             );
         }
-        Self { targets }
+        Ok(Self { targets })
     }
 }
 
@@ -809,6 +870,7 @@ pub fn dump_snapshot_object_definitions_with_options(
         .iter()
         .map(|identity| (identity.oid, identity.hierarchy.clone()))
         .collect::<HashMap<_, _>>();
+    validate_export_paths(&file_names, &hierarchies)?;
 
     // Where each object is written: a world without packages is one plain directory, as always;
     // otherwise each package gets its own directory, and objects from no package go to a plain
@@ -823,7 +885,7 @@ pub fn dump_snapshot_object_definitions_with_options(
         &declared,
         unpackaged_directory.as_deref(),
         &index_names,
-    );
+    )?;
     let mut sinks = HashMap::new();
     for (package, target) in &layout.targets {
         sinks.insert(
@@ -914,6 +976,7 @@ pub(crate) fn dump_object_definitions(
         .iter()
         .map(|od| (od.oid, extract_hierarchy_path(od)))
         .collect();
+    validate_export_paths(&file_names, &hierarchies)?;
 
     let regular_count = object_defs
         .iter()
@@ -2439,6 +2502,126 @@ mod tests {
                 tx.owner_of(&loaded_anon_obj1).unwrap(),
                 SYSTEM_OBJECT,
                 "Anonymous object owner should be preserved"
+            );
+        }
+    }
+
+    #[test]
+    fn dump_rejects_path_traversal_in_export_metadata() {
+        use crate::{
+            dump::ObjectDumpError,
+            import_export_hierarchy, import_export_id,
+            package::{package_key, unpackaged_directory_key},
+        };
+        use moor_common::model::ObjFlag;
+        use moor_var::{NOTHING, Var};
+
+        type Case = (&'static str, &'static str, Vec<(Symbol, Var)>);
+        let cases: &[Case] = &[
+            (
+                "import_export_id_parent",
+                "import_export_id",
+                vec![(import_export_id(), v_str("../escaped"))],
+            ),
+            (
+                "import_export_id_absolute",
+                "import_export_id",
+                vec![(import_export_id(), v_str("/tmp/escaped"))],
+            ),
+            (
+                "import_export_id_separator",
+                "import_export_id",
+                vec![(import_export_id(), v_str("sub/escaped"))],
+            ),
+            (
+                "import_export_hierarchy_parent",
+                "import_export_hierarchy",
+                vec![(
+                    import_export_hierarchy(),
+                    v_list(&[v_str(".."), v_str("escaped_dir")]),
+                )],
+            ),
+            (
+                "import_export_hierarchy_absolute",
+                "import_export_hierarchy",
+                vec![(import_export_hierarchy(), v_list(&[v_str("/tmp/escaped")]))],
+            ),
+            (
+                "objdef_package_parent",
+                "objdef_package",
+                vec![(package_key(), v_str("../escaped_pkg"))],
+            ),
+            (
+                "objdef_unpackaged_directory_parent",
+                "objdef_unpackaged_directory",
+                vec![(unpackaged_directory_key(), v_str("../escaped_unpackaged"))],
+            ),
+        ];
+
+        for (case_name, expected_field, metadata) in cases {
+            let outer = tempfile::tempdir().unwrap();
+            let dump_dir = outer.path().join("dump");
+
+            let (db, _) = TxDB::try_open(None, DatabaseConfig::default()).unwrap();
+            let mut tx = db.new_world_state().unwrap();
+            let sysobj = tx
+                .create_object(
+                    &system_permissions(),
+                    &NOTHING,
+                    &SYSTEM_OBJECT,
+                    ObjFlag::all_flags(),
+                    ObjectKind::NextObjid,
+                )
+                .unwrap();
+            assert_eq!(sysobj, SYSTEM_OBJECT);
+
+            // For unpackaged directory tests, add a packaged object so the unpackaged directory
+            // layout is exercised.
+            if *expected_field == "objdef_unpackaged_directory" {
+                let pkg_obj = tx
+                    .create_object(
+                        &system_permissions(),
+                        &NOTHING,
+                        &SYSTEM_OBJECT,
+                        ObjFlag::all_flags(),
+                        ObjectKind::NextObjid,
+                    )
+                    .unwrap();
+                tx.set_object_metadata(
+                    &system_permissions(),
+                    &pkg_obj,
+                    package_key(),
+                    v_str("valid_pkg"),
+                )
+                .unwrap();
+            }
+
+            for (key, value) in metadata {
+                tx.set_object_metadata(&system_permissions(), &SYSTEM_OBJECT, *key, value.clone())
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+
+            let snap = db.create_snapshot().unwrap();
+            let err = dump_snapshot_object_definitions(snap.as_ref(), &dump_dir)
+                .expect_err(&format!("case {case_name} should fail"));
+            assert!(
+                matches!(
+                    err,
+                    ObjectDumpError::InvalidExportPath { field, .. } if field == *expected_field
+                ),
+                "case {case_name}: expected InvalidExportPath({expected_field}), got {err:?}"
+            );
+            assert!(
+                !dump_dir.exists(),
+                "case {case_name}: dump should fail before creating output directory"
+            );
+            assert!(
+                !outer.path().join("escaped.moo").exists()
+                    && !outer.path().join("escaped_dir").exists()
+                    && !outer.path().join("escaped_pkg").exists()
+                    && !outer.path().join("escaped_unpackaged").exists(),
+                "case {case_name}: export created files outside dump_dir"
             );
         }
     }
