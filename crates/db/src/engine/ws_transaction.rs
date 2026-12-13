@@ -18,6 +18,7 @@
 //! caches.
 
 pub(crate) mod edit;
+pub(crate) mod location_repair;
 #[cfg(test)]
 mod ownership_tests;
 
