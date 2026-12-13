@@ -487,6 +487,10 @@ impl MoorDB {
             _tmpdir: tmpdir,
         });
 
+        if !fresh {
+            crate::engine::ws_transaction::location_repair::repair_on_open(&s);
+        }
+
         Ok((s, fresh))
     }
 
