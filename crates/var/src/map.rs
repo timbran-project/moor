@@ -651,7 +651,7 @@ impl Map {
         }
     }
 
-    fn validate_key(key: &Var) -> Result<(), Error> {
+    pub(crate) fn validate_key(key: &Var) -> Result<(), Error> {
         // Toast/ToastStunt has a restriction that non-scalars cannot be keys (unless they're strings).
         // So we enforce that here, even though it's not strictly necessary.
         if !key.is_scalar() && !key.is_string() {

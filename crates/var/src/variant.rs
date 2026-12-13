@@ -1141,10 +1141,78 @@ impl Var {
         value: Var,
         index_mode: IndexMode,
     ) -> Result<Self, Error> {
+        self.try_set_owned_vars(key, value, index_mode)
+            .map_err(|(_, e)| e)
+    }
+
+    /// Like `set_owned_vars`, returning the unmodified receiver on error without extra cloning on
+    /// the success path.
+    pub fn try_set_owned_vars(
+        self,
+        key: Var,
+        value: Var,
+        index_mode: IndexMode,
+    ) -> Result<Self, (Self, Error)> {
         if self.tag == TAG_MAP {
-            return self.into_map_owned().unwrap().set_owned_vars(key, value);
+            if let Err(e) = map::Map::validate_key(&key) {
+                return Err((self, e));
+            }
+            return match self.into_map_owned().unwrap().set_owned_vars(key, value) {
+                Ok(v) => Ok(v),
+                Err(_) => unreachable!("map key was already validated"),
+            };
         }
-        self.set_owned(&key, &value, index_mode)
+        if matches!(self.tag, TAG_LIST | TAG_EMPTY_LIST) {
+            let Some(idx_val) = key.as_integer() else {
+                return Err((
+                    self,
+                    E_INVARG.with_msg(|| {
+                        format!(
+                            "Cannot index into sequence with non-integer index {}",
+                            key.type_code().to_literal()
+                        )
+                    }),
+                ));
+            };
+            let adjusted = index_mode.adjust_i64(idx_val);
+            if adjusted < 0 {
+                return Err((
+                    self,
+                    E_RANGE.with_msg(|| format!("Index {idx_val} out of bounds for sequence")),
+                ));
+            }
+            let idx = adjusted as usize;
+            let list = self.into_list_owned().unwrap();
+            if idx >= list.len() {
+                let len = list.len();
+                return Err((
+                    Var::from_list(list),
+                    E_RANGE.with_msg(|| {
+                        format!(
+                            "Index {} out of bounds for list of length {len}",
+                            index_mode.reverse_adjust_isize(idx as isize),
+                        )
+                    }),
+                ));
+            }
+            return match list.index_set_owned(idx, &value) {
+                Ok(v) => Ok(v),
+                Err(_) => unreachable!("list index was already validated"),
+            };
+        }
+        if self.tag == TAG_STR {
+            return match self.str_index_set_owned(&key, &value, index_mode) {
+                Ok(changed) => Ok(changed),
+                Err(unchanged) => match unchanged.index_set(&key, &value, index_mode) {
+                    Ok(v) => Ok(v),
+                    Err(e) => Err((unchanged, e)),
+                },
+            };
+        }
+        match self.set(&key, &value, index_mode) {
+            Ok(v) => Ok(v),
+            Err(e) => Err((self, e)),
+        }
     }
 
     /// Assign a new value to `index`nth element of the sequence, or to a key in an associative type.
@@ -1391,33 +1459,57 @@ impl Var {
         with: &Var,
         index_mode: IndexMode,
     ) -> Result<Var, Error> {
+        self.try_range_set_owned(from, to, with, index_mode)
+            .map_err(|(_, e)| e)
+    }
+
+    /// Like `range_set_owned`, returning the unmodified receiver on error without extra cloning on
+    /// the success path.
+    pub fn try_range_set_owned(
+        self,
+        from: &Var,
+        to: &Var,
+        with: &Var,
+        index_mode: IndexMode,
+    ) -> Result<Var, (Self, Error)> {
         if matches!(self.tag, TAG_LIST | TAG_EMPTY_LIST) {
-            let list = self.into_list_owned().unwrap();
             let from = match from.variant() {
                 Variant::Int(i) => index_mode.adjust_i64(i),
                 _ => {
-                    return Err(E_INVARG.with_msg(|| {
-                        format!(
-                            "Cannot index into sequence with non-integer index {}",
-                            from.type_code().to_literal()
-                        )
-                    }));
+                    return Err((
+                        self,
+                        E_INVARG.with_msg(|| {
+                            format!(
+                                "Cannot index into sequence with non-integer index {}",
+                                from.type_code().to_literal()
+                            )
+                        }),
+                    ));
                 }
             };
             let to = match to.variant() {
                 Variant::Int(i) => index_mode.adjust_i64(i),
                 _ => {
-                    return Err(E_INVARG.with_msg(|| {
-                        format!(
-                            "Cannot index into sequence with non-integer index {}",
-                            to.type_code().to_literal()
-                        )
-                    }));
+                    return Err((
+                        self,
+                        E_INVARG.with_msg(|| {
+                            format!(
+                                "Cannot index into sequence with non-integer index {}",
+                                to.type_code().to_literal()
+                            )
+                        }),
+                    ));
                 }
             };
-            return list.range_set_owned(from, to, with);
+            let list = self.into_list_owned().unwrap();
+            return list
+                .try_range_set_owned(from, to, with)
+                .map_err(|(list, e)| (Var::from_list(list), e));
         }
-        self.range_set(from, to, with, index_mode)
+        match self.range_set(from, to, with, index_mode) {
+            Ok(v) => Ok(v),
+            Err(e) => Err((self, e)),
+        }
     }
 
     pub fn append(&self, other: &Var) -> Result<Var, Error> {
