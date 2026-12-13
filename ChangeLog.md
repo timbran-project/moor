@@ -80,7 +80,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `move()` now raises `E_INVARG` when the object to move is not valid, or when the destination is
   neither valid nor `#-1`, as LambdaMOO does. Before, a wizard-permission call such as
   `move(#-1, room)` succeeded and left `#-1` in the room's `contents`, so verbs that loop over
-  `contents` failed with `E_INVIND` (#680).
+  `contents` failed with `E_INVIND`. When an existing database is opened, entries left by earlier
+  versions are removed, and objects whose location does not exist are moved to `#-1`. The server log
+  reports how many were repaired (#680).
 - Checkpoint exports now read directly from the published in-memory world state instead of holding a
   Fjall storage snapshot. Long exports no longer pin old Fjall journals and data files or inflate
   disk usage while writes continue (#672).
