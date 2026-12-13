@@ -524,6 +524,15 @@ fn bf_rmatch(bf_args: &mut BfCallState<'_>) -> Result<BfRet, BfErr> {
 
 static PCRE_PATTERN_CACHE: LazyLock<RegexCache> = LazyLock::new(Default::default);
 
+/// Advance past a zero-length regex match to the next UTF-8 character boundary, or return `None`
+/// when already at the end of `s`.
+fn next_char_boundary(s: &str, byte_pos: usize) -> Option<usize> {
+    s.get(byte_pos..)?
+        .chars()
+        .next()
+        .map(|ch| byte_pos + ch.len_utf8())
+}
+
 /// Perform a PCRE match using oniguruma.
 /// If `map_support` is true, the return value is a list of maps, where each map contains the
 /// matched text and the start and end positions of the match.
@@ -643,11 +652,17 @@ fn perform_pcre_match(
             }
             matches.push(v_list(&assoc_list));
         }
-        let Some((_, _, end)) = capture(0) else {
+        if !repeat {
+            break;
+        }
+        let Some((_, match_start, match_end)) = capture(0) else {
             break;
         };
-        start = end;
-        if !repeat {
+        if match_end > match_start {
+            start = match_end;
+        } else if let Some(next) = next_char_boundary(target, match_end) {
+            start = next;
+        } else {
             break;
         }
     }
@@ -809,14 +824,13 @@ fn perform_pcre_replace(target: &str, replace_str: &str) -> Result<String, Error
             break;
         }
 
-        // Move past this match for the next iteration
-        // Handle zero-length matches by advancing at least one byte
-        start = if match_end > match_start {
-            match_end
+        // Move past this match for the next iteration.
+        // Handle zero-length matches by advancing to the next UTF-8 character boundary.
+        if match_end > match_start {
+            start = match_end;
+        } else if let Some(next) = next_char_boundary(target, match_end) {
+            start = next;
         } else {
-            match_end + 1
-        };
-        if start > end {
             break;
         }
     }
@@ -1942,5 +1956,29 @@ mod tests {
             perform_pcre_replace("hello", "s/hello/привет/").unwrap(),
             "привет"
         );
+    }
+
+    #[test]
+    fn test_pcre_zero_length_matches_terminate_and_respect_utf8() {
+        // Zero-length patterns in pcre_match must advance past empty matches instead of looping.
+        let empty_matches = perform_pcre_match(true, true, "", "abc", true).unwrap();
+        assert_eq!(empty_matches.len(), 4);
+
+        let star_matches = perform_pcre_match(true, true, "a*", "abc", true).unwrap();
+        assert_eq!(star_matches.len(), 4);
+
+        let utf8_matches = perform_pcre_match(true, true, "", "é", true).unwrap();
+        assert_eq!(utf8_matches.len(), 2);
+
+        let empty_target = perform_pcre_match(true, true, "", "", true).unwrap();
+        assert_eq!(empty_target.len(), 1);
+
+        // Zero-length global replacements on multi-byte UTF-8 strings must advance by char.
+        assert_eq!(perform_pcre_replace("é", "s//X/g").unwrap(), "XéX");
+        assert_eq!(perform_pcre_replace("é", "s/a*/X/g").unwrap(), "XéX");
+        assert_eq!(perform_pcre_replace("🐱a", "s//-/g").unwrap(), "-🐱-a-");
+        assert_eq!(perform_pcre_replace("", "s//X/g").unwrap(), "X");
+        assert_eq!(perform_pcre_replace("abc", "s/^/X/g").unwrap(), "Xabc");
+        assert_eq!(perform_pcre_replace("abc", "s/$/X/g").unwrap(), "abcX");
     }
 }
