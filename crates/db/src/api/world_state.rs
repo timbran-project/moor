@@ -486,6 +486,14 @@ impl WorldState for DbWorldState {
         let _t = db_counters()
             .timers_hot
             .start(WorldStateTimerOp::MoveObject);
+        // A location row for an object that does not exist, or one that names a location that does
+        // not exist, shows up in contents as an entry nothing can use.
+        if !self.get_tx().object_valid(obj)? {
+            return Err(WorldStateError::ObjectNotFound(ObjectRef::Id(*obj)));
+        }
+        if !new_loc.is_nothing() && !self.get_tx().object_valid(new_loc)? {
+            return Err(WorldStateError::ObjectNotFound(ObjectRef::Id(*new_loc)));
+        }
         let owner = self.owner_of(obj)?;
         self.auth_context(permissions)?
             .require(AuthRule::object_move(obj, &owner))?;
