@@ -49,18 +49,7 @@ pub const FAILED_MATCH: Obj = Obj::mk_id(-3);
 /// - 62-bit UUID-based object IDs (UuObjid)
 ///   The top 2 bits encode the object type, with remaining bits for the identifier.
 #[derive(
-    Copy,
-    Clone,
-    Eq,
-    PartialEq,
-    Ord,
-    PartialOrd,
-    Hash,
-    Serialize,
-    Deserialize,
-    IntoBytes,
-    FromBytes,
-    Immutable,
+    Copy, Clone, Eq, PartialEq, Hash, Serialize, Deserialize, IntoBytes, FromBytes, Immutable,
 )]
 #[repr(transparent)]
 pub struct Obj(u64);
@@ -139,6 +128,28 @@ impl Obj {
 
     pub fn try_write(v: Self) -> Result<u64, EncodingError> {
         Ok(v.0)
+    }
+}
+
+impl Ord for Obj {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let lhs_type = self.object_type_code();
+        let rhs_type = other.object_type_code();
+        lhs_type.cmp(&rhs_type).then_with(|| {
+            if lhs_type == OBJID_TYPE_CODE {
+                self.decode_as_objid()
+                    .cmp(&other.decode_as_objid())
+                    .then_with(|| self.0.cmp(&other.0))
+            } else {
+                self.0.cmp(&other.0)
+            }
+        })
+    }
+}
+
+impl PartialOrd for Obj {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -683,5 +694,41 @@ mod tests {
         assert_eq!(gen_auto, 42);
         assert!(gen_rng <= 0x3F);
         assert!(gen_epoch > 0); // Should be recent timestamp
+    }
+
+    #[test]
+    fn test_obj_ordering_signed_objids() {
+        let uuid = Obj::mk_uuobjid(UuObjid::new(1, 0, 1));
+        let anon = Obj::mk_anonymous(AnonymousObjid::new(1, 0, 1));
+        let ordered = [
+            Obj::mk_id(i32::MIN),
+            FAILED_MATCH,
+            AMBIGUOUS,
+            NOTHING,
+            SYSTEM_OBJECT,
+            Obj::mk_id(1),
+            Obj::mk_id(100),
+            Obj::mk_id(i32::MAX),
+            uuid,
+            anon,
+        ];
+
+        for i in 0..ordered.len() {
+            assert_eq!(ordered[i].cmp(&ordered[i]), std::cmp::Ordering::Equal);
+            for j in (i + 1)..ordered.len() {
+                assert!(
+                    ordered[i] < ordered[j],
+                    "expected {:?} < {:?}",
+                    ordered[i],
+                    ordered[j]
+                );
+                assert!(
+                    ordered[j] > ordered[i],
+                    "expected {:?} > {:?}",
+                    ordered[j],
+                    ordered[i]
+                );
+            }
+        }
     }
 }

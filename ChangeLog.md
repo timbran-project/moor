@@ -77,6 +77,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Comparing negative object numbers against non-negative ones (such as `#-1 < #0` or `obj >= #0`)
+  now puts negative object numbers first, matching LambdaMOO. Previously `#-1`, `#-2`, and `#-3`
+  sorted after all positive object numbers.
 - A line sent while a task is between one `read()` and the next no longer runs as a command. The
   telnet and web hosts used to stop holding lines 10 seconds after a command started, or as soon as
   any earlier task of the connection ended, so a verb that reads many lines could lose some to the
