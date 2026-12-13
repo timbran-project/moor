@@ -77,6 +77,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `recycle()` no longer hangs when an object's `:recycle()` verb removes `:exitfunc` from, or
+  recycles, one of its contents.
 - A line sent while a task is between one `read()` and the next no longer runs as a command. The
   telnet and web hosts used to stop holding lines 10 seconds after a command started, or as soon as
   any earlier task of the connection ended, so a verb that reads many lines could lose some to the

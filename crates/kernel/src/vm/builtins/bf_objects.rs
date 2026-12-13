@@ -786,25 +786,27 @@ fn bf_recycle(bf_args: &mut BfCallState<'_>) -> Result<BfRet, BfErr> {
                 // move onto DONE_MOVE, if not, take the head of the list, and call :exitfunc on it
                 // (if it exists), and then back to this state.
 
-                let contents = bf_args.bf_frame().bf_trampoline_arg.clone().unwrap();
-                let Some(contents) = contents.as_list() else {
-                    panic!("Invalid trampoline argument for bf_recycle");
-                };
+                let mut contents = bf_args.bf_frame().bf_trampoline_arg.clone().unwrap();
                 'inner: loop {
-                    if contents.is_empty() {
+                    let Some(contents_list) = contents.as_list() else {
+                        panic!("Invalid trampoline argument for bf_recycle");
+                    };
+                    if contents_list.is_empty() {
                         let bf_frame = bf_args.bf_frame_mut();
                         bf_frame.bf_trampoline_arg = None;
                         bf_frame.bf_trampoline = Some(BF_RECYCLE_TRAMPOLINE_DONE_MOVE);
                         continue 'outer;
                     }
-                    let (head_obj, contents) =
-                        contents.pop_front().map_err(|_| BfErr::Code(E_INVARG))?;
+                    let (head_obj, rest) = contents_list
+                        .pop_front()
+                        .map_err(|_| BfErr::Code(E_INVARG))?;
+                    contents = rest;
                     let Some(head_obj) = head_obj.as_object() else {
                         panic!("Invalid trampoline argument for bf_recycle");
                     };
                     // :exitfunc *should* exist because we looked for it earlier, and we're supposed to
-                    // be transactionally isolated. But we need to do resolution anyways, so we will
-                    // look again anyways.
+                    // be transactionally isolated. But :recycle or an earlier :exitfunc may have
+                    // removed it or recycled the contained object, so skip if dispatch fails.
                     let Ok(Some(verb_result)) = with_current_transaction(|world_state| {
                         world_state.dispatch_verb(
                             &bf_args.task_permissions(),
@@ -814,9 +816,7 @@ fn bf_recycle(bf_args: &mut BfCallState<'_>) -> Result<BfRet, BfErr> {
                             ),
                         )
                     }) else {
-                        // If there's no :exitfunc, we can just move on to the next object.
-                        let bf_frame = bf_args.bf_frame_mut();
-                        bf_frame.bf_trampoline_arg = Some(contents);
+                        // If there's no :exitfunc, advance to the next object in `contents`.
                         continue 'inner;
                     };
                     let bf_frame = bf_args.bf_frame_mut();
