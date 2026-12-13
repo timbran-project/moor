@@ -36,3 +36,19 @@ $b
 {$c}
 ; return $c.contents;
 {}
+
+// An invalid `what`, or a `where` that is neither valid nor #-1, raises E_INVARG and leaves no
+// entry in the destination's contents.
+; add_property($system, "d", create($nothing), {player, "wrc"});
+; add_property($system, "gone", create($nothing), {player, "wrc"});
+; recycle($gone);
+; return move(#-1, $d);
+E_INVARG
+; return move($gone, $d);
+E_INVARG
+; return move($d, $gone);
+E_INVARG
+; return $d.contents;
+{}
+; return $d.location;
+$nothing
