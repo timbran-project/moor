@@ -878,6 +878,7 @@ const BF_MOVE_TRAMPOLINE_DONE: usize = 3;
 /// Moves object 'what' to location 'where'. Calls :accept on where (must return true
 /// unless caller is wizard), :exitfunc on old location, and :enterfunc on new location.
 /// Use #-1 as destination to move nowhere. Raises E_NACC if :accept returns false.
+/// Raises E_INVARG if 'what' is not valid, or if 'where' is neither valid nor #-1.
 fn bf_move(bf_args: &mut BfCallState<'_>) -> Result<BfRet, BfErr> {
     if bf_args.args.len() != 2 {
         return Err(BfErr::ErrValue(E_ARGS.msg("move() takes 2 arguments")));
@@ -916,6 +917,30 @@ fn bf_move(bf_args: &mut BfCallState<'_>) -> Result<BfRet, BfErr> {
     trace!(what = ?what, where_to = ?whereto, tramp, "move: looking up :accept verb");
 
     let authority = bf_args.task_authority().map_err(world_state_bf_err)?;
+
+    // Until the move has happened, `what` must be a valid object and `whereto` must be valid or
+    // #-1. This is checked again after :accept returns, since that verb may recycle either one.
+    // Without it the location index gains a row for an object that does not exist, and the
+    // destination's contents then lists it.
+    if tramp == BF_MOVE_TRAMPOLINE_START_ACCEPT || tramp == BF_MOVE_TRAMPOLINE_MOVE_CALL_EXITFUNC {
+        let (what_valid, whereto_valid) = with_current_transaction(|world_state| {
+            let what_valid = world_state.valid(&what)?;
+            let whereto_valid = whereto.is_nothing() || world_state.valid(&whereto)?;
+            Ok((what_valid, whereto_valid))
+        })
+        .map_err(world_state_bf_err)?;
+        if !what_valid {
+            return Err(BfErr::ErrValue(
+                E_INVARG.msg("move() first argument must be a valid object"),
+            ));
+        }
+        if !whereto_valid {
+            return Err(BfErr::ErrValue(
+                E_INVARG.msg("move() second argument must be a valid object or #-1"),
+            ));
+        }
+    }
+
     let mut shortcircuit = None;
     loop {
         match tramp {

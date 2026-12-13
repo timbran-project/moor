@@ -13,7 +13,9 @@
 
 use crate::{Database, DatabaseConfig, TxDB};
 use moor_common::{
-    model::{ObjAttrs, ObjFlag, ObjectKind, TaskPermissions, WorldStateError, WorldStateSource},
+    model::{
+        ObjAttrs, ObjFlag, ObjectKind, TaskPermissions, ValSet, WorldStateError, WorldStateSource,
+    },
     util::BitEnum,
 };
 use moor_var::{NOTHING, Obj, SYSTEM_OBJECT};
@@ -77,6 +79,35 @@ fn recycle_object_requires_owner_or_wizard_not_public_write() {
 
     tx.recycle_object(&permissions(OWNER), &obj).unwrap();
     assert!(!tx.valid(&obj).unwrap());
+}
+
+#[test]
+fn move_object_rejects_objects_that_do_not_exist() {
+    let db = test_db();
+    let mut tx = db.new_world_state().unwrap();
+    let missing = Obj::mk_id(999);
+
+    for (what, whereto) in [(NOTHING, OTHER), (missing, OTHER), (OWNER, missing)] {
+        let result = tx.move_object(&permissions(WIZARD), &what, &whereto);
+        assert!(
+            matches!(result, Err(WorldStateError::ObjectNotFound(_))),
+            "move of {what} to {whereto} gave {result:?}"
+        );
+    }
+    assert!(
+        tx.contents_of(&permissions(WIZARD), &OTHER)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        tx.location_of(&permissions(WIZARD), &OWNER).unwrap(),
+        NOTHING
+    );
+
+    tx.move_object(&permissions(WIZARD), &OWNER, &OTHER)
+        .unwrap();
+    tx.move_object(&permissions(WIZARD), &OWNER, &NOTHING)
+        .unwrap();
 }
 
 #[test]

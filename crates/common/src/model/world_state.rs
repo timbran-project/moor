@@ -351,6 +351,8 @@ pub trait WorldState: Send {
 
     /// Move an object to a new location.
     /// (Note it is the caller's responsibility to execute :accept, :enterfunc, :exitfunc, etc.)
+    /// Fails with `ObjectNotFound` if the object does not exist, or if the new location is neither
+    /// an existing object nor `#-1`.
     fn move_object(
         &mut self,
         permissions: &TaskPermissions,
