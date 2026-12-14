@@ -77,9 +77,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- In verbs without the debug flag (`!d`), failed index, range, property and flyweight expressions
-  now return an error value without crashing the task. Failed nested assignments no longer insert
-  map entries or override inherited properties.
 - A line sent while a task is between one `read()` and the next no longer runs as a command. The
   telnet and web hosts used to stop holding lines 10 seconds after a command started, or as soon as
   any earlier task of the connection ended, so a verb that reads many lines could lose some to the
@@ -113,6 +110,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   values.
 - `toliteral()` now writes the `#` on a flyweight whose delegate is a UUID object, as in
   `<#048D05-1234567890, ...>`. Previously the output left the `#` off and could not be parsed back.
+- In verbs without the debug flag (`!d`), failed index, range, property and flyweight expressions
+  now return an error value without crashing the task. Failed nested assignments no longer insert
+  map entries or override inherited properties.
 - Textdump import no longer sets the `d` (debug) flag on writable (`+w`) verbs that were not marked
   debug. `VF_DEBUG` was defined as decimal `10` (`8 | 2`) instead of octal `010` (`8`).
 - `break` and `continue` in the wrong place now give a compile error. This covers one outside any

@@ -67,6 +67,54 @@ mod tests {
     }
 
     #[test]
+    fn only_debug_verbs_take_the_local_before_an_index_update() {
+        use crate::vm::kernel_host::KernelHost;
+        use moor_vm::{
+            ExecutionResult, FeaturesConfig, FrameExecutionContext, MooStackFrame,
+            moo_frame_execute,
+        };
+
+        let program = moor_compiler::compile("a = {1}; a[1] = 2;", Default::default()).unwrap();
+        let (pc, slot) = program
+            .main_vector()
+            .iter()
+            .enumerate()
+            .find_map(|(pc, op)| match op {
+                PushClearScope0Local(slot) => Some((pc, *slot)),
+                _ => None,
+            })
+            .unwrap();
+        let this = v_obj(SYSTEM_OBJECT);
+        for debug in [true, false] {
+            let context = FrameExecutionContext::new(
+                system_permissions(),
+                SYSTEM_OBJECT,
+                &this,
+                Symbol::mk("test"),
+                SYSTEM_OBJECT,
+            )
+            .with_debug(debug);
+            let mut frame = MooStackFrame::new(program.clone());
+            // Stop immediately after the base read, before the setter can put it back.
+            assert!(matches!(
+                moo_frame_execute(
+                    &mut KernelHost,
+                    pc + 1,
+                    &mut 0,
+                    &context,
+                    &mut frame,
+                    &FeaturesConfig::default()
+                ),
+                ExecutionResult::More
+            ));
+            assert_eq!(
+                frame.environment.get_scope0(usize::from(slot)).is_none(),
+                debug
+            );
+        }
+    }
+
+    #[test]
     fn static_catch_preserves_each_tick_slice_boundary() {
         use crate::vm::kernel_host::KernelHost;
         use moor_vm::{

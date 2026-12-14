@@ -750,8 +750,8 @@ impl MooStackFrame {
             keep -= width;
             next += 1;
         }
-        // Leave the final Swap and store to restore a local taken by PushClear.
-        // If the slot is populated, a store could undo a write made by the RHS.
+        // Older suspended frames may have taken the base with PushClear. Leave
+        // the final Swap and store only if the slot still needs restoring.
         let populated = match &ops[next..] {
             [Op::Swap, Op::PutPop(name), ..] => self.get_env(name).is_some(),
             [Op::Swap, Op::PutPopScope0Local(offset), ..] => {

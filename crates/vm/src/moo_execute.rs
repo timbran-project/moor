@@ -296,6 +296,7 @@ pub struct FrameExecutionContext<'a> {
     this: &'a Var,
     verb_name: Symbol,
     verb_definer: Obj,
+    debug: bool,
 }
 
 impl<'a> FrameExecutionContext<'a> {
@@ -314,7 +315,15 @@ impl<'a> FrameExecutionContext<'a> {
             this,
             verb_name,
             verb_definer,
+            debug: true,
         }
+    }
+
+    /// Debug verbs unwind on error, so their unguarded last reads can take a local.
+    #[must_use]
+    pub fn with_debug(mut self, debug: bool) -> Self {
+        self.debug = debug;
+        self
     }
 
     fn player_for_frame(&self, frame: &MooStackFrame) -> Obj {
@@ -1602,24 +1611,10 @@ pub fn moo_frame_execute<H: VmHost>(
                     Ok(v) => f.poke(0, v),
                 }
             }
-            Op::Push(ident) => {
-                let Some(v) = f.get_env(ident) else {
-                    return variable_not_found(program, ident);
-                };
-                f.push(v.clone());
-            }
-            Op::PushScope0Local(offset) => {
-                let Some(v) = f.environment.get_scope0(*offset as usize) else {
-                    if let Some(var_name) = program.var_names().ident_for_scope0_offset(*offset) {
-                        return ExecutionResult::PushError(
-                            E_VARNF.with_msg(|| format!("Variable `{var_name}` not found")),
-                        );
-                    }
-                    return ExecutionResult::PushError(E_VARNF.msg("Variable not found"));
-                };
-                f.push(v.clone());
-            }
-            Op::PushClear(ident) => {
+            // A !d setter can fail and skip the store that justified taking a
+            // local. A read in the index or RHS may refer to a newer value than
+            // the original base, so the base alone cannot restore that local.
+            Op::PushClear(ident) if context.debug => {
                 let taken = if ident.1 == 0 {
                     f.environment.take_scope0(ident.0 as usize)
                 } else {
@@ -1635,7 +1630,7 @@ pub fn moo_frame_execute<H: VmHost>(
                 };
                 f.push(v);
             }
-            Op::PushClearScope0Local(offset) => {
+            Op::PushClearScope0Local(offset) if context.debug => {
                 let Some(v) = f.environment.take_scope0(*offset as usize) else {
                     if let Some(var_name) = program.var_names().ident_for_scope0_offset(*offset) {
                         return ExecutionResult::PushError(
@@ -1645,6 +1640,23 @@ pub fn moo_frame_execute<H: VmHost>(
                     return ExecutionResult::PushError(E_VARNF.msg("Variable not found"));
                 };
                 f.push(v);
+            }
+            Op::Push(ident) | Op::PushClear(ident) => {
+                let Some(v) = f.get_env(ident) else {
+                    return variable_not_found(program, ident);
+                };
+                f.push(v.clone());
+            }
+            Op::PushScope0Local(offset) | Op::PushClearScope0Local(offset) => {
+                let Some(v) = f.environment.get_scope0(*offset as usize) else {
+                    if let Some(var_name) = program.var_names().ident_for_scope0_offset(*offset) {
+                        return ExecutionResult::PushError(
+                            E_VARNF.with_msg(|| format!("Variable `{var_name}` not found")),
+                        );
+                    }
+                    return ExecutionResult::PushError(E_VARNF.msg("Variable not found"));
+                };
+                f.push(v.clone());
             }
             Op::Put(ident) => {
                 let ident = *ident;

@@ -26,7 +26,8 @@
 //! - neither is inside a `try` or a catch expression, where a handler in the same frame could
 //!   run after an error and find the variable empty.
 //!
-//! An error outside those constructs unwinds the frame, so nothing is left to see the variable.
+//! An error outside those constructs unwinds a debug verb. In a non-debug verb a failed setter
+//! can skip its final store and continue, so the VM executes these instructions as plain reads.
 //! A jump that lands between the two is harmless: that path reaches the store without having
 //! taken anything.
 //!
