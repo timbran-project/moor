@@ -116,6 +116,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reappeared. They are now discarded on the first move, as in LambdaMOO, and the properties are
   inherited clear on return. Properties from ancestors that the old and new parent share keep their
   values.
+- MOO comparisons now treat negative object numbers as less than zero. For example, `#-1 < #0` now
+  returns true. Map key order is unchanged.
 - `toliteral()` now writes the `#` on a flyweight whose delegate is a UUID object, as in
   `<#048D05-1234567890, ...>`. Previously the output left the `#` off and could not be parsed back.
 - Textdump import no longer sets the `d` (debug) flag on writable (`+w`) verbs that were not marked
