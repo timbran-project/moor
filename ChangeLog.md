@@ -39,6 +39,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `contents` failed with `E_INVIND`. When an existing database is opened, entries left by earlier
   versions are removed, and objects whose location does not exist are moved to `#-1`. The server log
   reports how many were repaired (#680).
+- Objdef checkpoints now warn and use a safe filename or directory when an object's export metadata
+  would write outside the export directory or overwrite another object. Hierarchies such as
+  `"areas/lobby"` still work.
 - `recycle()`, `delete_property()` and `chparent()` now remove the stored data they used to leave
   behind: a recycled object's verb code and its own values for inherited properties, a deleted
   property's values and permissions on every object that had it, and what a reparented object and
