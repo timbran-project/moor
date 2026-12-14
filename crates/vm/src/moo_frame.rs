@@ -721,6 +721,50 @@ impl MooStackFrame {
         }
     }
 
+    /// In a !d verb the failed setter has consumed its base, operands and
+    /// duplicate result. The error will become the assignment result.
+    pub(crate) fn skip_failed_assignment_writes(&mut self) {
+        // generate_assign emits consecutive setters from the innermost target
+        // outwards. Offset 1 reserves the expression result above the operands.
+        fn write_width(op: &Op) -> Option<usize> {
+            match op {
+                Op::IndexSetAt(Offset(1))
+                | Op::PutPropAt {
+                    offset: Offset(1), ..
+                } => Some(2),
+                Op::RangeSetAt(Offset(1)) => Some(3),
+                _ => None,
+            }
+        }
+
+        let ops = self.opcodes();
+        let mut next = usize::from(self.pc);
+        if next == 0 || ops.get(next - 1).and_then(write_width).is_none() {
+            return;
+        }
+
+        // Discard the base and key (or bounds) of each enclosing write.
+        let mut keep = self.valstack.len();
+        while let Some(width) = ops.get(next).and_then(write_width) {
+            keep -= width;
+            next += 1;
+        }
+        // Reading the base leaves the local intact in 2.0. Skip the final
+        // store (or discard for a non-local target) so an assignment made
+        // while evaluating the index or RHS survives.
+        next += match &ops[next..] {
+            [
+                Op::Swap,
+                Op::PutPop(_) | Op::PutPopScope0Local(_) | Op::Pop,
+                ..,
+            ] => 2,
+            [Op::Swap, Op::Put(_) | Op::PutScope0Local(_), Op::Pop, ..] => 3,
+            _ => 0,
+        };
+        self.valstack.truncate(keep);
+        self.pc = next as u16;
+    }
+
     pub fn skip(&mut self) {
         self.pc += 1;
     }
