@@ -77,8 +77,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- MOO comparisons now treat negative object numbers as less than zero. For example, `#-1 < #0` now
-  returns true. Map key order is unchanged.
 - A line sent while a task is between one `read()` and the next no longer runs as a command. The
   telnet and web hosts used to stop holding lines 10 seconds after a command started, or as soon as
   any earlier task of the connection ended, so a verb that reads many lines could lose some to the
@@ -110,6 +108,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reappeared. They are now discarded on the first move, as in LambdaMOO, and the properties are
   inherited clear on return. Properties from ancestors that the old and new parent share keep their
   values.
+- MOO comparisons now treat negative object numbers as less than zero. For example, `#-1 < #0` now
+  returns true. Map key order is unchanged.
 - `toliteral()` now writes the `#` on a flyweight whose delegate is a UUID object, as in
   `<#048D05-1234567890, ...>`. Previously the output left the `#` off and could not be parsed back.
 - Textdump import no longer sets the `d` (debug) flag on writable (`+w`) verbs that were not marked
