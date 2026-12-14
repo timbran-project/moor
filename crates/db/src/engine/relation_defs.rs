@@ -68,7 +68,7 @@ where
 ///
 /// For each relation `field_name: Domain => Codomain`, the macro generates:
 /// - A field in the `Relations` struct of type `Relation<Domain, Codomain, Provider>`, where
-///   `Provider` is the bracketed provider type, or `FjallProvider<Domain, Codomain>` if none is given
+///   `Provider` is the bracketed provider type, or `KvProvider<Domain, Codomain>` if none is given
 /// - A field in the `RelationCheckers` struct for commit checking
 /// - A field in the `WorkingSets` struct for transaction working sets
 /// - A field in the `WorldStateTransaction` struct for relation transactions
@@ -115,9 +115,9 @@ where
 /// The macro requires the `pastey` crate for token concatenation to generate
 /// unique variable names for each relation during initialization.
 macro_rules! define_relations {
-    // The provider a relation declares in brackets, or `FjallProvider` by default.
+    // The provider a relation declares in brackets, or `KvProvider` by default.
     (@provider_type [$provider:ty], $domain:ty, $codomain:ty) => { $provider };
-    (@provider_type [], $domain:ty, $codomain:ty) => { FjallProvider<$domain, $codomain> };
+    (@provider_type [], $domain:ty, $codomain:ty) => { KvProvider<$domain, $codomain> };
 
     // Entry point: parse all items
     (
@@ -428,29 +428,20 @@ macro_rules! define_relations {
                 /// defined relation, and seeds them by scanning for existing data.
                 ///
                 /// # Parameters
-                /// - `keyspace`: The fjall database to create keyspaces in
-                /// - `config`: Database configuration containing keyspace options
+                /// - `keyspace`: The backing key-value database to open relation partitions in
+                /// - `config`: Database configuration containing per-table options
                 fn init(
-                    keyspace: &fjall::Database,
+                    keyspace: &crate::provider::kv_store::KvDatabase,
                     config: &DatabaseConfig,
                     db_path: &std::path::Path,
                 ) -> Result<Self, crate::DatabaseOpenError> {
                     $(
-                        // Create keyspace using field name as keyspace name
-                        let [<$field _partition>] = keyspace
-                            .keyspace(
-                                stringify!($field),
-                                || config
-                                    .$field
-                                    .clone()
-                                    .unwrap_or_default()
-                                    .keyspace_options(),
-                            )
-                            .map_err(|e| crate::DatabaseOpenError::Keyspace {
-                                path: db_path.to_path_buf(),
-                                keyspace: stringify!($field),
-                                detail: e.to_string(),
-                            })?;
+                        // Create or open partition using field name as partition name
+                        let [<$field _partition>] = keyspace.open_partition(
+                            stringify!($field),
+                            config.$field.as_ref(),
+                            db_path,
+                        )?;
 
                         // Create the provider for this relation keyspace.
                         let [<$field _provider>] = <define_relations!(@provider_type $provider, $domain, $codomain)>::new(
@@ -494,7 +485,7 @@ macro_rules! define_relations {
                         caches,
                         $( $field: std::sync::Arc::from([<$field _index>]), )*
                         commit_bloom: None,
-                        bloom_since_version: 0,
+                        bloom_since_version: version,
                     })
                 }
 
@@ -514,12 +505,187 @@ macro_rules! define_relations {
                             },
                         )*
                         commit_bloom: None,
-                        bloom_since_version: 0,
+                        bloom_since_version: current_root.version,
                     })
+                }
+
+                /// Seed all relation indexes from a WAL-backed
+                /// [`crate::provider::wal::backing_store::BackingStore`], then replay
+                /// WAL records above `store_meta.applied_version` directly onto the seeded indexes.
+                fn seed_from_wal_backing_store<S: crate::provider::wal::backing_store::BackingStore>(
+                    &self,
+                    store: &S,
+                    wal_dir: &std::path::Path,
+                    wal_cfg: &crate::config::WalConfig,
+                    sequences: &crate::engine::moor_db::SequenceState,
+                    caches: std::sync::Arc<crate::engine::moor_db::Caches>,
+                    db_path: &std::path::Path,
+                ) -> Result<
+                    (
+                        WorldStateSnapshot,
+                        moor_wal::Wal<moor_wal::OsWalFs>,
+                        Vec<(u64, crate::provider::wal::coordinator::DirtyVersion)>,
+                        u64,
+                        [i64; crate::engine::moor_db::SEQUENCE_COUNT],
+                    ),
+                    crate::DatabaseOpenError,
+                > {
+                    use crate::provider::codec::{ValueCodec, decode_stored_value};
+                    use crate::provider::wal::codec::{
+                        ChangedKey, WalOpKind, decode_wal_commit,
+                    };
+                    use crate::provider::wal::coordinator::DirtyVersion;
+                    use crate::tx::EncodeFor;
+                    use byteview::ByteView;
+
+                    let meta = store.metadata().map_err(|detail| crate::DatabaseOpenError::Format {
+                        path: db_path.to_path_buf(),
+                        detail,
+                    })?;
+
+                    for (i, &val) in meta.sequences.iter().enumerate() {
+                        sequences.set_initial(i, val);
+                    }
+
+                    let mut committed_ts = crate::tx::Timestamp(0);
+                    $(
+                        let mut [<$field _index>] = self.$field.new_empty_index();
+                    )*
+                    store
+                        .scan_all(&mut |relation, k_bytes, v_bytes| match relation {
+                            $(
+                                DatabaseRelation::[<$field:camel>] => {
+                                    let domain: $domain = ValueCodec
+                                        .decode(ByteView::from(k_bytes))
+                                        .map_err(|e| format!("decode key failed: {e}"))?;
+                                    let (ts, codomain): (crate::tx::Timestamp, $codomain) =
+                                        decode_stored_value(ByteView::from(v_bytes))
+                                            .map_err(|e| format!("decode value failed: {e}"))?;
+                                    committed_ts = committed_ts.max(ts);
+                                    [<$field _index>].insert_entry(ts, domain, codomain);
+                                    Ok(())
+                                }
+                            )*
+                        })
+                        .map_err(|detail| crate::DatabaseOpenError::SeedRelation {
+                            path: db_path.to_path_buf(),
+                            relation: "all",
+                            detail,
+                        })?;
+
+                    let mut recovered_dirty: Vec<(u64, DirtyVersion)> = Vec::new();
+                    let mut seq_state = meta.sequences;
+                    let moor_wal_cfg = moor_wal::WalConfig {
+                        max_segment_bytes: wal_cfg.segment_size_bytes,
+                        ..Default::default()
+                    };
+
+                    let (wal, recovery) = moor_wal::Wal::open(
+                        wal_dir,
+                        moor_wal_cfg,
+                        meta.log_id,
+                        meta.applied_version,
+                        |version, payload| {
+                            let commit = decode_wal_commit(payload)?;
+                            let ts = commit.timestamp;
+                            committed_ts = committed_ts.max(ts);
+
+                            for &(slot, val) in &commit.sequences {
+                                let idx = slot as usize;
+                                if idx < crate::engine::moor_db::SEQUENCE_COUNT {
+                                    sequences.update_max(idx, val);
+                                    if val > seq_state[idx] {
+                                        seq_state[idx] = val;
+                                    }
+                                }
+                            }
+
+                            let mut changed_keys = Vec::with_capacity(commit.ops.len());
+                            for op in commit.ops {
+                                changed_keys.push(ChangedKey {
+                                    relation: op.relation,
+                                    key: op.key.clone(),
+                                });
+                                match op.relation {
+                                    $(
+                                        DatabaseRelation::[<$field:camel>] => {
+                                            let domain: $domain = ValueCodec
+                                                .decode(op.key)
+                                                .map_err(|e| format!("WAL replay key decode: {e}"))?;
+                                            match op.kind {
+                                                WalOpKind::Put => {
+                                                    let val: $codomain = ValueCodec
+                                                        .decode(op.value)
+                                                        .map_err(|e| format!("WAL replay value decode: {e}"))?;
+                                                    [<$field _index>].insert_entry(ts, domain, val);
+                                                }
+                                                WalOpKind::Delete => {
+                                                    [<$field _index>].remove_entry(&domain);
+                                                }
+                                                WalOpKind::AppendListSuffix => {
+                                                    define_relations!(@wal_replay_append $field, [<$field _index>], ts, domain, op.value)?;
+                                                }
+                                            }
+                                        }
+                                    )*
+                                }
+                            }
+
+                            recovered_dirty.push((
+                                version,
+                                DirtyVersion {
+                                    keys: changed_keys,
+                                    sequences: commit.sequences,
+                                    wal_bytes: (payload.len() + moor_wal::format::RECORD_HEADER_LEN) as u64,
+                                },
+                            ));
+                            Ok(())
+                        },
+                    )
+                    .map_err(|e| crate::DatabaseOpenError::Open {
+                        path: db_path.to_path_buf(),
+                        detail: format!("WAL open/recovery failed: {e}"),
+                    })?;
+
+                    if recovery.truncated_tail_bytes > 0 {
+                        tracing::warn!(
+                            path = ?wal_dir,
+                            truncated_tail_bytes = recovery.truncated_tail_bytes,
+                            last_version = recovery.last_version,
+                            replayed_records = recovery.replayed_records,
+                            "WAL recovery truncated torn/corrupt tail bytes from final segment"
+                        );
+                    }
+                    if recovery.replayed_records > 0 {
+                        tracing::info!(
+                            path = ?wal_dir,
+                            store_applied_version = meta.applied_version,
+                            recovered_version = recovery.last_version,
+                            replayed_records = recovery.replayed_records,
+                            "Replayed unapplied commits from WAL"
+                        );
+                    }
+
+                    $(
+                        [<$field _index>].set_provider_fully_loaded(true);
+                    )*
+
+                    let recovered_version = recovery.last_version;
+                    let snapshot = WorldStateSnapshot {
+                        version: recovered_version,
+                        committed_ts,
+                        caches,
+                        $( $field: std::sync::Arc::from([<$field _index>]), )*
+                        commit_bloom: None,
+                        bloom_since_version: recovered_version,
+                    };
+
+                    Ok((snapshot, wal, recovered_dirty, meta.applied_version, seq_state))
                 }
 
                 fn compact_relations(
                     &self,
+                    keyspace: &crate::provider::kv_store::KvDatabase,
                     relations: &[DatabaseRelation],
                 ) -> Vec<crate::RelationCompactionResult> {
                     relations
@@ -528,7 +694,7 @@ macro_rules! define_relations {
                         .map(|relation| match relation {
                             $(
                                 DatabaseRelation::[<$field:camel>] =>
-                                    crate::provider::fjall_maintenance::major_compact(
+                                    keyspace.compact_partition(
                                         relation,
                                         self.$field.provider().partition(),
                                     ),
@@ -681,6 +847,7 @@ macro_rules! define_relations {
                     let ws = RelationWorkingSets {
                         owner_change_reads: self.owner_change_reads,
                         inherited_policy_reads: self.inherited_policy_reads,
+                        prepared_wal_propvalues: None,
                         $( $field: self.$field, )*
                     };
                     (ws, self.verb_resolution_cache, self.prop_resolution_cache, self.ancestry_cache)
@@ -694,6 +861,7 @@ macro_rules! define_relations {
             pub(crate) struct RelationWorkingSets {
                 pub(crate) owner_change_reads: std::collections::HashSet<moor_var::Obj>,
                 pub(crate) inherited_policy_reads: std::collections::HashSet<crate::model::PropertyKey>,
+                prepared_wal_propvalues: Option<crate::provider::property_value_store::PreparedWalPropertyValues>,
                 $( $field: WorkingSet<$domain, $codomain>, )*
             }
 
@@ -792,6 +960,147 @@ macro_rules! define_relations {
                 }
             }
 
+            impl WorldStateSnapshot {
+                /// Look up `(relation, key_bytes)` in this immutable snapshot and return its
+                /// encoded `(value, timestamp)` bytes for the backing store, or `None` if absent.
+                pub(crate) fn encode_entry_for_store(
+                    &self,
+                    relation: DatabaseRelation,
+                    key_bytes: &[u8],
+                    encoder: &mut crate::provider::batch_writer::BatchEncoder,
+                ) -> Result<Option<byteview::ByteView>, String> {
+                    use crate::provider::codec::{EncodeValue, ValueCodec};
+                    use crate::tx::EncodeFor;
+                    use byteview::ByteView;
+
+                    match relation {
+                        $(
+                            DatabaseRelation::[<$field:camel>] => {
+                                let domain: $domain = ValueCodec
+                                    .decode(ByteView::from(key_bytes))
+                                    .map_err(|e| format!("failed to decode key for {}: {e}", relation.as_str()))?;
+                                match self.$field.index_lookup(&domain) {
+                                    Some(entry) => {
+                                        let encoded = EncodeValue::encode_value(
+                                            &ValueCodec,
+                                            &entry.value,
+                                            entry.ts,
+                                            encoder,
+                                        )
+                                        .map_err(|e| format!("failed to encode value for {}: {e}", relation.as_str()))?;
+                                        Ok(Some(encoded))
+                                    }
+                                    None => Ok(None),
+                                }
+                            }
+                        )*
+                    }
+                }
+            }
+
+            impl RelationWorkingSets {
+                /// Classify `object_propvalues` list appends once for WAL admission and cache the
+                /// result so WAL encoding reuses the same validated classification without walking
+                /// full lists twice.
+                pub(crate) fn prepare_wal_admission_bytes(&mut self) -> u64 {
+                    if !self.object_propvalues.is_empty() && self.prepared_wal_propvalues.is_none() {
+                        self.prepared_wal_propvalues = Some(
+                            crate::provider::property_value_store::prepare_property_value_working_set_for_wal(
+                                &self.object_propvalues,
+                            ),
+                        );
+                    }
+                    self.estimated_wal_bytes()
+                }
+
+                /// Fast upper-bound byte estimate of this commit's WAL payload, used for
+                /// pre-publication byte-bounded admission and `u32::MAX` payload size checks.
+                pub(crate) fn estimated_wal_bytes(&self) -> u64 {
+                    let mut total = 64u64; // commit header + sequence framing
+                    $(
+                        if !self.$field.is_empty() {
+                            total = total.saturating_add(define_relations!(@estimate_ws_bytes $field, self));
+                        }
+                    )*
+                    total
+                }
+
+                /// Encode published working sets into store-neutral WAL operations, reusing any
+                /// pre-classified `object_propvalues` list appends from WAL admission.
+                pub(crate) fn into_wal_ops(
+                    mut self,
+                ) -> Result<Vec<crate::provider::wal::codec::WalEncodedOp>, crate::tx::Error> {
+                    let mut out = Vec::new();
+                    let mut prepared_propvalues = self.prepared_wal_propvalues.take();
+                    $(
+                        if !self.$field.is_empty() {
+                            define_relations!(@wal_encode_ws $field, DatabaseRelation::[<$field:camel>], self.$field, prepared_propvalues, out)?;
+                        }
+                    )*
+                    Ok(out)
+                }
+
+                #[cfg(test)]
+                pub(crate) fn for_object_name_test(
+                    oid: moor_var::Obj,
+                    name: crate::StringHolder,
+                    ts: crate::tx::Timestamp,
+                ) -> Self {
+                    let mut ws = Self {
+                        owner_change_reads: std::collections::HashSet::new(),
+                        inherited_policy_reads: std::collections::HashSet::new(),
+                        prepared_wal_propvalues: None,
+                        $(
+                            $field: WorkingSet::new(
+                                Default::default(),
+                                define_relations!(@empty_index_for_test $arrow, $domain, $codomain),
+                            ),
+                        )*
+                    };
+                    let mut tuples = crate::tx::WorkingSetTuples::default();
+                    tuples.insert(
+                        oid,
+                        crate::tx::Op {
+                            read_ts: ts,
+                            write_ts: ts,
+                            operation: crate::tx::OpType::Insert(name),
+                            guaranteed_unique: false,
+                        },
+                    );
+                    ws.object_name = WorkingSet::new(
+                        tuples,
+                        Box::new(crate::tx::HashRelationIndex::<moor_var::Obj, crate::StringHolder>::new()),
+                    );
+                    ws
+                }
+            }
+
+            #[cfg(test)]
+            impl WorldStateSnapshot {
+                pub(crate) fn for_object_names_test(
+                    version: u64,
+                    ts: crate::tx::Timestamp,
+                    names: &[(moor_var::Obj, crate::StringHolder)],
+                ) -> Self {
+                    $(
+                        let mut [<$field _idx>]: Box<dyn crate::tx::RelationIndex<$domain, $codomain>> =
+                            define_relations!(@empty_index_for_test $arrow, $domain, $codomain);
+                        [<$field _idx>].set_provider_fully_loaded(true);
+                    )*
+                    for (oid, name) in names {
+                        object_name_idx.insert_entry(ts, *oid, name.clone());
+                    }
+                    Self {
+                        version,
+                        committed_ts: ts,
+                        caches: std::sync::Arc::new(Caches::new()),
+                        $( $field: std::sync::Arc::from([<$field _idx>]), )*
+                        commit_bloom: None,
+                        bloom_since_version: version,
+                    }
+                }
+            }
+
             /// Sequence constant for maximum object ID tracking.
             ///
             /// This constant identifies the sequence used to track the highest object ID
@@ -830,6 +1139,178 @@ macro_rules! define_relations {
             Arc::new($provider)
         )
     };
+    (@empty_index_for_test =>, $domain:ty, $codomain:ty) => {
+        Box::new(crate::tx::HashRelationIndex::<$domain, $codomain>::new())
+    };
+    (@empty_index_for_test ==, $domain:ty, $codomain:ty) => {
+        Box::new(crate::tx::SecondaryIndexRelation::<$domain, $codomain>::new())
+    };
+
+    // Fast byte size estimates for WAL byte-bounded admission (before publication).
+    (@estimate_ws_bytes object_propvalues, $self_ws:expr) => {{
+        if let Some(ref prepared) = $self_ws.prepared_wal_propvalues {
+            prepared.estimated_bytes
+        } else {
+            crate::provider::property_value_store::prepare_property_value_working_set_for_wal(
+                &$self_ws.object_propvalues,
+            )
+            .estimated_bytes
+        }
+    }};
+    (@estimate_ws_bytes entity_metadata, $self_ws:expr) => {{
+        use crate::tx::OpType;
+        use moor_var::ByteSized;
+        let mut bytes = 0u64;
+        for op in $self_ws.entity_metadata.tuples_ref().values() {
+            bytes = bytes.saturating_add(64);
+            if let OpType::Insert(v) | OpType::Update(v) = &op.operation {
+                bytes = bytes.saturating_add(v.size_bytes() as u64);
+            }
+        }
+        bytes
+    }};
+    (@estimate_ws_bytes object_last_move, $self_ws:expr) => {{
+        use crate::tx::OpType;
+        use moor_var::ByteSized;
+        let mut bytes = 0u64;
+        for op in $self_ws.object_last_move.tuples_ref().values() {
+            bytes = bytes.saturating_add(40);
+            if let OpType::Insert(v) | OpType::Update(v) = &op.operation {
+                bytes = bytes.saturating_add(v.size_bytes() as u64);
+            }
+        }
+        bytes
+    }};
+    (@estimate_ws_bytes object_name, $self_ws:expr) => {{
+        use crate::tx::OpType;
+        let mut bytes = 0u64;
+        for op in $self_ws.object_name.tuples_ref().values() {
+            bytes = bytes.saturating_add(32);
+            if let OpType::Insert(v) | OpType::Update(v) = &op.operation {
+                bytes = bytes.saturating_add(v.0.len() as u64);
+            }
+        }
+        bytes
+    }};
+    (@estimate_ws_bytes $field:ident, $self_ws:expr) => {{
+        ($self_ws.$field.len() as u64).saturating_mul(256)
+    }};
+
+    // WAL working-set encoding: property values classify list appends as suffix-only records.
+    (@wal_encode_ws object_propvalues, $_rel:expr, $ws:expr, $prepared_opt:ident, $out:ident) => {{
+        use crate::provider::codec::ValueCodec;
+        use crate::provider::property_value_store::{
+            PreparedPropertyValueMutation, prepare_property_value_working_set,
+        };
+        use crate::provider::wal::codec::{WalEncodedOp, WalOpKind};
+        use crate::tx::EncodeFor;
+        use byteview::ByteView;
+        use moor_var::Var;
+
+        let prepared = match $prepared_opt.take() {
+            Some(preclassified) => preclassified.into_ops_and_record_stats(),
+            None => prepare_property_value_working_set($ws),
+        };
+        for op in prepared {
+            let key = ValueCodec.encode(&op.property)?;
+            match op.mutation {
+                PreparedPropertyValueMutation::Replace { value } => {
+                    let val = ValueCodec.encode(&value)?;
+                    $out.push(WalEncodedOp {
+                        relation: DatabaseRelation::ObjectPropvalues,
+                        kind: WalOpKind::Put,
+                        key,
+                        value: val,
+                    });
+                }
+                PreparedPropertyValueMutation::AppendList { suffix, .. } => {
+                    let val = ValueCodec.encode(&Var::from(suffix))?;
+                    $out.push(WalEncodedOp {
+                        relation: DatabaseRelation::ObjectPropvalues,
+                        kind: WalOpKind::AppendListSuffix,
+                        key,
+                        value: val,
+                    });
+                }
+                PreparedPropertyValueMutation::Delete => {
+                    $out.push(WalEncodedOp {
+                        relation: DatabaseRelation::ObjectPropvalues,
+                        kind: WalOpKind::Delete,
+                        key,
+                        value: ByteView::new(b""),
+                    });
+                }
+            }
+        }
+        Ok::<(), crate::tx::Error>(())
+    }};
+    (@wal_encode_ws $field:ident, $rel:expr, $ws:expr, $_prepared_opt:ident, $out:ident) => {{
+        use crate::provider::codec::ValueCodec;
+        use crate::provider::wal::codec::{WalEncodedOp, WalOpKind};
+        use crate::tx::{EncodeFor, OpType};
+        use byteview::ByteView;
+
+        let (ops, _) = $ws.into_parts();
+        for (domain, op) in ops {
+            let key = ValueCodec.encode(&domain)?;
+            match op.operation {
+                OpType::Insert(val) | OpType::Update(val) => {
+                    let value = ValueCodec.encode(&val)?;
+                    $out.push(WalEncodedOp {
+                        relation: $rel,
+                        kind: WalOpKind::Put,
+                        key,
+                        value,
+                    });
+                }
+                OpType::Delete => {
+                    $out.push(WalEncodedOp {
+                        relation: $rel,
+                        kind: WalOpKind::Delete,
+                        key,
+                        value: ByteView::new(b""),
+                    });
+                }
+            }
+        }
+        Ok::<(), crate::tx::Error>(())
+    }};
+
+    // WAL replay for AppendListSuffix: only valid on object_propvalues.
+    (@wal_replay_append object_propvalues, $index:ident, $ts:ident, $domain:ident, $val_bytes:expr) => {{
+        use crate::provider::codec::ValueCodec;
+        use crate::tx::EncodeFor;
+        use moor_var::Var;
+
+        let suffix_var: Var = ValueCodec
+            .decode($val_bytes)
+            .map_err(|e| format!("WAL replay suffix decode: {e}"))?;
+        let Some(suffix_list) = suffix_var.as_list() else {
+            return Err("WAL AppendListSuffix payload is not a List".to_string());
+        };
+        if suffix_list.is_empty() {
+            return Err("WAL AppendListSuffix payload is empty".to_string());
+        }
+        let Some(existing) = $index.index_lookup(&$domain) else {
+            return Err(format!("WAL AppendListSuffix target {:?} missing during recovery", $domain));
+        };
+        let Some(existing_list) = existing.value.as_list() else {
+            return Err(format!("WAL AppendListSuffix target {:?} is not a List", $domain));
+        };
+        let appended = existing_list
+            .clone()
+            .append_owned(&suffix_var)
+            .map_err(|e| format!("WAL replay list append failed: {e:?}"))?
+            .with_cleared_hint();
+        $index.insert_entry($ts, $domain, appended);
+        Ok::<(), String>(())
+    }};
+    (@wal_replay_append $field:ident, $index:ident, $ts:ident, $domain:ident, $val_bytes:expr) => {{
+        Err::<(), String>(format!(
+            "WAL AppendListSuffix is unsupported on relation {}",
+            stringify!($field)
+        ))
+    }};
 }
 
 // Re-export the macro for use in other modules

@@ -21,6 +21,7 @@
 use super::{
     Provider, RelationStorage,
     batch_writer::{BatchOp, BatchOpSource, BatchOpType},
+    kv_store::KvPartition,
     property_value_store::{
         PROPERTY_VALUE_CHAIN_LIMITS, PropertyValueChain, PropertyValueScan,
         prepare_property_value_working_set, property_value_record_bounds,
@@ -41,16 +42,16 @@ type PropertyValueChains = AHashMap<PropertyKey, PropertyValueChain>;
 #[derive(Clone)]
 pub(crate) struct PropertyValueProvider {
     relation_name: &'static str,
-    fjall_keyspace: fjall::Keyspace,
+    partition: KvPartition,
     /// The chains the last seed rebuilt, until the batch writer takes them.
     seeded_chains: Arc<Mutex<PropertyValueChains>>,
 }
 
 impl PropertyValueProvider {
-    pub fn new(relation_name: &'static str, fjall_keyspace: fjall::Keyspace) -> Self {
+    pub fn new(relation_name: &'static str, partition: KvPartition) -> Self {
         Self {
             relation_name,
-            fjall_keyspace,
+            partition,
             seeded_chains: Arc::default(),
         }
     }
@@ -60,8 +61,8 @@ impl PropertyValueProvider {
         std::mem::take(&mut self.seeded_chains.lock().unwrap())
     }
 
-    pub fn partition(&self) -> &fjall::Keyspace {
-        &self.fjall_keyspace
+    pub fn partition(&self) -> &KvPartition {
+        &self.partition
     }
 }
 
@@ -77,7 +78,7 @@ impl RelationStorage<PropertyKey, Var> for PropertyValueProvider {
                 let object = prepared.property.obj();
                 let uuid = prepared.property.uuid();
                 BatchOp {
-                    partition: self.fjall_keyspace.clone(),
+                    partition: self.partition.clone(),
                     op_type: BatchOpType::PropertyValue(prepared),
                     source: BatchOpSource::Property {
                         relation: self.relation_name,
@@ -96,11 +97,12 @@ impl Provider<PropertyKey, Var> for PropertyValueProvider {
             .timers_hot
             .start(WorldStateTimerOp::ProviderTupleLoad);
         let (start, end) = property_value_record_bounds(domain);
-        let reconstructed = reconstruct_property_value(
-            self.fjall_keyspace.range(start..=end),
-            PROPERTY_VALUE_CHAIN_LIMITS,
-        )
-        .map_err(|error| Error::RetrievalFailure(error.to_string()))?;
+        let records = self
+            .partition
+            .range(&start, &end)
+            .map_err(Error::RetrievalFailure)?;
+        let reconstructed = reconstruct_property_value(records, PROPERTY_VALUE_CHAIN_LIMITS)
+            .map_err(|error| Error::RetrievalFailure(error.to_string()))?;
         let Some((property, reconstructed)) = reconstructed else {
             return Ok(None);
         };
@@ -129,8 +131,8 @@ impl Provider<PropertyKey, Var> for PropertyValueProvider {
         F: Fn(&PropertyKey, &Var) -> bool,
     {
         let mut result = Vec::new();
-        for entry in PropertyValueScan::new(self.fjall_keyspace.iter(), PROPERTY_VALUE_CHAIN_LIMITS)
-        {
+        let records = self.partition.iter().map_err(Error::RetrievalFailure)?;
+        for entry in PropertyValueScan::new(records, PROPERTY_VALUE_CHAIN_LIMITS) {
             let (property, reconstructed) =
                 entry.map_err(|error| Error::RetrievalFailure(error.to_string()))?;
             if predicate(&property, &reconstructed.value) {
@@ -152,8 +154,8 @@ impl Provider<PropertyKey, Var> for PropertyValueProvider {
     fn seed(&self, index: &mut dyn RelationIndex<PropertyKey, Var>) -> Result<Timestamp, Error> {
         let mut chains = PropertyValueChains::new();
         let mut max_timestamp = Timestamp(0);
-        for entry in PropertyValueScan::new(self.fjall_keyspace.iter(), PROPERTY_VALUE_CHAIN_LIMITS)
-        {
+        let records = self.partition.iter().map_err(Error::RetrievalFailure)?;
+        for entry in PropertyValueScan::new(records, PROPERTY_VALUE_CHAIN_LIMITS) {
             let (property, reconstructed) =
                 entry.map_err(|error| Error::RetrievalFailure(error.to_string()))?;
             max_timestamp = max_timestamp.max(reconstructed.logical_timestamp);

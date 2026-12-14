@@ -1,0 +1,20 @@
+[package]
+name = "moor-wal"
+version = "2.1.0-dev"
+authors.workspace = true
+categories.workspace = true
+edition.workspace = true
+keywords.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Segment-based write-ahead log with checksums, recovery, and fault-injection hooks"
+
+[dependencies]
+crc32fast.workspace = true
+libc.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

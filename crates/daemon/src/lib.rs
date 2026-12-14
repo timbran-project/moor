@@ -636,12 +636,11 @@ pub fn run(runtime_config: DaemonRuntimeConfig, runtime: DaemonRuntime) -> Resul
         "daemon",
         metrics::visit_daemon_metrics,
     )?;
-    let (database, freshly_made) = TxDB::try_open(
-        Some(&paths.db_path),
-        config.database.clone().unwrap_or_default(),
-    )?;
+    let db_config = config.database.clone().unwrap_or_default();
+    let db_backend = db_config.backend;
+    let (database, freshly_made) = TxDB::try_open(Some(&paths.db_path), db_config)?;
     let database = Box::new(database);
-    info!(path = ?paths.db_path, "Opened database");
+    info!(path = ?paths.db_path, backend = ?db_backend, "Opened database");
 
     if let Some(import_path) = config.import_export.input_path.as_ref() {
         // If the database already existed, do not try to import the textdump...
@@ -667,11 +666,11 @@ pub fn run(runtime_config: DaemonRuntimeConfig, runtime: DaemonRuntime) -> Resul
                 if !committed {
                     return Ok(());
                 }
-                info!("Waiting for imported world state to be committed into Fjall");
+                info!(backend = ?db_backend, "Waiting for imported world state to be committed into storage");
                 database.wait_for_persistence().map_err(|error| {
-                    eyre!("Failed to commit imported world state into Fjall: {error}")
+                    eyre!("Failed to commit imported world state into storage: {error}")
                 })?;
-                info!("Imported world state committed into Fjall");
+                info!(backend = ?db_backend, "Imported world state committed into storage");
                 Ok(())
             });
 

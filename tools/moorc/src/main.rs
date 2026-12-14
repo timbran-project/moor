@@ -19,7 +19,7 @@ mod testrun;
 
 use crate::{feature_args::FeatureArgs, testrun::run_test};
 use clap::Parser;
-use clap_derive::Parser;
+use clap_derive::{Args as ClapArgs, Parser, ValueEnum};
 use eyre::{bail, eyre};
 use moor_common::{
     build,
@@ -28,7 +28,9 @@ use moor_common::{
     util::BitEnum,
 };
 use moor_compiler::emit_compile_error;
-use moor_db::{Database, DatabaseConfig, TxDB};
+use moor_db::{
+    Database, DatabaseBackend, DatabaseConfig, DatabaseConfigOverrides, RedbDurability, TxDB,
+};
 use moor_kernel::{
     SchedulerClient,
     config::{Config, FeaturesConfig, RuntimeConfig},
@@ -57,6 +59,95 @@ static VERSION_STRING: LazyLock<String> = LazyLock::new(|| {
         moor_common::build::short_commit()
     )
 });
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum DatabaseBackendArg {
+    Fjall,
+    Redb,
+    WalRedb,
+    Alvar,
+}
+
+impl From<DatabaseBackendArg> for DatabaseBackend {
+    fn from(value: DatabaseBackendArg) -> Self {
+        match value {
+            DatabaseBackendArg::Fjall => DatabaseBackend::Fjall,
+            DatabaseBackendArg::Redb => DatabaseBackend::Redb,
+            DatabaseBackendArg::WalRedb => DatabaseBackend::WalRedb,
+            DatabaseBackendArg::Alvar => DatabaseBackend::Alvar,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum RedbDurabilityArg {
+    Immediate,
+    None,
+}
+
+impl From<RedbDurabilityArg> for RedbDurability {
+    fn from(value: RedbDurabilityArg) -> Self {
+        match value {
+            RedbDurabilityArg::Immediate => RedbDurability::Immediate,
+            RedbDurabilityArg::None => RedbDurability::None,
+        }
+    }
+}
+
+#[derive(ClapArgs, Clone, Debug, Default)]
+struct DatabaseBackendArgs {
+    #[arg(
+        long = "db-backend",
+        value_name = "BACKEND",
+        value_enum,
+        help = "Storage backend for the world database (fjall, redb, wal-redb, or alvar)"
+    )]
+    db_backend: Option<DatabaseBackendArg>,
+
+    #[arg(
+        long = "redb-cache-size-mb",
+        value_name = "MIB",
+        help = "Page cache size in MiB when using the redb backend (default: 32)"
+    )]
+    redb_cache_size_mb: Option<usize>,
+
+    #[arg(
+        long = "redb-durability",
+        value_name = "MODE",
+        value_enum,
+        help = "Write transaction durability mode when using the redb backend (immediate or none)"
+    )]
+    redb_durability: Option<RedbDurabilityArg>,
+
+    #[arg(
+        long = "redb-max-group-commits",
+        value_name = "COUNT",
+        value_parser = clap::value_parser!(u64).range(1..),
+        help = "Maximum consecutive commits grouped per redb write transaction (default: 64)"
+    )]
+    redb_max_group_commits: Option<u64>,
+
+    #[arg(
+        long = "redb-sync-interval-ms",
+        value_name = "MS",
+        value_parser = clap::value_parser!(u64).range(1..),
+        help = "Maximum interval in ms between durable syncs when --redb-durability=none (default: 1000)"
+    )]
+    redb_sync_interval_ms: Option<u64>,
+}
+
+impl DatabaseBackendArgs {
+    fn overrides(&self) -> DatabaseConfigOverrides {
+        DatabaseConfigOverrides {
+            backend: self.db_backend.map(Into::into),
+            redb_cache_size_mb: self.redb_cache_size_mb,
+            redb_durability: self.redb_durability.map(Into::into),
+            redb_max_group_commits: self.redb_max_group_commits.map(|n| n as usize),
+            redb_sync_interval_ms: self.redb_sync_interval_ms,
+        }
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(version = VERSION_STRING.as_str())]
 pub struct Args {
@@ -164,6 +255,9 @@ pub struct Args {
         help = "Path to database directory (if not specified, uses a temporary directory)"
     )]
     db_path: Option<PathBuf>,
+
+    #[command(flatten)]
+    db_backend: DatabaseBackendArgs,
 
     #[clap(
         long,
@@ -403,7 +497,13 @@ fn main() -> Result<(), eyre::Report> {
         _temp_dir_guard.path()
     };
 
-    let (database, _) = TxDB::try_open(Some(db_path), DatabaseConfig::default())
+    let mut db_config = DatabaseConfig::default();
+    args.db_backend
+        .overrides()
+        .apply(&mut db_config)
+        .map_err(|e| eyre::eyre!(e))?;
+
+    let (database, _) = TxDB::try_open(Some(db_path), db_config)
         .map_err(|e| eyre::eyre!("Unable to open database at {}: {e}", db_path.display()))?;
     let mut loader_interface = match database.loader_client() {
         Ok(loader) => loader,

@@ -29,7 +29,7 @@ use moor_common::{
     tasks::{Kept, TaskEnding},
     util::BitEnum,
 };
-use moor_db::{Database, TxDB};
+use moor_db::{Database, DatabaseBackend, DatabaseConfig, TxDB};
 use moor_edn::{Keyword, Value};
 use moor_kernel::{
     SchedulerClient,
@@ -61,6 +61,25 @@ enum Target {
     Scheduler,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum DatabaseBackendArg {
+    Fjall,
+    Redb,
+    WalRedb,
+    Alvar,
+}
+
+impl From<DatabaseBackendArg> for DatabaseBackend {
+    fn from(value: DatabaseBackendArg) -> Self {
+        match value {
+            DatabaseBackendArg::Fjall => DatabaseBackend::Fjall,
+            DatabaseBackendArg::Redb => DatabaseBackend::Redb,
+            DatabaseBackendArg::WalRedb => DatabaseBackend::WalRedb,
+            DatabaseBackendArg::Alvar => DatabaseBackend::Alvar,
+        }
+    }
+}
+
 #[derive(Clone, Parser, Debug)]
 struct Args {
     #[arg(
@@ -70,6 +89,15 @@ struct Args {
         default_value = "db"
     )]
     target: Target,
+
+    #[arg(
+        long = "db-backend",
+        value_name = "BACKEND",
+        value_enum,
+        default_value = "fjall",
+        help = "Storage backend for the world database (fjall, redb, wal-redb, or alvar)"
+    )]
+    db_backend: DatabaseBackendArg,
 
     #[arg(long, help = "Database path; a temporary directory if not given")]
     db_path: Option<PathBuf>,
@@ -502,7 +530,11 @@ fn main() -> Result<(), eyre::Error> {
         .db_path
         .clone()
         .unwrap_or_else(|| temp_dir.path().join("test_db"));
-    let (db, _) = TxDB::try_open(Some(&db_path), Default::default())
+    let db_config = DatabaseConfig {
+        backend: args.db_backend.into(),
+        ..DatabaseConfig::default()
+    };
+    let (db, _) = TxDB::try_open(Some(&db_path), db_config)
         .map_err(|error| eyre::eyre!("open database at {}: {error}", db_path.display()))?;
 
     let player = match args.target {
