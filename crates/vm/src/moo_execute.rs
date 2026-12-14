@@ -1425,14 +1425,20 @@ pub fn moo_frame_execute<H: VmHost>(
                 let contents = f.pop();
                 // Contents must be a list
                 let Some(contents) = contents.as_list() else {
+                    for _ in 0..(num_slots * 2 + 1) {
+                        f.pop();
+                    }
                     return ExecutionResult::PushError(
                         E_TYPE.msg("invalid value for flyweight contents, must be list"),
                     );
                 };
                 let mut slots = Vec::with_capacity(num_slots);
-                for _ in 0..num_slots {
+                for slot_idx in 0..num_slots {
                     let (k, v) = (f.pop(), f.pop());
                     let Ok(sym) = k.as_symbol() else {
+                        for _ in 0..((num_slots - 1 - slot_idx) * 2 + 1) {
+                            f.pop();
+                        }
                         return ExecutionResult::PushError(
                             E_TYPE.msg("invalid value for flyweight slot, must be a valid symbol"),
                         );
@@ -1625,7 +1631,6 @@ pub fn moo_frame_execute<H: VmHost>(
                 match result {
                     Ok(v) => f.push(v),
                     Err(e) => {
-                        f.pop();
                         return push_error_cold(e);
                     }
                 }
@@ -1703,6 +1708,7 @@ pub fn moo_frame_execute<H: VmHost>(
                 let obj = std::mem::replace(f.peek_top_mut(), v_none());
 
                 let Ok(propname) = propname.as_symbol() else {
+                    f.pop();
                     return push_error_cold(invalid_property_name_error(&propname));
                 };
 
@@ -1712,6 +1718,7 @@ pub fn moo_frame_execute<H: VmHost>(
                         f.poke(0, v);
                     }
                     Err(e) => {
+                        f.pop();
                         return push_error_cold(e);
                     }
                 }
@@ -1737,9 +1744,12 @@ pub fn moo_frame_execute<H: VmHost>(
                 let (rhs, propname, obj) = (f.pop(), f.pop(), f.peek_top());
 
                 let Some(obj) = obj.as_object() else {
-                    return push_error_cold(invalid_property_access_error(obj));
+                    let err = invalid_property_access_error(obj);
+                    f.pop();
+                    return push_error_cold(err);
                 };
                 let Ok(propname) = propname.as_symbol() else {
+                    f.pop();
                     return push_error_cold(invalid_property_name_error(&propname));
                 };
                 let update_result = host.update_property(&permissions, &obj, propname, &rhs);
@@ -1749,6 +1759,7 @@ pub fn moo_frame_execute<H: VmHost>(
                         f.poke(0, rhs);
                     }
                     Err(e) => {
+                        f.pop();
                         return push_error_cold(e.to_error());
                     }
                 }

@@ -141,6 +141,213 @@ mod tests {
         call_verb(state, session, BuiltinRegistry::new(), "test", args)
     }
 
+    fn run_moo_non_debug(program: &str) -> ExecResult {
+        let binary = compile(program, CompileOptions::default()).unwrap();
+        let (state, _) = TxDB::try_open(None, DatabaseConfig::default()).unwrap();
+        let mut tx = state.new_world_state().unwrap();
+        let sysobj = tx
+            .create_object(
+                &system_permissions(),
+                &NOTHING,
+                &SYSTEM_OBJECT,
+                ObjFlag::all_flags(),
+                ObjectKind::NextObjid,
+            )
+            .unwrap();
+        tx.add_verb(
+            &system_permissions(),
+            &sysobj,
+            vec![Symbol::mk("test")],
+            &sysobj,
+            VerbFlag::rx(),
+            VerbArgsSpec::this_none_this(),
+            ProgramType::MooR(binary),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let ws = state.new_world_state().unwrap();
+        call_verb(
+            ws,
+            Arc::new(NoopClientSession::new()),
+            BuiltinRegistry::new(),
+            "test",
+            List::mk_list(&[]),
+        )
+    }
+
+    #[test]
+    fn non_debug_failed_nested_assignment_preserves_local_map() {
+        let source = "m = []; x = (m[1][2] = 3); return {m, x};";
+        assert_eq!(
+            run_moo_non_debug(source),
+            Ok(v_list(&[v_map(&[]), v_err(E_TYPE)]))
+        );
+    }
+
+    #[test]
+    fn non_debug_failed_nested_assignment_preserves_property_map() {
+        assert_eq!(
+            run_moo_non_debug(
+                r#"
+                add_property(#0, "m", [], {#0, "rw"});
+                x = (#0.m[1][2] = 3);
+                return {#0.m, x};
+            "#
+            ),
+            Ok(v_list(&[v_map(&[]), v_err(E_TYPE)]))
+        );
+    }
+
+    #[test]
+    fn non_debug_failed_assignment_keeps_inherited_property_clear() {
+        assert_eq!(
+            run_moo_non_debug(
+                r#"
+                parent_obj = create(#-1);
+                add_property(parent_obj, "p", 1, {#0, "rw"});
+                child = create(parent_obj);
+                x = (child.p[1] = 2);
+                parent_obj.p = 9;
+                return {x, is_clear_property(child, "p"), child.p};
+            "#
+            ),
+            Ok(v_list(&[v_err(E_TYPE), v_int(1), v_int(9)]))
+        );
+    }
+
+    #[test]
+    fn non_debug_failed_property_write_skips_enclosing_targets() {
+        assert_eq!(
+            run_moo_non_debug(
+                r#"
+                m = [];
+                x = (m[1].p = 3);
+                add_property(#0, "ref", #0, {#0, "rw"});
+                y = (#0.ref.missing = 4);
+                return {m, x, y};
+            "#
+            ),
+            Ok(v_list(&[
+                v_map(&[]),
+                v_err(E_TYPE),
+                v_err(moor_var::E_PROPNF)
+            ]))
+        );
+    }
+
+    #[test]
+    fn non_debug_failed_assignment_preserves_rhs_side_effects() {
+        // The index assignment must not put the old base back over the new value of a.
+        assert_eq!(
+            run_moo_non_debug("a = 1; x = (a[1] = (a = 9)); return {a, x};"),
+            Ok(v_list(&[v_int(9), v_err(E_TYPE)]))
+        );
+    }
+
+    #[test]
+    fn non_debug_failed_assignment_preserves_a_local_read_after_reassignment() {
+        // A last read of the new value must not let the failed setter restore the old one.
+        for source in [
+            "a = 1; x = (a[1] = (a = 9) + a); return {a, x};",
+            "begin let a = 1; x = (a[1..2] = {(a = 9), a}); return {a, x}; end",
+            "a = 1; x = (a[(a = 9) + a] = 3); return {a, x};",
+        ] {
+            assert_eq!(
+                run_moo_non_debug(source),
+                Ok(v_list(&[v_int(9), v_err(E_TYPE)])),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_debug_failed_assignment_only_skips_its_own_writes() {
+        // A failed range write skips both enclosing index writes. Its error is
+        // still a legitimate value for a separate assignment.
+        assert_eq!(
+            run_moo_non_debug(
+                r#"
+                m = [1 -> []];
+                out = [];
+                out[1] = (m[1][2][1..2] = {3});
+                out[2] = E_RANGE;
+                return {m, out};
+            "#
+            ),
+            Ok(v_list(&[
+                v_map(&[(v_int(1), v_map(&[]))]),
+                v_map(&[(v_int(1), v_err(E_TYPE)), (v_int(2), v_err(E_RANGE))]),
+            ]))
+        );
+    }
+
+    #[test]
+    fn non_debug_failed_assignments_and_accesses_preserve_stack() {
+        use moor_var::{E_INVIND, E_PROPNF};
+
+        // Index assignment failure on non-indexable value and out-of-range list
+        assert_eq!(
+            run_moo_non_debug("a = 1; x = (a[1] = 2); return {a, x};"),
+            Ok(v_list(&[v_int(1), v_err(E_TYPE)]))
+        );
+        assert_eq!(
+            run_moo_non_debug("a = {1, 2}; x = (a[99] = 3); return {a, x};"),
+            Ok(v_list(&[v_list(&[v_int(1), v_int(2)]), v_err(E_RANGE)]))
+        );
+        // Nested index assignment failure preserves outer value and returns error
+        assert_eq!(
+            run_moo_non_debug("a = {1}; x = (a[1][2] = 3); return {a, x};"),
+            Ok(v_list(&[v_list(&[v_int(1)]), v_err(E_TYPE)]))
+        );
+        assert_eq!(
+            run_moo_non_debug("a = 1; x = (a[1][2] = 3); return {a, x};"),
+            Ok(v_list(&[v_int(1), v_err(E_TYPE)]))
+        );
+        // Range assignment failure
+        assert_eq!(
+            run_moo_non_debug("a = 1; x = (a[1..2] = {2}); return {a, x};"),
+            Ok(v_list(&[v_int(1), v_err(E_TYPE)]))
+        );
+        assert_eq!(
+            run_moo_non_debug("a = {1, 2}; x = (a[1..2] = 99); return {a, x};"),
+            Ok(v_list(&[v_list(&[v_int(1), v_int(2)]), v_err(E_TYPE)]))
+        );
+        // Property assignment failure (missing prop, non-object base, bad propname, flyweight slot)
+        assert_eq!(
+            run_moo_non_debug("x = (#0.no_such_prop = 1); return x;"),
+            Ok(v_err(E_PROPNF))
+        );
+        assert_eq!(
+            run_moo_non_debug("a = 1; x = (a.foo = 1); return {a, x};"),
+            Ok(v_list(&[v_int(1), v_err(E_TYPE)]))
+        );
+        assert_eq!(
+            run_moo_non_debug("x = (#0.(123) = 1); return x;"),
+            Ok(v_err(E_TYPE))
+        );
+        assert_eq!(
+            run_moo_non_debug("f = <#0>; x = (f.delegate = #1); return {f, x};"),
+            Ok(v_list(&[
+                v_flyweight(SYSTEM_OBJECT, &[], List::mk_list(&[])),
+                v_err(E_TYPE),
+            ]))
+        );
+        // GetProp failure must not leak v_none() onto stack
+        assert_eq!(
+            run_moo_non_debug("x = #-1.foo; y = #0.(123); return {x, y};"),
+            Ok(v_list(&[v_err(E_INVIND), v_err(E_TYPE)]))
+        );
+        // MakeFlyweight failure must pop remaining operands cleanly
+        assert_eq!(
+            run_moo_non_debug("x = <123, .a = 1, .b = 2, {3}>; return {x, 42};"),
+            Ok(v_list(&[v_err(E_TYPE), v_int(42)]))
+        );
+        assert_eq!(
+            run_moo_non_debug("x = <#0, .a = 1, 99>; return {x, 42};"),
+            Ok(v_list(&[v_err(E_TYPE), v_int(42)]))
+        );
+    }
+
     #[test]
     fn nested_parameterless_lambda_scope_layout() {
         use moor_schema::convert::{program_to_stored, stored_to_program};

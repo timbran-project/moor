@@ -55,6 +55,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   values.
 - MOO comparisons now treat negative object numbers as less than zero. For example, `#-1 < #0` now
   returns true. Map key order is unchanged.
+- In verbs without the debug flag (`!d`), failed index, range, property and flyweight expressions
+  now return an error value without crashing the task. Failed nested assignments no longer insert
+  map entries or override inherited properties.
 - `break` and `continue` can name the key variable of a `for value, key in (...)` loop, as well as
   the value variable. ToastStunt allows this, so code that uses it now compiles without changes.
 - The compile error for a `break` or `continue` with a bad loop name now reads
