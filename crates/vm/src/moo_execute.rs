@@ -296,6 +296,7 @@ pub struct FrameExecutionContext<'a> {
     this: &'a Var,
     verb_name: Symbol,
     verb_definer: Obj,
+    debug: bool,
 }
 
 impl<'a> FrameExecutionContext<'a> {
@@ -314,7 +315,15 @@ impl<'a> FrameExecutionContext<'a> {
             this,
             verb_name,
             verb_definer,
+            debug: true,
         }
+    }
+
+    /// Debug verbs unwind on error, so their unguarded last reads can take a local.
+    #[must_use]
+    pub fn with_debug(mut self, debug: bool) -> Self {
+        self.debug = debug;
+        self
     }
 
     fn player_for_frame(&self, frame: &MooStackFrame) -> Obj {
@@ -1380,19 +1389,22 @@ pub fn moo_frame_execute<H: VmHost>(
                 let index = std::mem::replace(&mut f.valstack[index_idx], v_none());
                 let base = std::mem::replace(&mut f.valstack[base_idx], v_none());
 
-                let result = base.set_owned_vars(index, rhs, IndexMode::OneBased);
+                let result = base.try_set_owned_vars(index, rhs, IndexMode::OneBased);
                 match result {
                     Ok(v) => {
                         f.valstack[base_idx] = v;
                         let mut to_remove = [rhs_idx, index_idx];
                         remove_stack_indices(&mut f.valstack, &mut to_remove);
                     }
-                    Err(e) => {
-                        let mut to_remove = vec![rhs_idx, index_idx, base_idx];
+                    Err((orig_base, e)) => {
                         if offset > 0 {
-                            to_remove.push(len - 1);
+                            f.valstack[base_idx] = orig_base;
+                            let mut to_remove = [rhs_idx, index_idx, len - 1];
+                            remove_stack_indices(&mut f.valstack, &mut to_remove);
+                        } else {
+                            let mut to_remove = [rhs_idx, index_idx, base_idx];
+                            remove_stack_indices(&mut f.valstack, &mut to_remove);
                         }
-                        remove_stack_indices(&mut f.valstack, to_remove.as_mut_slice());
                         return push_error_cold(e);
                     }
                 }
@@ -1434,14 +1446,20 @@ pub fn moo_frame_execute<H: VmHost>(
                 let contents = f.pop();
                 // Contents must be a list
                 let Some(contents) = contents.as_list() else {
+                    for _ in 0..(num_slots * 2 + 1) {
+                        f.pop();
+                    }
                     return ExecutionResult::PushError(
                         E_TYPE.msg("invalid value for flyweight contents, must be list"),
                     );
                 };
                 let mut slots = Vec::with_capacity(num_slots);
-                for _ in 0..num_slots {
+                for slot_idx in 0..num_slots {
                     let (k, v) = (f.pop(), f.pop());
                     let Ok(sym) = k.as_symbol() else {
+                        for _ in 0..((num_slots - 1 - slot_idx) * 2 + 1) {
+                            f.pop();
+                        }
                         return ExecutionResult::PushError(
                             E_TYPE.msg("invalid value for flyweight slot, must be a valid symbol"),
                         );
@@ -1593,24 +1611,10 @@ pub fn moo_frame_execute<H: VmHost>(
                     Ok(v) => f.poke(0, v),
                 }
             }
-            Op::Push(ident) => {
-                let Some(v) = f.get_env(ident) else {
-                    return variable_not_found(program, ident);
-                };
-                f.push(v.clone());
-            }
-            Op::PushScope0Local(offset) => {
-                let Some(v) = f.environment.get_scope0(*offset as usize) else {
-                    if let Some(var_name) = program.var_names().ident_for_scope0_offset(*offset) {
-                        return ExecutionResult::PushError(
-                            E_VARNF.with_msg(|| format!("Variable `{var_name}` not found")),
-                        );
-                    }
-                    return ExecutionResult::PushError(E_VARNF.msg("Variable not found"));
-                };
-                f.push(v.clone());
-            }
-            Op::PushClear(ident) => {
+            // A !d setter can fail and skip the store that justified taking a
+            // local. A read in the index or RHS may refer to a newer value than
+            // the original base, so the base alone cannot restore that local.
+            Op::PushClear(ident) if context.debug => {
                 let taken = if ident.1 == 0 {
                     f.environment.take_scope0(ident.0 as usize)
                 } else {
@@ -1626,7 +1630,7 @@ pub fn moo_frame_execute<H: VmHost>(
                 };
                 f.push(v);
             }
-            Op::PushClearScope0Local(offset) => {
+            Op::PushClearScope0Local(offset) if context.debug => {
                 let Some(v) = f.environment.take_scope0(*offset as usize) else {
                     if let Some(var_name) = program.var_names().ident_for_scope0_offset(*offset) {
                         return ExecutionResult::PushError(
@@ -1636,6 +1640,23 @@ pub fn moo_frame_execute<H: VmHost>(
                     return ExecutionResult::PushError(E_VARNF.msg("Variable not found"));
                 };
                 f.push(v);
+            }
+            Op::Push(ident) | Op::PushClear(ident) => {
+                let Some(v) = f.get_env(ident) else {
+                    return variable_not_found(program, ident);
+                };
+                f.push(v.clone());
+            }
+            Op::PushScope0Local(offset) | Op::PushClearScope0Local(offset) => {
+                let Some(v) = f.environment.get_scope0(*offset as usize) else {
+                    if let Some(var_name) = program.var_names().ident_for_scope0_offset(*offset) {
+                        return ExecutionResult::PushError(
+                            E_VARNF.with_msg(|| format!("Variable `{var_name}` not found")),
+                        );
+                    }
+                    return ExecutionResult::PushError(E_VARNF.msg("Variable not found"));
+                };
+                f.push(v.clone());
             }
             Op::Put(ident) => {
                 let ident = *ident;
@@ -1661,7 +1682,6 @@ pub fn moo_frame_execute<H: VmHost>(
                 match result {
                     Ok(v) => f.push(v),
                     Err(e) => {
-                        f.pop();
                         return push_error_cold(e);
                     }
                 }
@@ -1710,19 +1730,22 @@ pub fn moo_frame_execute<H: VmHost>(
                 let from = std::mem::replace(&mut f.valstack[from_idx], v_none());
                 let base = std::mem::replace(&mut f.valstack[base_idx], v_none());
 
-                let result = base.range_set_owned(&from, &to, &rhs, IndexMode::OneBased);
+                let result = base.try_range_set_owned(&from, &to, &rhs, IndexMode::OneBased);
                 match result {
                     Ok(v) => {
                         f.valstack[base_idx] = v;
                         let mut to_remove = [rhs_idx, to_idx, from_idx];
                         remove_stack_indices(&mut f.valstack, &mut to_remove);
                     }
-                    Err(e) => {
-                        let mut to_remove = vec![rhs_idx, to_idx, from_idx, base_idx];
+                    Err((orig_base, e)) => {
                         if offset > 0 {
-                            to_remove.push(len - 1);
+                            f.valstack[base_idx] = orig_base;
+                            let mut to_remove = [rhs_idx, to_idx, from_idx, len - 1];
+                            remove_stack_indices(&mut f.valstack, &mut to_remove);
+                        } else {
+                            let mut to_remove = [rhs_idx, to_idx, from_idx, base_idx];
+                            remove_stack_indices(&mut f.valstack, &mut to_remove);
                         }
-                        remove_stack_indices(&mut f.valstack, to_remove.as_mut_slice());
                         return push_error_cold(e);
                     }
                 }
@@ -1739,6 +1762,7 @@ pub fn moo_frame_execute<H: VmHost>(
                 let obj = std::mem::replace(f.peek_top_mut(), v_none());
 
                 let Ok(propname) = propname.as_symbol() else {
+                    f.pop();
                     return push_error_cold(invalid_property_name_error(&propname));
                 };
 
@@ -1748,6 +1772,7 @@ pub fn moo_frame_execute<H: VmHost>(
                         f.poke(0, v);
                     }
                     Err(e) => {
+                        f.pop();
                         return push_error_cold(e);
                     }
                 }
@@ -1773,9 +1798,12 @@ pub fn moo_frame_execute<H: VmHost>(
                 let (rhs, propname, obj) = (f.pop(), f.pop(), f.peek_top());
 
                 let Some(obj) = obj.as_object() else {
-                    return push_error_cold(invalid_property_access_error(obj));
+                    let err = invalid_property_access_error(obj);
+                    f.pop();
+                    return push_error_cold(err);
                 };
                 let Ok(propname) = propname.as_symbol() else {
+                    f.pop();
                     return push_error_cold(invalid_property_name_error(&propname));
                 };
                 let update_result = host.update_property(&permissions, &obj, propname, &rhs);
@@ -1785,6 +1813,7 @@ pub fn moo_frame_execute<H: VmHost>(
                         f.poke(0, rhs);
                     }
                     Err(e) => {
+                        f.pop();
                         return push_error_cold(e.to_error());
                     }
                 }
@@ -1805,51 +1834,45 @@ pub fn moo_frame_execute<H: VmHost>(
                 let base = std::mem::replace(&mut f.valstack[base_idx], v_none());
                 let should_jump = base.as_object().is_some();
 
-                let Ok(propname) = propname.as_symbol() else {
-                    let mut to_remove = vec![rhs_idx, prop_idx, base_idx];
-                    if offset > 0 {
-                        to_remove.push(len - 1);
-                    }
-                    remove_stack_indices(&mut f.valstack, to_remove.as_mut_slice());
-                    return push_error_cold(invalid_property_name_error(&propname));
-                };
-
-                let update_result = if let Some(obj) = base.as_object() {
-                    host.update_property(&permissions, &obj, propname, &rhs)
-                        .map(|()| base)
-                        .map_err(|e| e.to_error())
-                } else if let Some(flyweight) = base.as_flyweight() {
-                    if propname == *DELEGATE_SYM || propname == *SLOTS_SYM {
-                        let mut to_remove = vec![rhs_idx, prop_idx, base_idx];
-                        if offset > 0 {
-                            to_remove.push(len - 1);
+                let update_result = match propname.as_symbol() {
+                    Err(_) => Err(invalid_property_name_error(&propname)),
+                    Ok(propname) => {
+                        if let Some(obj) = base.as_object() {
+                            host.update_property(&permissions, &obj, propname, &rhs)
+                                .map(|()| base.clone())
+                                .map_err(|e| e.to_error())
+                        } else if let Some(flyweight) = base.as_flyweight() {
+                            if propname == *DELEGATE_SYM || propname == *SLOTS_SYM {
+                                Err(E_TYPE
+                                    .with_msg(|| format!("Invalid property name: {propname}")))
+                            } else {
+                                let updated = flyweight.add_slot(propname, rhs);
+                                Ok(Var::from_flyweight(updated))
+                            }
+                        } else {
+                            Err(invalid_property_access_error(&base))
                         }
-                        remove_stack_indices(&mut f.valstack, to_remove.as_mut_slice());
-                        return push_error_cold(
-                            E_TYPE.with_msg(|| format!("Invalid property name: {propname}")),
-                        );
                     }
-                    let updated = flyweight.add_slot(propname, rhs);
-                    Ok(Var::from_flyweight(updated))
-                } else {
-                    Err(invalid_property_access_error(&base))
                 };
 
                 match update_result {
                     Ok(updated_base) => {
                         f.valstack[base_idx] = updated_base;
-                        let mut to_remove = vec![rhs_idx, prop_idx];
-                        remove_stack_indices(&mut f.valstack, to_remove.as_mut_slice());
+                        let mut to_remove = [rhs_idx, prop_idx];
+                        remove_stack_indices(&mut f.valstack, &mut to_remove);
                         if should_jump {
                             f.jump(&jump_if_object);
                         }
                     }
                     Err(e) => {
-                        let mut to_remove = vec![rhs_idx, prop_idx, base_idx];
                         if offset > 0 {
-                            to_remove.push(len - 1);
+                            f.valstack[base_idx] = base;
+                            let mut to_remove = [rhs_idx, prop_idx, len - 1];
+                            remove_stack_indices(&mut f.valstack, &mut to_remove);
+                        } else {
+                            let mut to_remove = [rhs_idx, prop_idx, base_idx];
+                            remove_stack_indices(&mut f.valstack, &mut to_remove);
                         }
-                        remove_stack_indices(&mut f.valstack, to_remove.as_mut_slice());
                         return push_error_cold(e);
                     }
                 }

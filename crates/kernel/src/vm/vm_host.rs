@@ -19,7 +19,7 @@ use std::{
 use tracing::{debug, error, warn};
 
 use moor_common::{
-    model::{ObjFlag, ResolvedVerb, TaskPermissions},
+    model::{ObjFlag, ResolvedVerb, TaskPermissions, VerbFlag},
     tasks::{AbortLimitReason, TaskId},
     util::BitEnum,
 };
@@ -570,7 +570,8 @@ impl VmHost {
                     &activation.this,
                     verb_name,
                     verb_definer,
-                );
+                )
+                .with_debug(activation.verbdef.flags().contains(VerbFlag::Debug));
                 let result = moo_frame_execute(
                     &mut host,
                     tick_slice,

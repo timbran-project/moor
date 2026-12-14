@@ -878,15 +878,26 @@ impl List {
     }
 
     pub fn range_set_owned(self, from: isize, to: isize, with: &Var) -> Result<Var, Error> {
+        self.try_range_set_owned(from, to, with).map_err(|(_, e)| e)
+    }
+
+    /// Like `range_set_owned`, returning the unmodified `List` on error.
+    pub fn try_range_set_owned(
+        self,
+        from: isize,
+        to: isize,
+        with: &Var,
+    ) -> Result<Var, (Self, Error)> {
         let Some(with_val) = with.as_list() else {
-            return Err(E_TYPE.msg("attempt to set range with non-list"));
+            return Err((self, E_TYPE.msg("attempt to set range with non-list")));
         };
 
         let base_len = self.len();
         if from < 0 {
-            return Err(
-                E_RANGE.with_msg(|| format!("attempt to set range with negative index {from}"))
-            );
+            return Err((
+                self,
+                E_RANGE.with_msg(|| format!("attempt to set range with negative index {from}")),
+            ));
         }
 
         // 1..0 is a "special" MOO-ism for front insertion.
@@ -898,12 +909,15 @@ impl List {
         let to = usize::try_from(to).unwrap_or(0);
 
         if from > base_len + 1 {
-            return Err(E_RANGE.with_msg(|| {
-                format!(
-                    "attempt to set range with index {} in list of length {base_len}",
-                    from + 1
-                )
-            }));
+            return Err((
+                self,
+                E_RANGE.with_msg(|| {
+                    format!(
+                        "attempt to set range with index {} in list of length {base_len}",
+                        from + 1
+                    )
+                }),
+            ));
         }
 
         let to = if base_len == 0 {
