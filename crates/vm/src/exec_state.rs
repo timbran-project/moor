@@ -356,6 +356,9 @@ impl ExecState {
         });
 
         warn!(error = ?error, verb = ?verb_this_name, "Pushing error from !d verb");
+        if let Frame::Moo(frame) = &mut self.top_mut().frame {
+            frame.skip_failed_assignment_writes();
+        }
         self.set_return_value(v_error(error));
         ExecutionResult::More
     }

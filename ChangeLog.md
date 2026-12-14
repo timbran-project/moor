@@ -77,9 +77,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- In `!d` verbs, a failed index, range, property, or flyweight expression (such as `a[1] = 2`,
-  `a[1..2] = {2}`, or `obj.missing = 1`) no longer crashes the task; failed assignments leave the
-  variable unchanged and evaluate to the error value as expected.
+- In verbs without the debug flag (`!d`), failed index, range, property and flyweight expressions
+  now return an error value without crashing the task. Failed nested assignments no longer insert
+  map entries or override inherited properties.
 - A line sent while a task is between one `read()` and the next no longer runs as a command. The
   telnet and web hosts used to stop holding lines 10 seconds after a command started, or as soon as
   any earlier task of the connection ended, so a verb that reads many lines could lose some to the

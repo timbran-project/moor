@@ -1857,9 +1857,6 @@ pub fn moo_frame_execute<H: VmHost>(
                             f.valstack[base_idx] = base;
                             let mut to_remove = [rhs_idx, prop_idx, len - 1];
                             remove_stack_indices(&mut f.valstack, &mut to_remove);
-                            if should_jump {
-                                f.jump(&jump_if_object);
-                            }
                         } else {
                             let mut to_remove = [rhs_idx, prop_idx, base_idx];
                             remove_stack_indices(&mut f.valstack, &mut to_remove);

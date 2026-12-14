@@ -3453,6 +3453,101 @@ return 99;"#;
     }
 
     #[test]
+    fn non_debug_failed_nested_assignment_preserves_local_map() {
+        let source = "m = []; x = (m[1][2] = 3); return {m, x};";
+        let program = compile(source, CompileOptions::default()).unwrap();
+        assert!(program.main_vector().iter().any(|op| matches!(
+            op,
+            moor_compiler::Op::PushClear(_) | moor_compiler::Op::PushClearScope0Local(_)
+        )));
+        assert_eq!(
+            run_moo_non_debug(source),
+            Ok(v_list(&[v_map(&[]), v_err(E_TYPE)]))
+        );
+    }
+
+    #[test]
+    fn non_debug_failed_nested_assignment_preserves_property_map() {
+        assert_eq!(
+            run_moo_non_debug(
+                r#"
+                add_property(#0, "m", [], {#0, "rw"});
+                x = (#0.m[1][2] = 3);
+                return {#0.m, x};
+            "#
+            ),
+            Ok(v_list(&[v_map(&[]), v_err(E_TYPE)]))
+        );
+    }
+
+    #[test]
+    fn non_debug_failed_assignment_keeps_inherited_property_clear() {
+        assert_eq!(
+            run_moo_non_debug(
+                r#"
+                parent_obj = create(#-1);
+                add_property(parent_obj, "p", 1, {#0, "rw"});
+                child = create(parent_obj);
+                x = (child.p[1] = 2);
+                parent_obj.p = 9;
+                return {x, is_clear_property(child, "p"), child.p};
+            "#
+            ),
+            Ok(v_list(&[v_err(E_TYPE), v_int(1), v_int(9)]))
+        );
+    }
+
+    #[test]
+    fn non_debug_failed_property_write_skips_enclosing_targets() {
+        assert_eq!(
+            run_moo_non_debug(
+                r#"
+                m = [];
+                x = (m[1].p = 3);
+                add_property(#0, "ref", #0, {#0, "rw"});
+                y = (#0.ref.missing = 4);
+                return {m, x, y};
+            "#
+            ),
+            Ok(v_list(&[
+                v_map(&[]),
+                v_err(E_TYPE),
+                v_err(moor_var::E_PROPNF)
+            ]))
+        );
+    }
+
+    #[test]
+    fn non_debug_failed_assignment_preserves_rhs_side_effects() {
+        // The index assignment must not put the old base back over the new value of a.
+        assert_eq!(
+            run_moo_non_debug("a = 1; x = (a[1] = (a = 9)); return {a, x};"),
+            Ok(v_list(&[v_int(9), v_err(E_TYPE)]))
+        );
+    }
+
+    #[test]
+    fn non_debug_failed_assignment_only_skips_its_own_writes() {
+        // A failed range write skips both enclosing index writes. Its error is
+        // still a legitimate value for a separate assignment.
+        assert_eq!(
+            run_moo_non_debug(
+                r#"
+                m = [1 -> []];
+                out = [];
+                out[1] = (m[1][2][1..2] = {3});
+                out[2] = E_RANGE;
+                return {m, out};
+            "#
+            ),
+            Ok(v_list(&[
+                v_map(&[(v_int(1), v_map(&[]))]),
+                v_map(&[(v_int(1), v_err(E_TYPE)), (v_int(2), v_err(E_RANGE))]),
+            ]))
+        );
+    }
+
+    #[test]
     fn non_debug_failed_assignments_and_accesses_preserve_stack() {
         use moor_var::{E_INVIND, E_PROPNF};
 
