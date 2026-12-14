@@ -2736,6 +2736,49 @@ mod tests {
         assert!(serialized.is_ok());
     }
 
+    fn round_trip_scope(scope: &KernelScopeType) -> KernelScopeType {
+        use planus::{ReadAsRoot, WriteAsOffset};
+
+        let stored = scope_type_to_flatbuffer(scope).unwrap();
+        let mut builder = planus::Builder::new();
+        let offset = stored.prepare(&mut builder);
+        let bytes = builder.finish(offset, None);
+        scope_type_from_ref(fb::ScopeTypeRef::read_as_root(bytes).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn restored_object_key_loop_visits_negative_key_after_zero() {
+        use moor_var::Associative;
+
+        // A saved loop over [#0 -> 1, #-1 -> 2] has already visited #0.
+        let scope = KernelScopeType::ForSequence {
+            sequence: moor_var::v_map(&[
+                (v_obj(SYSTEM_OBJECT), v_int(1)),
+                (v_obj(NOTHING), v_int(2)),
+            ]),
+            current_index: 1,
+            current_key: Some(v_obj(SYSTEM_OBJECT)),
+            value_bind: Name(0, 0, 0),
+            key_bind: Some(Name(1, 0, 0)),
+            end_label: Label(0),
+        };
+        let restored = round_trip_scope(&scope);
+        let KernelScopeType::ForSequence {
+            sequence,
+            current_index,
+            current_key: Some(current_key),
+            ..
+        } = restored
+        else {
+            panic!("expected a for-sequence scope");
+        };
+        assert_eq!(current_index, 1);
+        // The 2.0 VM advances a map loop from its saved key.
+        let map = sequence.as_map().unwrap();
+        let next = map.next_after(&current_key, false).unwrap();
+        assert_eq!(next, (v_obj(NOTHING), v_int(2)));
+    }
+
     #[test]
     fn suspended_frame_restores_pending_and_active_static_handlers() {
         use planus::{ReadAsRoot, WriteAsOffset};

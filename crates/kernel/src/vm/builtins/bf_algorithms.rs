@@ -1664,7 +1664,7 @@ fn constraint_holds(
     let mut ordering = left
         .compare(right)
         .map_err(|_| BfErr::ErrValue(E_TYPE.msg("term_query() cannot order these values")))?;
-    if options.case_sensitive {
+    if options.case_sensitive && left.is_string() {
         ordering = left.cmp_case_sensitive(right);
     }
     Ok(if op == *LT_SYM {
@@ -3885,6 +3885,32 @@ mod tests {
             ends.contains(&v_int(6)),
             "a join through the index binds the second goal from the first: {ends:?}"
         );
+    }
+
+    #[test]
+    fn term_query_case_sensitivity_only_changes_string_ordering() {
+        use moor_var::v_objid;
+
+        for case_sensitive in [false, true] {
+            let options = query_options(|options| {
+                options.constraints = true;
+                options.term.case_sensitive = case_sensitive;
+            });
+            let less = |left, right| {
+                let found = query_with_options(
+                    term("lt", &[left, right]),
+                    vec![],
+                    vec![],
+                    TermBindings::default(),
+                    options,
+                )
+                .unwrap();
+                !solutions(found).is_empty()
+            };
+            assert!(less(v_objid(-1), v_objid(0)));
+            assert!(!less(v_objid(0), v_objid(-1)));
+            assert_eq!(less(v_str("A"), v_str("a")), case_sensitive);
+        }
     }
 
     #[test]
