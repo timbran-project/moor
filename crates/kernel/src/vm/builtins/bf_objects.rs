@@ -804,10 +804,9 @@ fn bf_recycle(bf_args: &mut BfCallState<'_>) -> Result<BfRet, BfErr> {
                     let Some(head_obj) = head_obj.as_object() else {
                         panic!("Invalid trampoline argument for bf_recycle");
                     };
-                    // :exitfunc *should* exist because we looked for it earlier, and we're supposed to
-                    // be transactionally isolated. But :recycle or an earlier :exitfunc may have
-                    // removed it or recycled the contained object, so skip if dispatch fails.
-                    let Ok(Some(verb_result)) = with_current_transaction(|world_state| {
+                    // :recycle or an earlier :exitfunc may have removed the verb or
+                    // recycled the contained object since the initial lookup.
+                    let Some(verb_result) = with_current_transaction(|world_state| {
                         world_state.dispatch_verb(
                             &bf_args.task_permissions(),
                             VerbDispatch::new(
@@ -815,8 +814,9 @@ fn bf_recycle(bf_args: &mut BfCallState<'_>) -> Result<BfRet, BfErr> {
                                 DispatchFlagsSource::Permissions,
                             ),
                         )
-                    }) else {
-                        // If there's no :exitfunc, advance to the next object in `contents`.
+                    })
+                    .map_err(world_state_bf_err)?
+                    else {
                         continue 'inner;
                     };
                     let bf_frame = bf_args.bf_frame_mut();
