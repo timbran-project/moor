@@ -53,6 +53,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reappeared. They are now discarded on the first move, as in LambdaMOO, and the properties are
   inherited clear on return. Properties from ancestors that the old and new parent share keep their
   values.
+- MOO comparisons now treat negative object numbers as less than zero. For example, `#-1 < #0` now
+  returns true. Map key order is unchanged.
 - `break` and `continue` can name the key variable of a `for value, key in (...)` loop, as well as
   the value variable. ToastStunt allows this, so code that uses it now compiles without changes.
 - The compile error for a `break` or `continue` with a bad loop name now reads

@@ -1568,18 +1568,18 @@ impl Var {
     /// (case-insensitively). Integers and floats are distinct types here, just
     /// as they are for `==`; lists and everything else raise `E_TYPE`.
     pub fn compare(&self, v: &Self) -> Result<Ordering, Error> {
-        let orderable = matches!(
-            (self.variant(), v.variant()),
+        match (self.variant(), v.variant()) {
+            // MOO compares signed object numbers. Keep Obj::Ord stable for stored map keys.
+            (Variant::Obj(lhs), Variant::Obj(rhs)) if lhs.is_oid() && rhs.is_oid() => {
+                Ok(lhs.id().cmp(&rhs.id()))
+            }
             (Variant::Int(_), Variant::Int(_))
-                | (Variant::Float(_), Variant::Float(_))
-                | (Variant::Str(_), Variant::Str(_))
-                | (Variant::Obj(_), Variant::Obj(_))
-                | (Variant::Err(_), Variant::Err(_))
-        );
-        if !orderable {
-            return Err(E_TYPE.msg("these values cannot be ordered"));
+            | (Variant::Float(_), Variant::Float(_))
+            | (Variant::Str(_), Variant::Str(_))
+            | (Variant::Obj(_), Variant::Obj(_))
+            | (Variant::Err(_), Variant::Err(_)) => Ok(self.cmp(v)),
+            _ => Err(E_TYPE.msg("these values cannot be ordered")),
         }
-        Ok(self.cmp(v))
     }
 
     pub fn eq_case_sensitive(&self, other: &Var) -> bool {
@@ -2183,6 +2183,22 @@ mod tests {
     fn test_ordering() {
         assert!(Var::mk_integer(1) < Var::mk_integer(2));
         assert!(Var::mk_none() < Var::mk_integer(0));
+    }
+
+    #[test]
+    fn signed_object_comparison_preserves_other_object_kinds() {
+        let ordered = [
+            v_objid(i32::MIN),
+            v_objid(-1),
+            v_objid(0),
+            v_objid(i32::MAX),
+            v_obj(Obj::mk_uuobjid(crate::UuObjid::new(1, 0, 1))),
+            v_obj(Obj::mk_anonymous(crate::AnonymousObjid::new(1, 0, 1))),
+        ];
+        for [left, right] in ordered.array_windows() {
+            assert_eq!(left.compare(right), Ok(Ordering::Less));
+            assert_eq!(right.compare(left), Ok(Ordering::Greater));
+        }
     }
 
     #[test]

@@ -2663,6 +2663,14 @@ mod tests {
     }
 
     #[test]
+    fn object_comparisons_use_signed_numbers() {
+        assert_eq!(
+            run_moo("return {#-1 < #0, #0 > #-1, #-2 <= #-1, #-1 >= #0};"),
+            Ok(v_list(&[v_int(1), v_int(1), v_int(1), v_int(0)]))
+        );
+    }
+
+    #[test]
     fn test_for_range_with_objects() {
         assert_eq!(
             run_moo(r#"x = {}; for o in [#1..#5]; x = {@x, o}; endfor; return x;"#),
