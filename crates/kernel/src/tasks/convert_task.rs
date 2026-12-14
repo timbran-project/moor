@@ -2743,9 +2743,18 @@ mod tests {
         assert!(serialized.is_ok());
     }
 
+    fn round_trip_scope(scope: &KernelScopeType) -> KernelScopeType {
+        use planus::{ReadAsRoot, WriteAsOffset};
+
+        let stored = scope_type_to_flatbuffer(scope).unwrap();
+        let mut builder = planus::Builder::new();
+        let offset = stored.prepare(&mut builder);
+        let bytes = builder.finish(offset, None);
+        scope_type_from_ref(fb::ScopeTypeRef::read_as_root(bytes).unwrap()).unwrap()
+    }
+
     #[test]
     fn a_restored_map_loop_finds_its_place_from_the_key() {
-        use planus::{ReadAsRoot, WriteAsOffset};
         let key = |n: i64| moor_var::v_int(n);
         let map = moor_var::v_map(&[(key(10), key(1)), (key(20), key(2)), (key(30), key(3))]);
         // The stored position disagrees with the stored key, as it would if the keys came back
@@ -2764,17 +2773,44 @@ mod tests {
                 key_bind: None,
                 end_label: Label(0),
             };
-            let stored = scope_type_to_flatbuffer(&scope).unwrap();
-            let mut builder = planus::Builder::new();
-            let offset = stored.prepare(&mut builder);
-            let bytes = builder.finish(offset, None);
-            let restored =
-                scope_type_from_ref(fb::ScopeTypeRef::read_as_root(bytes).unwrap()).unwrap();
+            let restored = round_trip_scope(&scope);
             let KernelScopeType::ForSequence { current_index, .. } = restored else {
                 panic!("expected a for-sequence scope");
             };
             assert_eq!(current_index, expected_index);
         }
+    }
+
+    #[test]
+    fn restored_object_key_loop_visits_negative_key_after_zero() {
+        // A saved loop over [#0 -> 1, #-1 -> 2] has already visited #0.
+        let scope = KernelScopeType::ForSequence {
+            sequence: moor_var::v_map(&[
+                (v_obj(SYSTEM_OBJECT), v_int(1)),
+                (v_obj(NOTHING), v_int(2)),
+            ]),
+            current_index: 1,
+            current_key: Some(v_obj(SYSTEM_OBJECT)),
+            value_bind: Name(0, 0, 0),
+            key_bind: Some(Name(1, 0, 0)),
+            end_label: Label(0),
+        };
+        let restored = round_trip_scope(&scope);
+        let KernelScopeType::ForSequence {
+            sequence,
+            current_index,
+            ..
+        } = restored
+        else {
+            panic!("expected a for-sequence scope");
+        };
+        let remaining: Vec<_> = sequence
+            .as_map()
+            .unwrap()
+            .iter()
+            .skip(current_index)
+            .collect();
+        assert_eq!(remaining, [(v_obj(NOTHING), v_int(2))]);
     }
 
     #[test]
