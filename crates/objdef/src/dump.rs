@@ -608,7 +608,7 @@ impl<'a> ObjectDumpSink<'a> {
         })
     }
 
-    fn target_directory(&mut self, hierarchy: &[String]) -> Result<PathBuf, ObjectDumpError> {
+    fn target_directory(&mut self, hierarchy: &[String]) -> std::io::Result<PathBuf> {
         if let Some(path) = self.directories.get(hierarchy) {
             return Ok(path.clone());
         }
@@ -626,41 +626,43 @@ impl<'a> ObjectDumpSink<'a> {
         self.write_validated_object(object)
     }
 
-    fn write_validated_object(&mut self, object: &ObjectDefinition) -> Result<(), ObjectDumpError> {
-        let mut hierarchy = self
-            .hierarchies
-            .get(&object.oid)
-            .cloned()
-            .unwrap_or_default();
-        let target_dir = match self.target_directory(&hierarchy) {
-            Ok(path) => path,
-            Err(ObjectDumpError::Io(err)) if err.kind() == ErrorKind::InvalidFilename => {
-                warn!(object = %object.oid, field = "import_export_hierarchy", %err, "Cannot use hierarchy, using the export directory");
-                hierarchy.clear();
-                self.directory_path.to_path_buf()
-            }
-            Err(err) => return Err(err),
-        };
+    /// Return the file and whether it already contains anonymous objects.
+    fn open_object_file(
+        &mut self,
+        object: &ObjectDefinition,
+        hierarchy: &[String],
+    ) -> std::io::Result<(File, bool)> {
+        let dir = self.target_directory(hierarchy)?;
         if !object.oid.is_anonymous() {
-            let path = target_dir.join(regular_object_file_name(object, self.file_names));
-            let mut file = File::create_new(path)?;
-            return crate::write::write_validated_dump_object(
-                self.index_names,
-                self.code_names,
-                object,
-                self.options,
-                &mut file,
-            );
+            let path = dir.join(regular_object_file_name(object, self.file_names));
+            return Ok((File::create_new(path)?, false));
         }
 
-        let anonymous_path = target_dir.join("_anonymous_objects.moo");
-        let first_in_hierarchy = self.written_anonymous_hierarchies.insert(hierarchy);
-        let mut file = if first_in_hierarchy {
-            File::create(anonymous_path)?
-        } else {
-            OpenOptions::new().append(true).open(anonymous_path)?
+        let path = dir.join("_anonymous_objects.moo");
+        if self.written_anonymous_hierarchies.contains(hierarchy) {
+            return Ok((OpenOptions::new().append(true).open(path)?, true));
+        }
+        let file = File::create(path)?;
+        self.written_anonymous_hierarchies
+            .insert(hierarchy.to_vec());
+        Ok((file, false))
+    }
+
+    fn write_validated_object(&mut self, object: &ObjectDefinition) -> Result<(), ObjectDumpError> {
+        let hierarchy = self
+            .hierarchies
+            .get(&object.oid)
+            .map_or(&[][..], Vec::as_slice);
+        // The directory may fit even when adding the filename exceeds the path limit.
+        let (mut file, append) = match self.open_object_file(object, hierarchy) {
+            Ok(opened) => opened,
+            Err(err) if err.kind() == ErrorKind::InvalidFilename && !hierarchy.is_empty() => {
+                warn!(object = %object.oid, field = "import_export_hierarchy", %err, "Cannot use hierarchy, using the export directory");
+                self.open_object_file(object, &[])?
+            }
+            Err(err) => return Err(err.into()),
         };
-        if !first_in_hierarchy {
+        if append {
             writeln!(file)?;
         }
         crate::write::write_validated_dump_object(
@@ -2515,6 +2517,59 @@ mod tests {
                 .get_object_metadata(&SYSTEM_OBJECT)
                 .unwrap()
                 .contains(&(import_export_hierarchy(), v_str("areas/lobby")))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn export_retries_when_only_the_complete_file_path_is_too_long() {
+        use crate::{import_export_hierarchy, import_export_id};
+        use moor_var::NOTHING;
+
+        let out = tempfile::tempdir().unwrap();
+        // Linux accepts the directory but neither filename fits in a 4096-byte path.
+        let mut dir = out.path().to_path_buf();
+        while dir.as_os_str().len() < 4078 {
+            dir.push("a".repeat((4078 - dir.as_os_str().len()).min(200)));
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let hierarchy = dir.strip_prefix(out.path()).unwrap().to_str().unwrap();
+        let id = "a_regular_object_with_a_long_filename";
+
+        let (db, _) = TxDB::try_open(None, DatabaseConfig::default()).unwrap();
+        let mut tx = db.new_world_state().unwrap();
+        let perms = system_permissions();
+        for (kind, nested) in [
+            (ObjectKind::NextObjid, true),
+            (ObjectKind::Anonymous, false),
+            (ObjectKind::Anonymous, true),
+            (ObjectKind::Anonymous, true),
+        ] {
+            let oid = tx
+                .create_object(&perms, &NOTHING, &SYSTEM_OBJECT, BitEnum::new(), kind)
+                .unwrap();
+            if oid == SYSTEM_OBJECT {
+                tx.set_object_metadata(&perms, &oid, import_export_id(), v_str(id))
+                    .unwrap();
+            }
+            if nested {
+                tx.set_object_metadata(&perms, &oid, import_export_hierarchy(), v_str(hierarchy))
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+
+        dump_snapshot_object_definitions(db.create_snapshot().unwrap().as_ref(), out.path())
+            .unwrap();
+        assert!(out.path().join(format!("{id}.moo")).is_file());
+        let restored = import_directories(&[out.path().to_path_buf()]);
+        let snapshot = restored.create_snapshot().unwrap();
+        assert_eq!(snapshot.begin_export(&[]).unwrap().object_count(), 4);
+        assert!(
+            snapshot
+                .get_object_metadata(&SYSTEM_OBJECT)
+                .unwrap()
+                .contains(&(import_export_hierarchy(), v_str(hierarchy)))
         );
     }
 

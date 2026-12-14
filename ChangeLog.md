@@ -77,9 +77,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- Objdef checkpoints now warn and use a safe filename or directory when an object's export metadata
-  would write outside the export directory or overwrite another object. Hierarchies such as
-  `"areas/lobby"` still work.
 - A line sent while a task is between one `read()` and the next no longer runs as a command. The
   telnet and web hosts used to stop holding lines 10 seconds after a command started, or as soon as
   any earlier task of the connection ended, so a verb that reads many lines could lose some to the
@@ -97,6 +94,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `contents` failed with `E_INVIND`. When an existing database is opened, entries left by earlier
   versions are removed, and objects whose location does not exist are moved to `#-1`. The server log
   reports how many were repaired (#680).
+- Objdef checkpoints now warn and use a safe filename or directory when an object's export metadata
+  would write outside the export directory or overwrite another object. Hierarchies such as
+  `"areas/lobby"` still work.
 - Checkpoint exports now read directly from the published in-memory world state instead of holding a
   Fjall storage snapshot. Long exports no longer pin old Fjall journals and data files or inflate
   disk usage while writes continue (#672).
