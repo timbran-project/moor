@@ -3417,4 +3417,27 @@ return 99;"#;
             Ok(v_list(&[v_int(0), v_int(1), v_int(2), v_int(3)]))
         );
     }
+
+    #[test]
+    fn recycle_skips_contained_object_that_lost_exitfunc_during_recycle() {
+        let result = run_moo(
+            r##"
+            #0.test = {};
+            container = create(#-1);
+            b = create(#-1);
+            c = create(#-1);
+            add_verb(b, {#0, "rxd", "exitfunc"}, {"this", "none", "this"});
+            set_verb_code(b, "exitfunc", {"#0.test = {@#0.test, \"b\"};"});
+            add_verb(c, {#0, "rxd", "exitfunc"}, {"this", "none", "this"});
+            set_verb_code(c, "exitfunc", {"#0.test = {@#0.test, \"c\"};"});
+            move(b, container);
+            move(c, container);
+            add_verb(container, {#0, "rxd", "recycle"}, {"this", "none", "this"});
+            set_verb_code(container, "recycle", {tostr("delete_verb(", b, ", \"exitfunc\");")});
+            recycle(container);
+            return {valid(container), #0.test};
+            "##,
+        );
+        assert_eq!(result, Ok(v_list(&[v_int(0), v_list(&[v_str("c")])])));
+    }
 }

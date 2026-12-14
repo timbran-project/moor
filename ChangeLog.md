@@ -80,6 +80,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `pcre_match()` no longer hangs and runs out of memory on patterns that can match an empty string
   (such as `""` or `"a*"`), and `pcre_replace()` no longer crashes on global empty-match
   replacements in strings with non-ASCII characters (such as `pcre_replace("é", "s//X/g")`).
+- `recycle()` no longer hangs when an object's `:recycle()` verb removes `:exitfunc` from, or
+  recycles, one of its contents.
 - A line sent while a task is between one `read()` and the next no longer runs as a command. The
   telnet and web hosts used to stop holding lines 10 seconds after a command started, or as soon as
   any earlier task of the connection ended, so a verb that reads many lines could lose some to the
