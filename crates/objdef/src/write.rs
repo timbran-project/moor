@@ -588,9 +588,10 @@ fn exported_metadata(
     let package = crate::package::package_key();
     let packages = crate::package::packages_key();
     let unpackaged = crate::package::unpackaged_directory_key();
-    metadata.iter().filter(move |(key, _)| {
+    metadata.iter().filter(move |(key, value)| {
         (options.include_baselines || *key != Symbol::mk(crate::review::BASE_KEY))
-            && *key != package
+            // An unusable package name is not represented by a directory. Keep it as metadata.
+            && (*key != package || crate::dump::export_package_name(value).is_none())
             && *key != packages
             && *key != unpackaged
     })

@@ -27,20 +27,18 @@ use moor_common::model::{
 };
 use moor_compiler::{
     NAMESPACE_SEPARATOR, ObjPropDef, ObjPropOverride, ObjVerbDef, ObjectDefinition,
-    PackageDeclaration,
+    PackageDeclaration, is_package_name,
 };
 use moor_var::{NOTHING, Obj, SYSTEM_OBJECT, Symbol, Var, v_int};
 use std::{
     collections::{HashMap, HashSet},
     fs::{File, OpenOptions},
-    io::Write,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use thiserror::Error;
-use tracing::info;
-#[cfg(test)]
-use tracing::warn;
+use tracing::{info, warn};
 
 /// Controls which bookkeeping is included in an objdef export.
 #[derive(Clone, Copy, Debug)]
@@ -303,42 +301,52 @@ struct ObjectExportIdentity {
     package: Option<String>,
 }
 
-impl ObjectExportIdentity {
-    #[cfg(test)]
-    fn from_definition(definition: &ObjectDefinition) -> Self {
-        Self {
-            oid: definition.oid,
-            parent: definition.parent,
-            export_id: metadata_string(definition, import_export_id()),
-            hierarchy: extract_hierarchy_path(definition),
-            package: metadata_string(definition, package_key()),
-        }
-    }
+// Leave space for the extension when using an ID as a filename.
+const MAX_COMPONENT_BYTES: usize = 255;
 
-    fn from_metadata(metadata: &SnapshotExportMetadata) -> Self {
-        let export_id = metadata
-            .values
-            .iter()
-            .find(|(key, _)| *key == import_export_id())
-            .and_then(|(_, value)| string_or_symbol_to_string(value));
-        let hierarchy = metadata
-            .values
-            .iter()
-            .find(|(key, _)| *key == import_export_hierarchy())
-            .map(|(_, value)| hierarchy_path_from_value(value))
+pub(crate) fn export_package_name(value: &Var) -> Option<String> {
+    string_or_symbol_to_string(value)
+        .filter(|name| is_package_name(name) && name.len() <= MAX_COMPONENT_BYTES)
+}
+
+impl ObjectExportIdentity {
+    fn new(oid: Obj, parent: Obj, metadata: &[(Symbol, Var)]) -> Self {
+        let get = |key| metadata.iter().find(|(k, _)| *k == key).map(|(_, v)| v);
+        let package = get(package_key()).and_then(|value| {
+            let name = export_package_name(value);
+            if name.is_none() {
+                warn!(object = %oid, field = "objdef_package", "Invalid package name, exporting as unpackaged");
+            }
+            name
+        });
+        let export_id = get(import_export_id()).and_then(|value| {
+            // Bare constants use the same grammar as package names. An invalid
+            // constant would make the dump impossible to reload.
+            let id = string_or_symbol_to_string(value).filter(|s| is_package_name(s));
+            if id.is_none() {
+                warn!(object = %oid, field = "import_export_id", "Invalid export ID, using object number");
+            }
+            id
+        });
+        let hierarchy = get(import_export_hierarchy())
+            .map(|value| hierarchy_path_from_value(oid, value))
             .unwrap_or_default();
-        let package = metadata
-            .values
-            .iter()
-            .find(|(key, _)| *key == package_key())
-            .and_then(|(_, value)| string_or_symbol_to_string(value));
         Self {
-            oid: metadata.oid,
-            parent: metadata.parent,
+            oid,
+            parent,
             export_id,
             hierarchy,
             package,
         }
+    }
+
+    #[cfg(test)]
+    fn from_definition(definition: &ObjectDefinition) -> Self {
+        Self::new(definition.oid, definition.parent, &definition.metadata)
+    }
+
+    fn from_metadata(metadata: &SnapshotExportMetadata) -> Self {
+        Self::new(metadata.oid, metadata.parent, &metadata.values)
     }
 }
 
@@ -369,7 +377,7 @@ fn extract_object_constants_from_identities(
     let mut packages: HashMap<Obj, &str> = HashMap::new();
     for identity in identities {
         if let Some(id) = &identity.export_id {
-            id_values.insert(identity.oid, id.clone());
+            id_values.insert(identity.oid, id.to_ascii_uppercase());
         }
         if let Some(package) = &identity.package {
             packages.insert(identity.oid, package.as_str());
@@ -432,52 +440,63 @@ fn extract_object_constants_from_identities(
             continue;
         }
 
-        let constant_name = qualify(&identity.oid, &id_str.to_ascii_uppercase());
-        let file_name = id_str.to_lowercase();
+        let constant_name = qualify(&identity.oid, id_str);
+        let file_name = id_str.to_ascii_lowercase();
         index_names.insert(identity.oid, constant_name);
-        file_names.insert(identity.oid, file_name);
+        if matches!(
+            file_name.as_str(),
+            "constants" | "package" | "_anonymous_objects"
+        ) || file_name.len() + ".moo".len() > MAX_COMPONENT_BYTES
+        {
+            warn!(object = %identity.oid, field = "import_export_id", "Reserved or long filename, using object number");
+        } else {
+            file_names.insert(identity.oid, file_name);
+        }
+    }
+
+    // Reserve explicit IDs before assigning fallback names, regardless of write order.
+    // A hyphen cannot occur in an ID. The metadata pass does not yet know player flags.
+    for identity in identities {
+        let oid = identity.oid;
+        if oid.is_anonymous() || file_names.contains_key(&oid) {
+            continue;
+        }
+        if ["OBJECT", "PLAYER"].iter().any(|prefix| {
+            value_counts.contains_key(&qualify(&oid, &format!("{prefix}_{}", oid.as_u64())))
+        }) {
+            warn!(object = %oid, field = "import_export_id", "Generated filename conflicts with an export ID, using a unique filename");
+            file_names.insert(oid, format!("object-{}", oid.as_u64()));
+        }
     }
 
     (index_names, file_names)
 }
 
-/// Extract hierarchy path from an object's import_export_hierarchy metadata.
-/// Returns a vector of path components, or empty vector if no hierarchy is set
-#[cfg(test)]
-fn extract_hierarchy_path(od: &ObjectDefinition) -> Vec<String> {
-    let import_export_hierarchy_sym = import_export_hierarchy();
-    let Some(value) = metadata_value(od, import_export_hierarchy_sym) else {
-        return Vec::new();
+fn usable_directory(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
+        && !name.contains(['/', '\\', ':'])
+        && !name.chars().any(char::is_control)
+        && name.len() <= MAX_COMPONENT_BYTES
+        // A directory must not take the name of an output file.
+        && !name.ends_with(".moo")
+        && name != "manifest.json"
+}
+
+fn hierarchy_path_from_value(oid: Obj, value: &Var) -> Vec<String> {
+    let components = if let Some(list) = value.as_list() {
+        list.iter()
+            .map(|v| string_or_symbol_to_string(&v))
+            .collect::<Option<Vec<_>>>()
+    } else {
+        string_or_symbol_to_string(value).map(|s| s.split('/').map(str::to_owned).collect())
     };
-
-    hierarchy_path_from_value(value)
-}
-
-fn hierarchy_path_from_value(value: &Var) -> Vec<String> {
-    if let Some(list) = value.as_list() {
-        return list
-            .iter()
-            .filter_map(|value| string_or_symbol_to_string(&value))
-            .collect();
+    if let Some(parts) = components
+        && parts.iter().all(|part| usable_directory(part))
+    {
+        return parts;
     }
-    if let Some(s) = string_or_symbol_to_string(value) {
-        return vec![s];
-    }
-
+    warn!(object = %oid, field = "import_export_hierarchy", "Invalid hierarchy, using the export directory");
     Vec::new()
-}
-
-#[cfg(test)]
-fn metadata_string(od: &ObjectDefinition, key: Symbol) -> Option<String> {
-    metadata_value(od, key).and_then(string_or_symbol_to_string)
-}
-
-#[cfg(test)]
-fn metadata_value(od: &ObjectDefinition, key: Symbol) -> Option<&Var> {
-    od.metadata
-        .iter()
-        .find(|(metadata_key, _)| *metadata_key == key)
-        .map(|(_, value)| value)
 }
 
 fn string_or_symbol_to_string(value: &Var) -> Option<String> {
@@ -516,19 +535,11 @@ pub fn collect_transaction_index_names(
     let mut identities = Vec::new();
     for oid in world.all_objects()?.iter() {
         let metadata = world.object_metadata(permissions, &oid)?;
-        identities.push(ObjectExportIdentity {
+        identities.push(ObjectExportIdentity::new(
             oid,
-            parent: world.parent_of(permissions, &oid)?,
-            export_id: metadata
-                .iter()
-                .find(|(key, _)| *key == import_export_id())
-                .and_then(|(_, value)| string_or_symbol_to_string(value)),
-            hierarchy: Vec::new(),
-            package: metadata
-                .iter()
-                .find(|(key, _)| *key == package_key())
-                .and_then(|(_, value)| string_or_symbol_to_string(value)),
-        });
+            world.parent_of(permissions, &oid)?,
+            &metadata,
+        ));
     }
     Ok(extract_object_constants_from_identities(&identities).0)
 }
@@ -600,7 +611,7 @@ impl<'a> ObjectDumpSink<'a> {
         })
     }
 
-    fn target_directory(&mut self, hierarchy: &[String]) -> Result<PathBuf, ObjectDumpError> {
+    fn target_directory(&mut self, hierarchy: &[String]) -> std::io::Result<PathBuf> {
         if let Some(path) = self.directories.get(hierarchy) {
             return Ok(path.clone());
         }
@@ -618,33 +629,43 @@ impl<'a> ObjectDumpSink<'a> {
         self.write_validated_object(object)
     }
 
+    /// Return the file and whether it already contains anonymous objects.
+    fn open_object_file(
+        &mut self,
+        object: &ObjectDefinition,
+        hierarchy: &[String],
+    ) -> std::io::Result<(File, bool)> {
+        let dir = self.target_directory(hierarchy)?;
+        if !object.oid.is_anonymous() {
+            let path = dir.join(regular_object_file_name(object, self.file_names));
+            return Ok((File::create_new(path)?, false));
+        }
+
+        let path = dir.join("_anonymous_objects.moo");
+        if self.written_anonymous_hierarchies.contains(hierarchy) {
+            return Ok((OpenOptions::new().append(true).open(path)?, true));
+        }
+        let file = File::create(path)?;
+        self.written_anonymous_hierarchies
+            .insert(hierarchy.to_vec());
+        Ok((file, false))
+    }
+
     fn write_validated_object(&mut self, object: &ObjectDefinition) -> Result<(), ObjectDumpError> {
         let hierarchy = self
             .hierarchies
             .get(&object.oid)
-            .cloned()
-            .unwrap_or_default();
-        let target_dir = self.target_directory(&hierarchy)?;
-        if !object.oid.is_anonymous() {
-            let path = target_dir.join(regular_object_file_name(object, self.file_names));
-            let mut file = File::create(path)?;
-            return crate::write::write_validated_dump_object(
-                self.index_names,
-                self.code_names,
-                object,
-                self.options,
-                &mut file,
-            );
-        }
-
-        let anonymous_path = target_dir.join("_anonymous_objects.moo");
-        let first_in_hierarchy = self.written_anonymous_hierarchies.insert(hierarchy);
-        let mut file = if first_in_hierarchy {
-            File::create(anonymous_path)?
-        } else {
-            OpenOptions::new().append(true).open(anonymous_path)?
+            .map_or(&[][..], Vec::as_slice);
+        // The directory may fit even when adding the filename exceeds the path limit.
+        let (mut file, append) = match self.open_object_file(object, hierarchy) {
+            Ok(opened) => opened,
+            Err(err) if err.kind() == ErrorKind::InvalidFilename && !hierarchy.is_empty() => {
+                warn!(object = %object.oid, field = "import_export_hierarchy", %err, "Cannot use hierarchy, using the export directory");
+                self.open_object_file(object, &[])?
+            }
+            Err(err) => return Err(err.into()),
         };
-        if !first_in_hierarchy {
+        if append {
             writeln!(file)?;
         }
         crate::write::write_validated_dump_object(
@@ -741,11 +762,29 @@ impl ExportLayout {
             );
         }
         if identities.iter().any(|identity| identity.package.is_none()) {
+            let requested = unpackaged_directory.unwrap_or(UNPACKAGED_DIRECTORY);
+            let available = |dir: &str| {
+                !targets
+                    .keys()
+                    .flatten()
+                    .any(|name| name.eq_ignore_ascii_case(dir))
+            };
+            let directory = if usable_directory(requested) && available(requested) {
+                requested
+            } else {
+                // A hyphen cannot occur in a package name.
+                let fallback = if available(UNPACKAGED_DIRECTORY) {
+                    UNPACKAGED_DIRECTORY
+                } else {
+                    "unpackaged-objects"
+                };
+                warn!(object = %SYSTEM_OBJECT, field = "objdef_unpackaged_directory", fallback, "Invalid or occupied directory, using fallback");
+                fallback
+            };
             targets.insert(
                 None,
                 ExportTarget {
-                    directory: directory_path
-                        .join(unpackaged_directory.unwrap_or(UNPACKAGED_DIRECTORY)),
+                    directory: directory_path.join(directory),
                     declaration: None,
                     index_names: index_names.clone(),
                     // Only the global constants: a package's objects are defined in its own file.
@@ -803,7 +842,7 @@ pub fn dump_snapshot_object_definitions_with_options(
         .map(|value| declarations_from_value(&value))
         .unwrap_or_default();
     let unpackaged_directory = system_metadata(unpackaged_directory_key())
-        .and_then(|value| value.as_string().map(str::to_string));
+        .map(|value| string_or_symbol_to_string(&value).unwrap_or_default());
     let metadata_elapsed = metadata_started.elapsed();
 
     let (index_names, file_names) = extract_object_constants_from_identities(&identities);
@@ -909,13 +948,14 @@ pub(crate) fn dump_object_definitions(
         crate::write::validate_verb_names(object)?;
     }
 
-    // Extract constant names and file names
-    let (index_names, file_names) = extract_object_constants(object_defs);
-
-    // Extract hierarchies for all objects
-    let hierarchies: HashMap<Obj, Vec<String>> = object_defs
+    let identities = object_defs
         .iter()
-        .map(|od| (od.oid, extract_hierarchy_path(od)))
+        .map(ObjectExportIdentity::from_definition)
+        .collect::<Vec<_>>();
+    let (index_names, file_names) = extract_object_constants_from_identities(&identities);
+    let hierarchies = identities
+        .into_iter()
+        .map(|i| (i.oid, i.hierarchy))
         .collect();
 
     let regular_count = object_defs
@@ -2443,6 +2483,216 @@ mod tests {
                 SYSTEM_OBJECT,
                 "Anonymous object owner should be preserved"
             );
+        }
+    }
+
+    #[test]
+    fn export_accepts_slash_separated_hierarchies() {
+        use crate::import_export_hierarchy;
+
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("rooms.moo"), r#"
+            object #0 [import_export_id -> "hall", import_export_hierarchy -> "areas/lobby"]
+                owner: #0
+            endobject
+            object #1 [import_export_id -> "oak", import_export_hierarchy -> "world/woods/trees"]
+                owner: #0
+            endobject
+            object #2 [import_export_id -> "elm", import_export_hierarchy -> {"world", "woods", "trees"}]
+                owner: #0
+            endobject
+        "#).unwrap();
+        let db = import_directories(&[source.path().to_path_buf()]);
+        let out = tempfile::tempdir().unwrap();
+        dump_snapshot_object_definitions(db.create_snapshot().unwrap().as_ref(), out.path())
+            .unwrap();
+        for file in [
+            "areas/lobby/hall.moo",
+            "world/woods/trees/oak.moo",
+            "world/woods/trees/elm.moo",
+        ] {
+            assert!(out.path().join(file).is_file(), "{file}");
+        }
+        let restored = import_directories(&[out.path().to_path_buf()]);
+        let snapshot = restored.create_snapshot().unwrap();
+        assert!(
+            snapshot
+                .get_object_metadata(&SYSTEM_OBJECT)
+                .unwrap()
+                .contains(&(import_export_hierarchy(), v_str("areas/lobby")))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn export_retries_when_only_the_complete_file_path_is_too_long() {
+        use crate::{import_export_hierarchy, import_export_id};
+        use moor_var::NOTHING;
+
+        let out = tempfile::tempdir().unwrap();
+        // Linux accepts the directory but neither filename fits in a 4096-byte path.
+        let mut dir = out.path().to_path_buf();
+        while dir.as_os_str().len() < 4078 {
+            dir.push("a".repeat((4078 - dir.as_os_str().len()).min(200)));
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let hierarchy = dir.strip_prefix(out.path()).unwrap().to_str().unwrap();
+        let id = "a_regular_object_with_a_long_filename";
+
+        let (db, _) = TxDB::try_open(None, DatabaseConfig::default()).unwrap();
+        let mut tx = db.new_world_state().unwrap();
+        let perms = system_permissions();
+        for (kind, nested) in [
+            (ObjectKind::NextObjid, true),
+            (ObjectKind::Anonymous, false),
+            (ObjectKind::Anonymous, true),
+            (ObjectKind::Anonymous, true),
+        ] {
+            let oid = tx
+                .create_object(&perms, &NOTHING, &SYSTEM_OBJECT, BitEnum::new(), kind)
+                .unwrap();
+            if oid == SYSTEM_OBJECT {
+                tx.set_object_metadata(&perms, &oid, import_export_id(), v_str(id))
+                    .unwrap();
+            }
+            if nested {
+                tx.set_object_metadata(&perms, &oid, import_export_hierarchy(), v_str(hierarchy))
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+
+        dump_snapshot_object_definitions(db.create_snapshot().unwrap().as_ref(), out.path())
+            .unwrap();
+        assert!(out.path().join(format!("{id}.moo")).is_file());
+        let restored = import_directories(&[out.path().to_path_buf()]);
+        let snapshot = restored.create_snapshot().unwrap();
+        assert_eq!(snapshot.begin_export(&[]).unwrap().object_count(), 4);
+        assert!(
+            snapshot
+                .get_object_metadata(&SYSTEM_OBJECT)
+                .unwrap()
+                .contains(&(import_export_hierarchy(), v_str(hierarchy)))
+        );
+    }
+
+    #[test]
+    fn export_falls_back_without_losing_objects_or_overwriting_files() {
+        use crate::{
+            import_export_hierarchy, import_export_id,
+            package::{package_key, unpackaged_directory_key},
+        };
+        use moor_var::NOTHING;
+
+        let outer = tempfile::tempdir().unwrap();
+        let dump = outer.path().join("dump");
+        let (db, _) = TxDB::try_open(None, DatabaseConfig::default()).unwrap();
+        let mut tx = db.new_world_state().unwrap();
+        let absolute = outer.path().join("outside");
+        let absolute = absolute.to_str().unwrap();
+        let long_name = "a".repeat(300);
+        let cases = [
+            (
+                "sysobj",
+                Some((unpackaged_directory_key(), v_str("../outside"))),
+            ),
+            ("../escaped", None),
+            ("object_1", None),
+            ("constants", None),
+            ("package", None),
+            ("_anonymous_objects", None),
+            (
+                "bad_path",
+                Some((import_export_hierarchy(), v_str("rooms/../outside"))),
+            ),
+            (
+                "bad_list",
+                Some((
+                    import_export_hierarchy(),
+                    v_list(&[v_str(".."), v_str("outside")]),
+                )),
+            ),
+            ("bad_package", Some((package_key(), v_str("../outside")))),
+            ("square", Some((package_key(), v_str("unpackaged")))),
+            (
+                "normal",
+                Some((import_export_hierarchy(), v_str("town/market"))),
+            ),
+            ("Mixed", None),
+            ("mixed", None),
+            (absolute, None),
+            ("sub/dir", None),
+            (
+                "absolute_path",
+                Some((import_export_hierarchy(), v_str(absolute))),
+            ),
+            (
+                "absolute_list",
+                Some((import_export_hierarchy(), v_list(&[v_str(absolute)]))),
+            ),
+            (
+                "long_name",
+                Some((import_export_hierarchy(), v_str(&long_name))),
+            ),
+            (&long_name, None),
+        ];
+        for (i, (id, extra)) in cases.iter().enumerate() {
+            let oid = tx
+                .create_object(
+                    &system_permissions(),
+                    &NOTHING,
+                    &SYSTEM_OBJECT,
+                    BitEnum::new(),
+                    ObjectKind::NextObjid,
+                )
+                .unwrap();
+            assert_eq!(oid, Obj::mk_id(i as i32));
+            tx.set_object_metadata(&system_permissions(), &oid, import_export_id(), v_str(id))
+                .unwrap();
+            if let Some((key, value)) = extra {
+                tx.set_object_metadata(&system_permissions(), &oid, *key, value.clone())
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+
+        let snapshot = db.create_snapshot().unwrap();
+        let stats = dump_snapshot_object_definitions(snapshot.as_ref(), &dump).unwrap();
+        assert_eq!(stats.objects, cases.len());
+        assert_eq!(std::fs::read_dir(outer.path()).unwrap().count(), 1);
+        assert!(dump.join("unpackaged/square.moo").is_file());
+        let files = read_directory_tree(&dump);
+        assert_eq!(files.len(), cases.len() + 2);
+        let plain = Path::new("unpackaged-objects");
+        for file in [
+            "object_1.moo",
+            "object-1.moo",
+            "town/market/normal.moo",
+            "bad_path.moo",
+            "bad_list.moo",
+            "absolute_path.moo",
+            "absolute_list.moo",
+            "long_name.moo",
+        ] {
+            assert!(files.contains_key(&plain.join(file)), "{file}");
+        }
+
+        let restored = import_directories(&[dump]);
+        let after = restored.create_snapshot().unwrap();
+        assert_eq!(after.begin_export(&[]).unwrap().object_count(), cases.len());
+        for (i, (id, extra)) in cases.iter().enumerate() {
+            let oid = Obj::mk_id(i as i32);
+            let metadata = after.get_object_metadata(&oid).unwrap();
+            let saved_id = metadata
+                .iter()
+                .find(|(key, _)| *key == import_export_id())
+                .unwrap();
+            assert_eq!(saved_id.1.as_string(), Some(*id), "{oid}");
+            if let Some(entry) = extra
+                && entry.0 != unpackaged_directory_key()
+            {
+                assert!(metadata.contains(entry), "{oid}: {metadata:?}");
+            }
         }
     }
 }
