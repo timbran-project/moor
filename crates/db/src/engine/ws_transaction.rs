@@ -2307,6 +2307,12 @@ impl WorldStateTransaction {
         if !self.object_valid(old_obj)? {
             return Err(WorldStateError::ObjectNotFound(ObjectRef::Id(*old_obj)));
         }
+        // Anonymous objects have no number to change, and are found by reference, not by id.
+        if old_obj.is_anonymous() {
+            return Err(WorldStateError::InvalidRenumber(
+                "Cannot renumber an anonymous object".to_string(),
+            ));
+        }
 
         // Determine new object ID
         let new_obj = if let Some(target) = target {
@@ -2330,6 +2336,13 @@ impl WorldStateTransaction {
                     ));
                 }
             };
+            // A numbered target must be a real object number: not #-1 or below, and not an
+            // anonymous id.
+            if target_obj.is_anonymous() || (!target_obj.is_uuobjid() && target_obj.id().0 < 0) {
+                return Err(WorldStateError::InvalidRenumber(format!(
+                    "Cannot renumber to {target_obj}"
+                )));
+            }
             // Ensure target object is not already in use
             if self.object_valid(&target_obj)? {
                 return Err(WorldStateError::InvalidRenumber(format!(
@@ -2341,8 +2354,10 @@ impl WorldStateTransaction {
             // Auto-selection logic
             if old_obj.is_uuobjid() {
                 // For UUID objects: scan backwards from max_object, then use max_object + 1 if none found
-                let max_obj = self.get_max_object()?;
-                let mut candidate_id = max_obj.id().0;
+                // max_object is #-1 before any numbered object exists. Start from #0 then, so
+                // the scan never picks #-1.
+                let max_id = self.get_max_object()?.id().0.max(0);
+                let mut candidate_id = max_id;
 
                 // Scan backwards from max_object to 0
                 loop {
@@ -2351,7 +2366,7 @@ impl WorldStateTransaction {
                         break candidate;
                     }
                     if candidate_id == 0 {
-                        break Obj::mk_id(max_obj.id().0 + 1);
+                        break Obj::mk_id(max_id + 1);
                     }
                     candidate_id -= 1;
                 }
@@ -2469,6 +2484,46 @@ impl WorldStateTransaction {
                 })?;
             }
 
+            // Move the last_move record, and point the records of objects that last left
+            // old_obj at the new number. This reads every row instead of scanning with a
+            // predicate on the value.
+            if let Ok(Some(last_move)) = edit.object_last_move.get(old_obj) {
+                edit.object_last_move.delete(old_obj).map_err(|e| {
+                    database_error(&e, format!("Error deleting old object last_move: {e:?}"))
+                })?;
+                edit.object_last_move
+                    .upsert(new_obj, last_move)
+                    .map_err(|e| {
+                        database_error(&e, format!("Error setting new object last_move: {e:?}"))
+                    })?;
+            }
+            let source_key = Var::from(Symbol::mk("source").to_string());
+            let old_source = Var::from(*old_obj);
+            let all_last_moves = edit
+                .object_last_move
+                .get_all()
+                .map_err(|e| database_error(&e, format!("Error reading last_move: {e:?}")))?;
+            for (obj, last_move) in all_last_moves {
+                if last_move
+                    .get(&source_key, moor_var::IndexMode::OneBased)
+                    .ok()
+                    .as_ref()
+                    != Some(&old_source)
+                {
+                    continue;
+                }
+                let Ok(updated) = last_move.set(
+                    &source_key,
+                    &Var::from(new_obj),
+                    moor_var::IndexMode::OneBased,
+                ) else {
+                    continue;
+                };
+                edit.object_last_move.upsert(obj, updated).map_err(|e| {
+                    database_error(&e, format!("Error updating last_move source: {e:?}"))
+                })?;
+            }
+
             // Step 3: Update other object data relations (flags, name, etc.)
 
             // Move flags
@@ -2557,10 +2612,17 @@ impl WorldStateTransaction {
                     let mut updated_props = Vec::new();
 
                     for prop in props {
-                        if prop.definer() == *old_obj {
-                            // Create new PropDef with updated definer
-                            let updated_prop =
-                                PropDef::new(prop.uuid(), new_obj, prop.location(), prop.name());
+                        if prop.definer() == *old_obj || prop.location() == *old_obj {
+                            // Create new PropDef with updated definer and location. The
+                            // location says where the definition lives, and clear_property
+                            // uses it to refuse a clear on the defining object.
+                            let renumbered = |o: Obj| if o == *old_obj { new_obj } else { o };
+                            let updated_prop = PropDef::new(
+                                prop.uuid(),
+                                renumbered(prop.definer()),
+                                renumbered(prop.location()),
+                                prop.name(),
+                            );
                             updated_props.push(updated_prop);
                             needs_update = true;
                         } else {
@@ -2617,6 +2679,51 @@ impl WorldStateTransaction {
                     .upsert(new_holder.clone(), flags)
                     .map_err(|e| {
                         database_error(&e, format!("Error setting new property flags: {e:?}"))
+                    })?;
+            }
+
+            // Verbs and properties owned by old_obj, on any object, are now owned by new_obj,
+            // as in LambdaMOO.
+            let all_verbdefs = edit
+                .object_verbdefs
+                .get_all()
+                .map_err(|e| database_error(&e, format!("Error reading verbs: {e:?}")))?;
+            for (obj, verbdefs) in all_verbdefs {
+                if !verbdefs.iter().any(|verb| verb.owner() == *old_obj) {
+                    continue;
+                }
+                let updated_verbs: Vec<_> = verbdefs
+                    .iter()
+                    .map(|verb| {
+                        if verb.owner() != *old_obj {
+                            return verb;
+                        }
+                        VerbDef::new(
+                            verb.uuid(),
+                            verb.location(),
+                            new_obj,
+                            verb.names(),
+                            verb.flags(),
+                            verb.args(),
+                        )
+                    })
+                    .collect();
+                edit.object_verbdefs
+                    .upsert(obj, VerbDefs::from_items(&updated_verbs))
+                    .map_err(|e| database_error(&e, format!("Error updating verb owner: {e:?}")))?;
+            }
+            let all_prop_perms = edit
+                .object_propflags
+                .get_all()
+                .map_err(|e| database_error(&e, format!("Error reading property flags: {e:?}")))?;
+            for (holder, perms) in all_prop_perms {
+                if perms.owner() != *old_obj {
+                    continue;
+                }
+                edit.object_propflags
+                    .upsert(holder, perms.with_owner(new_obj))
+                    .map_err(|e| {
+                        database_error(&e, format!("Error updating property owner: {e:?}"))
                     })?;
             }
 

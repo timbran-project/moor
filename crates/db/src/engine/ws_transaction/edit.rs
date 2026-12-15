@@ -108,6 +108,7 @@ impl Drop for EditInvalidation<'_> {
                         self.permissions.invalidate_known_for_obj(new);
                         // Renumbering also changes owners outside the inheritance branch.
                         self.permissions.clear_cached();
+                        self.verbs.flush();
                     }
                     _ => {}
                 }
