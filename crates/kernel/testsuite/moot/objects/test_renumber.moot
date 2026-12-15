@@ -45,3 +45,38 @@ $id2
 ; add_property($system, "ruuid3", renumber($ruuid2, 2), {#3, "rwc"});
 ; return typeof($ruuid3) == TYPE_OBJ;
 1
+
+// Test 8: A negative number is not a target
+; add_property($system, "rneg", create($nothing, $nothing, 0), {#3, "rwc"});
+; return renumber($rneg, #-1);
+E_INVARG
+; return {valid($rneg), valid(#-1)};
+{1, 0}
+
+// Test 9: Verbs and properties owned by a renumbered object follow it
+; add_property($system, "rown", create($nothing, $nothing, 0), {#3, "rwc"});
+; add_property($system, "rheld", create($nothing, $nothing, 0), {#3, "rwc"});
+; add_property($rheld, "p", 1, {$rown, "r"});
+; add_verb($rheld, {$rown, "rxd", "v"}, {"this", "none", "this"});
+; add_property($system, "rown2", renumber($rown, 0), {#3, "rwc"});
+; return {property_info($rheld, "p")[1] == $rown2, verb_info($rheld, "v")[1] == $rown2};
+{1, 1}
+
+// Test 10: last_move follows a renumbered object, and names a renumbered source
+; add_property($system, "rroom", create($nothing, $nothing, 0), {#3, "rwc"});
+; add_property($system, "ritem", create($nothing, $nothing, 0), {#3, "rwc"});
+; move($ritem, $rroom);
+; move($ritem, $nothing);
+; add_property($system, "rroom2", renumber($rroom, 0), {#3, "rwc"});
+; add_property($system, "ritem2", renumber($ritem, 0), {#3, "rwc"});
+; return $ritem2.last_move["source"] == $rroom2;
+1
+
+// Test 11: A property cannot be cleared on a renumbered object that defines it
+; add_property($system, "rdef", create($nothing, $nothing, 0), {#3, "rwc"});
+; add_property($rdef, "q", 5, {#3, "rw"});
+; add_property($system, "rdef2", renumber($rdef, 0), {#3, "rwc"});
+; return clear_property($rdef2, "q");
+E_INVARG
+; return $rdef2.q;
+5
