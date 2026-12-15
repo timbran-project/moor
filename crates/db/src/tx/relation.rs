@@ -1168,4 +1168,82 @@ mod tests {
                 .guaranteed_unique
         );
     }
+
+    /// A predicate scan must agree with point reads after local writes, however the base rows
+    /// are reached: from the backing store, from a partly loaded index, or from a full one.
+    #[test]
+    fn scan_drops_base_rows_a_local_write_no_longer_matches() {
+        #[derive(Clone, Copy, Debug)]
+        enum Loaded {
+            StoreOnly,
+            PartialIndex,
+            FullIndex,
+        }
+
+        for loaded in [Loaded::StoreOnly, Loaded::PartialIndex, Loaded::FullIndex] {
+            let rows = [
+                (1, 7),
+                (2, 7),
+                (3, 8),
+                (4, 7),
+                (5, 8),
+                (6, 7),
+                (10, 7),
+                (11, 7),
+            ];
+            let backing: HashMap<_, _> = rows
+                .iter()
+                .map(|(d, c)| (TestDomain(*d), TestCodomain(*c)))
+                .collect();
+            let provider = Arc::new(TestProvider {
+                data: Arc::new(Mutex::new(backing)),
+            });
+            let relation = Arc::new(Relation::new_with_secondary(Symbol::mk("test"), provider));
+            if !matches!(loaded, Loaded::StoreOnly) {
+                for (d, _) in rows {
+                    Canonical::get(relation.as_ref(), &TestDomain(d)).unwrap();
+                }
+            }
+            if matches!(loaded, Loaded::FullIndex) {
+                relation.mark_fully_loaded();
+            }
+
+            let mut local = relation.clone().start(&tx_at(1));
+            // Matched in the base, then written away from the match.
+            local.update(&TestDomain(1), TestCodomain(9)).unwrap();
+            local.upsert(TestDomain(11), TestCodomain(9)).unwrap();
+            local.delete(&TestDomain(10)).unwrap();
+            local.insert(TestDomain(10), TestCodomain(9)).unwrap();
+            // Did not match in the base, then written to match.
+            local.update(&TestDomain(3), TestCodomain(7)).unwrap();
+            // Matched and deleted.
+            local.delete(&TestDomain(4)).unwrap();
+            // Written to match and away again, and the reverse.
+            local.update(&TestDomain(5), TestCodomain(7)).unwrap();
+            local.update(&TestDomain(5), TestCodomain(9)).unwrap();
+            local.update(&TestDomain(6), TestCodomain(9)).unwrap();
+            local.update(&TestDomain(6), TestCodomain(7)).unwrap();
+            // Inserted, matching and not.
+            local.insert(TestDomain(8), TestCodomain(7)).unwrap();
+            local.insert(TestDomain(9), TestCodomain(9)).unwrap();
+
+            let mut scanned: Vec<u64> = local
+                .scan(&|_, c| *c == TestCodomain(7))
+                .unwrap()
+                .into_iter()
+                .map(|(d, _)| d.0)
+                .collect();
+            scanned.sort();
+            assert_eq!(scanned, vec![2, 3, 6, 8], "{loaded:?}");
+
+            let mut by_codomain: Vec<u64> = local
+                .get_by_codomain(&TestCodomain(7))
+                .unwrap()
+                .into_iter()
+                .map(|d| d.0)
+                .collect();
+            by_codomain.sort();
+            assert_eq!(by_codomain, scanned, "{loaded:?}");
+        }
+    }
 }
