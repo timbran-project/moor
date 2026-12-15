@@ -4423,6 +4423,214 @@ mod tests {
         }
     }
 
+    fn renumber_test_object(
+        tx: &mut crate::engine::moor_db::WorldStateTransaction,
+        owner: Obj,
+        parent: Obj,
+        location: Obj,
+    ) -> Obj {
+        tx.create_object(
+            ObjectKind::NextObjid,
+            ObjAttrs::new(owner, parent, location, BitEnum::new(), "test"),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn renumber_carries_last_move_and_its_sources() {
+        let db = test_db();
+        let mut tx = db.start_transaction();
+        let room = renumber_test_object(&mut tx, NOTHING, NOTHING, NOTHING);
+        let item = renumber_test_object(&mut tx, NOTHING, NOTHING, room);
+        let left = renumber_test_object(&mut tx, NOTHING, NOTHING, NOTHING);
+        let unrelated = renumber_test_object(&mut tx, NOTHING, NOTHING, NOTHING);
+        tx.set_last_move(&item, NOTHING).unwrap();
+        tx.set_last_move(&left, room).unwrap();
+        tx.set_last_move(&unrelated, item).unwrap();
+        assert!(matches!(tx.commit(), Ok(CommitResult::Success { .. })));
+
+        let source = |tx: &crate::engine::moor_db::WorldStateTransaction, obj: &Obj| {
+            let last_move = tx.get_last_move(obj).unwrap();
+            let Variant::Map(map) = last_move.variant() else {
+                panic!("last_move of {obj} is not a map: {last_move:?}");
+            };
+            map.get(&v_str("source")).unwrap()
+        };
+
+        let mut tx = db.start_transaction();
+        let item_record = tx.get_last_move(&item).unwrap();
+        let new_item = tx
+            .renumber_object(&item, Some(ObjectKind::Objid(Obj::mk_id(98))))
+            .unwrap();
+        let new_room = tx
+            .renumber_object(&room, Some(ObjectKind::Objid(Obj::mk_id(99))))
+            .unwrap();
+        assert!(matches!(tx.commit(), Ok(CommitResult::Success { .. })));
+
+        let tx = db.start_transaction();
+        // The record follows the object, and nothing stays under the old number.
+        assert_eq!(tx.get_last_move(&new_item).unwrap(), item_record);
+        assert!(tx.object_last_move.get(&item).unwrap().is_none());
+        // Objects that last left a renumbered object name its new number.
+        assert_eq!(source(&tx, &left), Var::from(new_room));
+        assert_eq!(source(&tx, &unrelated), Var::from(new_item));
+        assert_eq!(source(&tx, &new_item), Var::from(NOTHING));
+    }
+
+    #[test]
+    fn renumber_keeps_clear_property_refused_on_the_definer() {
+        use crate::api::world_state::DbWorldState;
+        use moor_common::model::WorldState;
+
+        let db = test_db();
+        let name = Symbol::mk("prop");
+        let mut tx = db.start_transaction();
+        let wizard = tx
+            .create_object(
+                ObjectKind::NextObjid,
+                ObjAttrs::new(NOTHING, NOTHING, NOTHING, ObjFlag::all_flags(), "wizard"),
+            )
+            .unwrap();
+        let definer = renumber_test_object(&mut tx, NOTHING, NOTHING, NOTHING);
+        let child = renumber_test_object(&mut tx, NOTHING, definer, NOTHING);
+        tx.define_property(
+            &definer,
+            &definer,
+            name,
+            &wizard,
+            BitEnum::new_with(PropFlag::Read) | PropFlag::Write,
+            Some(v_int(1)),
+        )
+        .unwrap();
+        assert!(matches!(tx.commit(), Ok(CommitResult::Success { .. })));
+
+        let mut ws = DbWorldState {
+            tx: db.start_transaction(),
+        };
+        let perms = TaskPermissions::new(wizard, ObjFlag::all_flags());
+        let new = ws
+            .renumber_object(&perms, &definer, Some(ObjectKind::Objid(Obj::mk_id(99))))
+            .unwrap();
+        let def = ws
+            .tx
+            .get_properties(&new)
+            .unwrap()
+            .find_first_named(name)
+            .unwrap();
+        assert_eq!(def.definer(), new);
+        assert_eq!(def.location(), new);
+        assert!(matches!(
+            ws.clear_property(&perms, &new, name),
+            Err(WorldStateError::CannotClearPropertyOnDefiner(..))
+        ));
+        assert_eq!(ws.retrieve_property(&perms, &new, name).unwrap(), v_int(1));
+        // The child still inherits it, and may be cleared.
+        assert_eq!(
+            ws.retrieve_property(&perms, &child, name).unwrap(),
+            v_int(1)
+        );
+        ws.clear_property(&perms, &child, name).unwrap();
+    }
+
+    #[test]
+    fn renumber_changes_verb_and_property_owners() {
+        let db = test_db();
+        let mut tx = db.start_transaction();
+        let owner = renumber_test_object(&mut tx, NOTHING, NOTHING, NOTHING);
+        let other = renumber_test_object(&mut tx, owner, NOTHING, NOTHING);
+        let bystander = renumber_test_object(&mut tx, NOTHING, NOTHING, NOTHING);
+        for (holder, verb_owner) in [(owner, owner), (other, owner), (bystander, bystander)] {
+            tx.add_object_verb(
+                &holder,
+                &verb_owner,
+                &[Symbol::mk("verb")],
+                ProgramType::MooR(Program::new()),
+                BitEnum::new_with(VerbFlag::Read),
+                VerbArgsSpec::this_none_this(),
+            )
+            .unwrap();
+        }
+        let mut define = |holder: Obj, prop_owner: Obj, name: &str| {
+            tx.define_property(
+                &holder,
+                &holder,
+                Symbol::mk(name),
+                &prop_owner,
+                BitEnum::new(),
+                Some(v_int(1)),
+            )
+            .unwrap()
+        };
+        let own_prop = define(owner, owner, "own");
+        let other_prop = define(other, owner, "other");
+        let bystander_prop = define(bystander, bystander, "bystander");
+        assert!(matches!(tx.commit(), Ok(CommitResult::Success { .. })));
+
+        // Resolve a verb first, so a cached owner would show.
+        let mut tx = db.start_transaction();
+        assert_eq!(
+            tx.get_verbs(&other).unwrap().iter().next().unwrap().owner(),
+            owner
+        );
+        let new = tx
+            .renumber_object(&owner, Some(ObjectKind::Objid(Obj::mk_id(99))))
+            .unwrap();
+        assert!(matches!(tx.commit(), Ok(CommitResult::Success { .. })));
+
+        let tx = db.start_transaction();
+        let verb_owner = |obj: &Obj| tx.get_verbs(obj).unwrap().iter().next().unwrap().owner();
+        let prop_owner =
+            |obj: &Obj, uuid| tx.retrieve_property_permissions(obj, uuid).unwrap().owner();
+        assert_eq!(tx.get_object_owner(&other).unwrap(), new);
+        assert_eq!(verb_owner(&new), new);
+        assert_eq!(verb_owner(&other), new);
+        assert_eq!(verb_owner(&bystander), bystander);
+        assert_eq!(prop_owner(&new, own_prop), new);
+        assert_eq!(prop_owner(&other, other_prop), new);
+        assert_eq!(prop_owner(&bystander, bystander_prop), bystander);
+    }
+
+    #[test]
+    fn renumber_never_uses_an_invalid_number() {
+        let db = test_db();
+        let mut tx = db.start_transaction();
+
+        // With no numbered object yet, max_object is #-1. The first free number is #0.
+        let uuid_obj = tx
+            .create_object(ObjectKind::UuObjId, ObjAttrs::default())
+            .unwrap();
+        assert_eq!(tx.get_max_object().unwrap(), NOTHING);
+        let new = tx.renumber_object(&uuid_obj, None).unwrap();
+        assert_eq!(new, Obj::mk_id(0));
+        assert!(!tx.object_valid(&NOTHING).unwrap());
+
+        // A negative number is not a target.
+        for target in [NOTHING, Obj::mk_id(-4)] {
+            assert!(matches!(
+                tx.renumber_object(&new, Some(ObjectKind::Objid(target))),
+                Err(WorldStateError::InvalidRenumber(_))
+            ));
+            assert!(!tx.object_valid(&target).unwrap());
+        }
+
+        // Anonymous objects are not renumbered, and are not a target.
+        let anon = tx
+            .create_object(ObjectKind::Anonymous, ObjAttrs::default())
+            .unwrap();
+        for target in [None, Some(ObjectKind::Objid(Obj::mk_id(7)))] {
+            assert!(matches!(
+                tx.renumber_object(&anon, target),
+                Err(WorldStateError::InvalidRenumber(_))
+            ));
+        }
+        assert!(matches!(
+            tx.renumber_object(&new, Some(ObjectKind::Objid(anon))),
+            Err(WorldStateError::InvalidRenumber(_))
+        ));
+        assert!(tx.object_valid(&anon).unwrap());
+        assert!(tx.object_valid(&new).unwrap());
+    }
+
     #[test]
     fn test_renumber_object() {
         let db = test_db();

@@ -28,6 +28,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   replacements in strings with non-ASCII characters (such as `pcre_replace("é", "s//X/g")`).
 - `recycle()` no longer hangs when an object's `:recycle()` verb removes `:exitfunc` from, or
   recycles, one of its contents.
+- `renumber()` now carries over what it used to leave at the old number. Verbs and properties owned
+  by the renumbered object, on any object, are owned by the new number, as in LambdaMOO. The
+  object's `last_move` follows it, and the `last_move` of objects that last left it names the new
+  number. `clear_property()` on a renumbered object that defines the property raises `E_INVARG`
+  again. Before, it succeeded and the property read as having no value. `renumber()` also raises
+  `E_INVARG` for an anonymous object or a negative target, and renumbering a UUID object in a world
+  with no numbered objects gives `#0`. Before, it gave `#-1` and made `valid(#-1)` true.
 - A line sent while a task is between one `read()` and the next no longer runs as a command. The
   telnet and web hosts used to stop holding lines 10 seconds after a command started, or as soon as
   any earlier task of the connection ended, so a verb that reads many lines could lose some to the
