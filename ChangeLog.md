@@ -17,6 +17,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `age_encrypt()` and `age_decrypt()` now reject a key whose prefix is in the wrong case: an `age1`
   public key written in capital letters, or an `AGE-SECRET-KEY-1` private key written in lower case.
   Such a key counts as an invalid key. Keys from `age_generate_keypair()` are not affected.
+- `renumber()` no longer undoes a change made earlier in the same task. When a task moved an object
+  out of a room, gave an object a new parent with `chparent()`, or changed an object's owner, and
+  then renumbered the old room, parent or owner without suspending in between, the object was put
+  back: it ended up inside, as a child of, or owned by the renumbered object. `players()` also no
+  longer lists an object whose player flag was cleared with `set_player_flag()` earlier in the same
+  task.
 - `pcre_match()` no longer hangs and runs out of memory on patterns that can match an empty string
   (such as `""` or `"a*"`), and `pcre_replace()` no longer crashes on global empty-match
   replacements in strings with non-ASCII characters (such as `pcre_replace("é", "s//X/g")`).

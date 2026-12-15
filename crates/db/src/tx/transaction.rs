@@ -1109,8 +1109,12 @@ where
         for (domain, op) in self.index.local_operations.iter() {
             match &op.operation {
                 OpType::Insert(value) | OpType::Update(value) => {
+                    // The local value replaces the base row. Drop a base row that matched
+                    // when the value written in this transaction does not.
                     if predicate(domain, value) {
                         results.insert(domain.clone(), value.clone());
+                    } else {
+                        results.remove(domain);
                     }
                 }
                 OpType::Delete => {
