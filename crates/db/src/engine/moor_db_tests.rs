@@ -16,7 +16,7 @@ mod tests {
     use crate::{DatabaseConfig, PropertyKey};
     use std::collections::HashSet;
 
-    use crate::engine::moor_db::MoorDB;
+    use crate::engine::moor_db::{MoorDB, WorldStateTransaction};
     use moor_common::{
         model::{
             CommitResult, ConflictTarget, HasUuid, Named, ObjAttrs, ObjFlag, ObjSet, ObjectKind,
@@ -6039,5 +6039,85 @@ mod tests {
             assert_eq!(perms.owner(), a);
             assert_eq!(perms.flags(), read);
         }
+    }
+
+    /// renumber() finds the objects that refer to the old number with a scan. An object that
+    /// stopped referring to it earlier in the same transaction must be left alone.
+    #[test]
+    fn renumber_leaves_objects_changed_earlier_in_the_transaction() {
+        let db = test_db();
+        let mk = |tx: &mut WorldStateTransaction, owner: Obj, parent: Obj, location: Obj| {
+            tx.create_object(
+                ObjectKind::NextObjid,
+                ObjAttrs::new(owner, parent, location, BitEnum::new(), "test"),
+            )
+            .unwrap()
+        };
+
+        let mut tx = db.start_transaction();
+        let old = mk(&mut tx, NOTHING, NOTHING, NOTHING);
+        let other = mk(&mut tx, NOTHING, NOTHING, NOTHING);
+        let item = mk(&mut tx, NOTHING, NOTHING, old);
+        let child = mk(&mut tx, NOTHING, old, NOTHING);
+        let owned = mk(&mut tx, old, NOTHING, NOTHING);
+        // These keep referring to the old number, and must follow the renumber.
+        let stays_inside = mk(&mut tx, NOTHING, NOTHING, old);
+        let stays_child = mk(&mut tx, NOTHING, old, NOTHING);
+        let stays_owned = mk(&mut tx, old, NOTHING, NOTHING);
+        // This one starts elsewhere and moves in before the renumber.
+        let moves_in = mk(&mut tx, NOTHING, NOTHING, other);
+        assert!(matches!(tx.commit(), Ok(CommitResult::Success { .. })));
+
+        let mut tx = db.start_transaction();
+        tx.set_object_location(&item, &other).unwrap();
+        tx.set_object_parent(&child, &other).unwrap();
+        tx.set_object_owner(&owned, &other).unwrap();
+        tx.set_object_location(&moves_in, &old).unwrap();
+        let new = tx
+            .renumber_object(&old, Some(ObjectKind::Objid(Obj::mk_id(99))))
+            .unwrap();
+        assert_eq!(tx.get_object_location(&item).unwrap(), other);
+        assert_eq!(tx.get_object_parent(&child).unwrap(), other);
+        assert_eq!(tx.get_object_owner(&owned).unwrap(), other);
+        assert!(matches!(tx.commit(), Ok(CommitResult::Success { .. })));
+
+        let tx = db.start_transaction();
+        assert_eq!(tx.get_object_location(&item).unwrap(), other);
+        assert_eq!(tx.get_object_parent(&child).unwrap(), other);
+        assert_eq!(tx.get_object_owner(&owned).unwrap(), other);
+        assert_eq!(tx.get_object_location(&stays_inside).unwrap(), new);
+        assert_eq!(tx.get_object_parent(&stays_child).unwrap(), new);
+        assert_eq!(tx.get_object_owner(&stays_owned).unwrap(), new);
+        assert_eq!(tx.get_object_location(&moves_in).unwrap(), new);
+        let mut contents: Vec<Obj> = tx.get_object_contents(&new).unwrap().iter().collect();
+        contents.sort();
+        assert_eq!(contents, vec![stays_inside, moves_in]);
+    }
+
+    /// The player list must agree with the flags written earlier in the same transaction.
+    #[test]
+    fn players_follows_user_flag_changes_in_the_transaction() {
+        let db = test_db();
+        let mk = |tx: &mut WorldStateTransaction, flags: BitEnum<ObjFlag>| {
+            tx.create_object(
+                ObjectKind::NextObjid,
+                ObjAttrs::new(NOTHING, NOTHING, NOTHING, flags, "test"),
+            )
+            .unwrap()
+        };
+        let user = BitEnum::new_with(ObjFlag::User);
+
+        let mut tx = db.start_transaction();
+        let was_player = mk(&mut tx, user);
+        let still_player = mk(&mut tx, user);
+        let becomes_player = mk(&mut tx, BitEnum::new());
+        assert!(matches!(tx.commit(), Ok(CommitResult::Success { .. })));
+
+        let mut tx = db.start_transaction();
+        tx.set_object_flags(&was_player, BitEnum::new()).unwrap();
+        tx.set_object_flags(&becomes_player, user).unwrap();
+        let mut players: Vec<Obj> = tx.get_players().unwrap().iter().collect();
+        players.sort();
+        assert_eq!(players, vec![still_player, becomes_player]);
     }
 }
