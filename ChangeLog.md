@@ -77,6 +77,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `include!()` and `include_bin!()` in object definition files now fail closed whenever the source
+  directory cannot be resolved, rejecting absolute paths, escaping symlinks, and traversal outside
+  the source directory even for bare relative source filenames.
 - `load_object()` and `reload_object()` now reject a nonexistent location before changing any
   objects.
 - Concurrent moves and parent changes can no longer create cycles that hang lookups. If another task

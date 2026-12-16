@@ -78,28 +78,89 @@ pub(crate) fn compile_object_definitions(
     parser.parse_objects_file(options)
 }
 
+fn lexical_normalize(path: &std::path::Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
 pub(crate) fn resolve_include_path(
     context: &ObjFileContext,
     rel_path: &str,
 ) -> Result<PathBuf, ObjDefParseError> {
+    use std::path::{Component, Path};
+
     let base = context.base_path().ok_or_else(|| {
         ObjDefParseError::IncludeError(
             rel_path.to_string(),
             "include! macros require a file-based compilation context".to_string(),
         )
     })?;
-    let resolved = base.join(rel_path);
-    let root = context.root_path().unwrap_or(base);
-    if let (Ok(canonical_root), Ok(canonical_resolved)) =
-        (root.canonicalize(), resolved.canonicalize())
-        && !canonical_resolved.starts_with(&canonical_root)
+
+    let rel = Path::new(rel_path);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, Component::RootDir | Component::Prefix(_)))
     {
         return Err(ObjDefParseError::IncludeError(
             rel_path.to_string(),
             "path escapes the source directory".to_string(),
         ));
     }
-    Ok(resolved)
+
+    let root = context.root_path().unwrap_or(base);
+    let canonical_root = root.canonicalize().map_err(|e| {
+        ObjDefParseError::IncludeError(
+            rel_path.to_string(),
+            format!("cannot resolve source directory: {e}"),
+        )
+    })?;
+    let canonical_base = base.canonicalize().map_err(|e| {
+        ObjDefParseError::IncludeError(
+            rel_path.to_string(),
+            format!("cannot resolve base directory: {e}"),
+        )
+    })?;
+    if !canonical_base.starts_with(&canonical_root) {
+        return Err(ObjDefParseError::IncludeError(
+            rel_path.to_string(),
+            "path escapes the source directory".to_string(),
+        ));
+    }
+
+    let joined = canonical_base.join(rel);
+    let normalized = lexical_normalize(&joined);
+    if !normalized.starts_with(&canonical_root) {
+        return Err(ObjDefParseError::IncludeError(
+            rel_path.to_string(),
+            "path escapes the source directory".to_string(),
+        ));
+    }
+
+    let canonical_resolved = joined
+        .canonicalize()
+        .map_err(|e| ObjDefParseError::IncludeError(rel_path.to_string(), e.to_string()))?;
+    if !canonical_resolved.starts_with(&canonical_root) {
+        return Err(ObjDefParseError::IncludeError(
+            rel_path.to_string(),
+            "path escapes the source directory".to_string(),
+        ));
+    }
+
+    Ok(canonical_resolved)
 }
 
 struct LiteralParser<'a> {
@@ -1797,9 +1858,8 @@ impl<'a> LiteralParser<'a> {
         self.skip_trivia();
         self.expect_char(')', "expected ')' after include! path")?;
         let resolved = resolve_include_path(self.context, &rel_path)?;
-        let contents = std::fs::read_to_string(&resolved).map_err(|e| {
-            ObjDefParseError::IncludeError(resolved.display().to_string(), e.to_string())
-        })?;
+        let contents = std::fs::read_to_string(&resolved)
+            .map_err(|e| ObjDefParseError::IncludeError(rel_path, e.to_string()))?;
         Ok(Some(v_str(&contents)))
     }
 
@@ -1811,9 +1871,8 @@ impl<'a> LiteralParser<'a> {
         self.skip_trivia();
         self.expect_char(')', "expected ')' after include_bin! path")?;
         let resolved = resolve_include_path(self.context, &rel_path)?;
-        let bytes = std::fs::read(&resolved).map_err(|e| {
-            ObjDefParseError::IncludeError(resolved.display().to_string(), e.to_string())
-        })?;
+        let bytes = std::fs::read(&resolved)
+            .map_err(|e| ObjDefParseError::IncludeError(rel_path, e.to_string()))?;
         Ok(Some(v_binary(bytes)))
     }
 }
