@@ -56,7 +56,11 @@ function completed() {
     TaskOutcomeEvent.addTaskId(b, 1n);
     TaskOutcomeEvent.addOutcome(b, outcome);
     const event = TaskOutcomeEvent.endTaskOutcomeEvent(b);
-    b.finish(ClientEvent.createClientEvent(b, ClientEventUnion.TaskOutcomeEvent, event, 0n));
+    ClientEvent.startClientEvent(b);
+    ClientEvent.addEventType(b, ClientEventUnion.TaskOutcomeEvent);
+    ClientEvent.addEvent(b, event);
+    ClientEvent.addSequence(b, 0n);
+    b.finish(ClientEvent.endClientEvent(b));
     return b.asUint8Array();
 }
 
