@@ -77,6 +77,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Telnet players can keep using their connection after the daemon restarts. Previously, commands
+  could stop producing output until the player reconnected. Upgrade both the daemon and telnet host.
 - `renumber()` no longer undoes a change made earlier in the same task. When a task moved an object
   out of a room, gave an object a new parent with `chparent()`, or changed an object's owner, and
   then renumbered the old room, parent or owner without suspending in between, the object was put

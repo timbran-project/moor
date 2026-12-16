@@ -336,10 +336,22 @@ impl SchedulerClient {
         input_request_id: uuid::Uuid,
         input: Var,
     ) -> Result<(), SchedulerError> {
+        self.submit_requested_input_with_session(connection, player, input_request_id, input, None)
+    }
+
+    /// Supply the answering connection for a read restored after shutdown.
+    pub fn submit_requested_input_with_session(
+        &self,
+        connection: &Obj,
+        player: &Obj,
+        input_request_id: uuid::Uuid,
+        input: Var,
+        session: Option<Arc<dyn Session>>,
+    ) -> Result<(), SchedulerError> {
         let connection = *connection;
         let player = *player;
         self.request_with_timeout(DEFAULT_REQUEST_TIMEOUT, move |scheduler| {
-            scheduler.submit_task_input_inner(connection, player, input_request_id, input)
+            scheduler.submit_task_input_inner(connection, player, input_request_id, input, session)
         })
     }
 

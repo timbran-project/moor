@@ -309,7 +309,13 @@ mod tests {
                     },
                 )
                 .unwrap_or_else(|e| panic!("{} command failed: {e}", backend.name()));
-            assert!(matches!(reply, ClientReply::TaskSubmitted { .. }));
+            assert!(matches!(
+                reply,
+                ClientReply::TaskSubmitted {
+                    stream_id: Some(_),
+                    ..
+                }
+            ));
 
             wait_for_output(backend, player_obj, &marker, "command output", after);
         });
@@ -600,6 +606,12 @@ mod tests {
             }
             moor_rpc::DaemonToClientReplyUnion::TaskSubmitted(task) => {
                 Ok(ClientReply::TaskSubmitted {
+                    stream_id: task
+                        .stream_id
+                        .as_ref()
+                        .map(|id| Uuid::from_slice(&id.data))
+                        .transpose()
+                        .map_err(|e| RpcMessageError::InternalError(e.to_string()))?,
                     task_id: task.task_id,
                 })
             }

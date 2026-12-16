@@ -38,7 +38,7 @@ use crate::{
 };
 use moor_common::{
     model::TaskPermissions,
-    tasks::{SchedulerError, SchedulerError::InputRequestNotFound, TaskId, WorkerError},
+    tasks::{SchedulerError, SchedulerError::InputRequestNotFound, Session, TaskId, WorkerError},
     util::Instant,
 };
 use moor_db::Database;
@@ -57,6 +57,7 @@ impl Scheduler {
         player: Obj,
         input_request_id: Uuid,
         input: Var,
+        answering_session: Option<Arc<dyn Session>>,
     ) -> Result<(), SchedulerError> {
         let mut lc = self.lifecycle.lock();
 
@@ -64,7 +65,7 @@ impl Scheduler {
         // the given input, clearing the input request out.
 
         // Find the task that requested this input, if any
-        let Some(sr) =
+        let Some(mut sr) =
             lc.task_q
                 .suspended
                 .pull_task_for_input(input_request_id, &connection, &player)
@@ -72,6 +73,14 @@ impl Scheduler {
             warn!(?input_request_id, "Input request not found");
             return Err(InputRequestNotFound(input_request_id.as_u128()));
         };
+
+        // The placeholder installed at startup cannot route the outcome or a
+        // subsequent read() to a host. Keep live tasks' original sessions.
+        if sr.restored
+            && let Some(session) = answering_session
+        {
+            sr.record.session = session;
+        }
 
         // Recorded before the task can run, so its next stop is not missed. If the task cannot
         // be woken it ends, and its session is told of that too.
@@ -339,7 +348,7 @@ impl TaskLifecycle {
         let RegisteredSuspendedTask {
             record,
             registration,
-            pending_resume: _,
+            ..
         } = suspended_task;
         let SuspendedTask {
             task,

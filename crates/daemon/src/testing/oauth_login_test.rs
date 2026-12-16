@@ -267,7 +267,7 @@ fn exercise(core: &str) {
             },
         )
         .unwrap();
-    let ClientReply::TaskSubmitted { task_id } = reply else {
+    let ClientReply::TaskSubmitted { task_id, .. } = reply else {
         panic!("{reply:?}")
     };
     let deadline = std::time::Instant::now() + Duration::from_secs(5);

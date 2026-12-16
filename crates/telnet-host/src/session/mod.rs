@@ -48,9 +48,9 @@ use moor_common::{
     util::parse_into_words,
 };
 use moor_runtime_api::{
-    AuthToken, ClientToken,
+    AuthToken, ClientToken, RpcError, RpcMessageError,
     api::{
-        ClientEvent, ClientEventSubscription, ClientReply, ClientRequest,
+        ClientEvent, ClientEventMessage, ClientEventSubscription, ClientReply, ClientRequest,
         ConnectType as ApiConnectType, FedTask, HostReply, HostRequest, InvocationMode,
     },
     session_pong::PongTask,
@@ -127,6 +127,22 @@ fn is_server_busy_error(error: &moor_runtime_api::RpcError) -> bool {
             | RpcError::Recoverable(_)
             | RpcError::Daemon(moor_runtime_api::RpcMessageError::ServerBusy)
     )
+}
+
+// Keep polling even when input is blocked waiting for a task outcome.
+// An Ok-only select! arm would be disabled after a failed replay.
+async fn next_client_event(
+    subscription: &mut dyn ClientEventSubscription,
+) -> Result<ClientEventMessage, RpcError> {
+    loop {
+        match subscription.recv_client_event().await {
+            Err(error) if is_server_busy_error(&error) => {
+                warn!(?error, "Retrying client event subscription");
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            result => return result,
+        }
+    }
 }
 
 pub(crate) struct TelnetConnection {
@@ -1014,8 +1030,10 @@ impl TelnetConnection {
                 _ = self.pong_task.connection_gone() => {
                     bail!("Daemon no longer has this connection");
                 }
-                Ok(event_msg) = self.narrative_sub.recv_client_event() => {
+                event = next_client_event(self.narrative_sub.as_mut()) => {
+                    let event_msg = event?;
                     match event_msg.event {
+                        ClientEvent::StreamChanged { .. } => {}
                         ClientEvent::SystemMessage { message, .. } => {
                             self.send_line(&message).await.with_context(|| "Unable to send message to client")?;
                         }
@@ -1181,8 +1199,9 @@ impl TelnetConnection {
                 _ = self.pong_task.connection_gone() => {
                     bail!("Daemon no longer has this connection");
                 }
-                Ok(event_msg) = self.narrative_sub.recv_client_event() => {
-                    if let Some(input_request) = self.handle_narrative_event(event_msg.event).await? {
+                event = next_client_event(self.narrative_sub.as_mut()) => {
+                    let event_msg = event?;
+                    if let Some(input_request) = self.handle_narrative_event(event_msg.stream_id, event_msg.event).await? {
                         expecting_input.push_back(input_request);
                     }
                     // Check if we need to switch line mode (for text_area)
@@ -1310,6 +1329,13 @@ impl TelnetConnection {
                     .await
                 {
                     Ok(reply) => reply,
+                    Err(RpcError::Daemon(RpcMessageError::Rejected(
+                        SchedulerError::InputRequestNotFound(_),
+                    ))) => {
+                        textarea_input.clear();
+                        self.send_line("That input request has expired.").await?;
+                        return Ok(LineMode::Input);
+                    }
                     Err(error) => {
                         self.handle_client_rpc_error(
                             error,
@@ -1320,10 +1346,10 @@ impl TelnetConnection {
                     }
                 };
 
-                let ClientReply::InputThanks = reply else {
+                let ClientReply::InputThanks { stream_id } = reply else {
                     bail!("Unexpected RPC reply for text_area input");
                 };
-                self.fed_task = Some(FedTask::Input(*request_id));
+                self.fed_task = Some(FedTask::Input(*request_id, stream_id));
 
                 // Remove from expecting_input queue
                 expecting_input.retain(|(id, _)| id != request_id);
@@ -1493,9 +1519,15 @@ impl TelnetConnection {
 
     async fn handle_narrative_event(
         &mut self,
+        stream_id: Option<Uuid>,
         event: ClientEvent,
     ) -> Result<Option<(Uuid, InputMetadata)>, eyre::Error> {
         match event {
+            ClientEvent::StreamChanged { stream_id } => {
+                // A command can reach the replacement daemon before replay catches up.
+                self.fed_task = self.fed_task.filter(|task| task.belongs_to(stream_id));
+                Ok(None)
+            }
             ClientEvent::EventsAvailable => bail!("Connection delivery ownership changed"),
             ClientEvent::SystemMessage { message, .. } => {
                 self.send_line(&message).await?;
@@ -1567,7 +1599,8 @@ impl TelnetConnection {
                 input_request_id,
             } => {
                 // An answer to a later read() of the same task has its own outcome coming.
-                if self.fed_task == Some(FedTask::reported_by(task_id, input_request_id)) {
+                if self.fed_task == Some(FedTask::reported_by(task_id, input_request_id, stream_id))
+                {
                     self.fed_task = None;
                 }
                 // A suspended task's output continues later, so its suffix waits too.
@@ -1698,12 +1731,12 @@ impl TelnetConnection {
             }
         };
 
-        let ClientReply::TaskSubmitted { task_id } = reply else {
+        let ClientReply::TaskSubmitted { task_id, stream_id } = reply else {
             bail!("Unexpected RPC reply to a command");
         };
         // Out-of-band commands are outside the line sequence, so no line waits for them.
         if !out_of_band {
-            self.fed_task = Some(FedTask::Command(task_id));
+            self.fed_task = Some(FedTask::Command(task_id, stream_id));
         }
         Ok(())
     }
@@ -1771,6 +1804,15 @@ impl TelnetConnection {
             .await
         {
             Ok(reply) => reply,
+            // A restart can lose a pending read(). Discard the answer only once
+            // the daemon confirms the request is gone. Never run it as a command.
+            Err(RpcError::Daemon(RpcMessageError::Rejected(
+                SchedulerError::InputRequestNotFound(_),
+            ))) => {
+                expecting_input.pop_front();
+                self.send_line("That input request has expired.").await?;
+                return Ok(());
+            }
             Err(error) => {
                 self.handle_client_rpc_error(error, "An error occurred processing your input.")
                     .await?;
@@ -1779,9 +1821,9 @@ impl TelnetConnection {
         };
 
         match reply {
-            ClientReply::InputThanks => {
+            ClientReply::InputThanks { stream_id } => {
                 expecting_input.pop_front();
-                self.fed_task = Some(FedTask::Input(input_request_id));
+                self.fed_task = Some(FedTask::Input(input_request_id, stream_id));
             }
             _ => {
                 bail!("Unexpected RPC reply to an input reply");

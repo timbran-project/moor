@@ -77,6 +77,8 @@ pub struct SuspendedTask {
 /// The record format stays independent of registration lifetime.
 pub(crate) struct RegisteredSuspendedTask {
     pub(crate) record: SuspendedTask,
+    /// Restored tasks start with a background session, even when waiting on read().
+    pub(crate) restored: bool,
     pub(crate) registration: LiveTaskRegistration,
     /// An accepted response waiting for dispatch admission. Runtime-only: shutdown cancels it.
     pub(crate) pending_resume: Option<ResumeAction>,
@@ -481,6 +483,7 @@ impl SuspensionQ {
         self.tasks.insert(
             task_id,
             RegisteredSuspendedTask {
+                restored: true,
                 record: task,
                 registration,
                 pending_resume: None,
@@ -510,6 +513,7 @@ impl SuspensionQ {
         self.tasks.insert(
             task.task.task_id,
             RegisteredSuspendedTask {
+                restored: false,
                 record: task,
                 registration,
                 pending_resume: None,
@@ -632,7 +636,7 @@ impl SuspensionQ {
         let RegisteredSuspendedTask {
             record,
             registration,
-            pending_resume: _,
+            ..
         } = self.remove_task(task_id)?;
         drop(registration);
         self.enqueue_dependents_for(task_id);
