@@ -42,9 +42,9 @@ use moor_common::{
     util::BitEnum,
 };
 use moor_var::{
-    ByteSized, NOTHING, Obj, Symbol, Var,
+    ByteSized, IndexMode, NOTHING, Obj, Symbol, Var,
     program::{ProgramType, opcode::BuiltinId},
-    v_empty_map, v_map, v_none,
+    v_empty_map, v_map, v_none, v_str,
 };
 use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
@@ -2392,6 +2392,11 @@ impl WorldStateTransaction {
             return Ok(new_obj);
         }
 
+        // Read the optional record before moving any rows. A failed read must abort the edit.
+        let last_move = self
+            .object_last_move
+            .get(old_obj)
+            .map_err(|e| database_error(&e, format!("Error reading object last_move: {e:?}")))?;
         let mut objects = self.branch_objects(old_obj)?;
         objects.push(new_obj);
         {
@@ -2484,10 +2489,8 @@ impl WorldStateTransaction {
                 })?;
             }
 
-            // Move the last_move record, and point the records of objects that last left
-            // old_obj at the new number. This reads every row instead of scanning with a
-            // predicate on the value.
-            if let Ok(Some(last_move)) = edit.object_last_move.get(old_obj) {
+            // Move the record first so a reference to the old number also follows the move.
+            if let Some(last_move) = last_move {
                 edit.object_last_move.delete(old_obj).map_err(|e| {
                     database_error(&e, format!("Error deleting old object last_move: {e:?}"))
                 })?;
@@ -2497,28 +2500,22 @@ impl WorldStateTransaction {
                         database_error(&e, format!("Error setting new object last_move: {e:?}"))
                     })?;
             }
-            let source_key = Var::from(Symbol::mk("source").to_string());
+            let source_key = v_str("source");
             let old_source = Var::from(*old_obj);
-            let all_last_moves = edit
+            let source_refs = edit
                 .object_last_move
-                .get_all()
-                .map_err(|e| database_error(&e, format!("Error reading last_move: {e:?}")))?;
-            for (obj, last_move) in all_last_moves {
-                if last_move
-                    .get(&source_key, moor_var::IndexMode::OneBased)
-                    .ok()
-                    .as_ref()
-                    != Some(&old_source)
-                {
-                    continue;
-                }
-                let Ok(updated) = last_move.set(
-                    &source_key,
-                    &Var::from(new_obj),
-                    moor_var::IndexMode::OneBased,
-                ) else {
-                    continue;
-                };
+                .scan(&|_, record| {
+                    matches!(record.get(&source_key, IndexMode::OneBased), Ok(source) if source == old_source)
+                })
+                .map_err(|e| database_error(&e, format!("Error scanning last_move: {e:?}")))?;
+            for (obj, record) in source_refs {
+                let updated = record
+                    .set(&source_key, &Var::from(new_obj), IndexMode::OneBased)
+                    .map_err(|e| {
+                        WorldStateError::DatabaseError(format!(
+                            "Error replacing last_move source for {obj}: {e:?}"
+                        ))
+                    })?;
                 edit.object_last_move.upsert(obj, updated).map_err(|e| {
                     database_error(&e, format!("Error updating last_move source: {e:?}"))
                 })?;
@@ -2684,14 +2681,11 @@ impl WorldStateTransaction {
 
             // Verbs and properties owned by old_obj, on any object, are now owned by new_obj,
             // as in LambdaMOO.
-            let all_verbdefs = edit
+            let owned_verbs = edit
                 .object_verbdefs
-                .get_all()
-                .map_err(|e| database_error(&e, format!("Error reading verbs: {e:?}")))?;
-            for (obj, verbdefs) in all_verbdefs {
-                if !verbdefs.iter().any(|verb| verb.owner() == *old_obj) {
-                    continue;
-                }
+                .scan(&|_, defs| defs.iter_ref().any(|verb| verb.owner() == *old_obj))
+                .map_err(|e| database_error(&e, format!("Error scanning verbs: {e:?}")))?;
+            for (obj, verbdefs) in owned_verbs {
                 let updated_verbs: Vec<_> = verbdefs
                     .iter()
                     .map(|verb| {
@@ -2712,14 +2706,11 @@ impl WorldStateTransaction {
                     .upsert(obj, VerbDefs::from_items(&updated_verbs))
                     .map_err(|e| database_error(&e, format!("Error updating verb owner: {e:?}")))?;
             }
-            let all_prop_perms = edit
+            let owned_properties = edit
                 .object_propflags
-                .get_all()
-                .map_err(|e| database_error(&e, format!("Error reading property flags: {e:?}")))?;
-            for (holder, perms) in all_prop_perms {
-                if perms.owner() != *old_obj {
-                    continue;
-                }
+                .scan(&|_, perms| perms.owner() == *old_obj)
+                .map_err(|e| database_error(&e, format!("Error scanning property flags: {e:?}")))?;
+            for (holder, perms) in owned_properties {
                 edit.object_propflags
                     .upsert(holder, perms.with_owner(new_obj))
                     .map_err(|e| {

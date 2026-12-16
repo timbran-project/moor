@@ -4424,7 +4424,7 @@ mod tests {
     }
 
     fn renumber_test_object(
-        tx: &mut crate::engine::moor_db::WorldStateTransaction,
+        tx: &mut WorldStateTransaction,
         owner: Obj,
         parent: Obj,
         location: Obj,
@@ -4444,12 +4444,14 @@ mod tests {
         let item = renumber_test_object(&mut tx, NOTHING, NOTHING, room);
         let left = renumber_test_object(&mut tx, NOTHING, NOTHING, NOTHING);
         let unrelated = renumber_test_object(&mut tx, NOTHING, NOTHING, NOTHING);
+        let moved_again = renumber_test_object(&mut tx, NOTHING, NOTHING, NOTHING);
+        tx.set_last_move(&moved_again, room).unwrap();
         tx.set_last_move(&item, NOTHING).unwrap();
         tx.set_last_move(&left, room).unwrap();
         tx.set_last_move(&unrelated, item).unwrap();
         assert!(matches!(tx.commit(), Ok(CommitResult::Success { .. })));
 
-        let source = |tx: &crate::engine::moor_db::WorldStateTransaction, obj: &Obj| {
+        let source = |tx: &WorldStateTransaction, obj: &Obj| {
             let last_move = tx.get_last_move(obj).unwrap();
             let Variant::Map(map) = last_move.variant() else {
                 panic!("last_move of {obj} is not a map: {last_move:?}");
@@ -4462,6 +4464,7 @@ mod tests {
         let new_item = tx
             .renumber_object(&item, Some(ObjectKind::Objid(Obj::mk_id(98))))
             .unwrap();
+        tx.set_last_move(&moved_again, NOTHING).unwrap();
         let new_room = tx
             .renumber_object(&room, Some(ObjectKind::Objid(Obj::mk_id(99))))
             .unwrap();
@@ -4475,6 +4478,7 @@ mod tests {
         assert_eq!(source(&tx, &left), Var::from(new_room));
         assert_eq!(source(&tx, &unrelated), Var::from(new_item));
         assert_eq!(source(&tx, &new_item), Var::from(NOTHING));
+        assert_eq!(source(&tx, &moved_again), Var::from(NOTHING));
     }
 
     #[test]
@@ -4539,10 +4543,10 @@ mod tests {
         let owner = renumber_test_object(&mut tx, NOTHING, NOTHING, NOTHING);
         let other = renumber_test_object(&mut tx, owner, NOTHING, NOTHING);
         let bystander = renumber_test_object(&mut tx, NOTHING, NOTHING, NOTHING);
-        for (holder, verb_owner) in [(owner, owner), (other, owner), (bystander, bystander)] {
+        for holder in [owner, other, bystander] {
             tx.add_object_verb(
                 &holder,
-                &verb_owner,
+                &owner,
                 &[Symbol::mk("verb")],
                 ProgramType::MooR(Program::new()),
                 BitEnum::new_with(VerbFlag::Read),
@@ -4550,34 +4554,67 @@ mod tests {
             )
             .unwrap();
         }
-        let mut define = |holder: Obj, prop_owner: Obj, name: &str| {
+        let mut define = |holder: Obj, name: &str| {
             tx.define_property(
                 &holder,
                 &holder,
                 Symbol::mk(name),
-                &prop_owner,
+                &owner,
                 BitEnum::new(),
                 Some(v_int(1)),
             )
             .unwrap()
         };
-        let own_prop = define(owner, owner, "own");
-        let other_prop = define(other, owner, "other");
-        let bystander_prop = define(bystander, bystander, "bystander");
+        let own_prop = define(owner, "own");
+        let other_prop = define(other, "other");
+        let bystander_prop = define(bystander, "bystander");
         assert!(matches!(tx.commit(), Ok(CommitResult::Success { .. })));
 
-        // Resolve a verb first, so a cached owner would show.
         let mut tx = db.start_transaction();
-        assert_eq!(
-            tx.get_verbs(&other).unwrap().iter().next().unwrap().owner(),
-            owner
-        );
+        // These local changes supersede the committed owners before the scans run.
+        let verb = Symbol::mk("verb");
+        let uuid = tx
+            .resolve_verb_handle(&bystander, verb, None, None)
+            .unwrap()
+            .uuid();
+        tx.update_verb(
+            &bystander,
+            uuid,
+            VerbAttrs {
+                owner: Some(bystander),
+                definer: None,
+                names: None,
+                flags: None,
+                args_spec: None,
+                program: None,
+            },
+        )
+        .unwrap();
+        tx.update_property_info(&bystander, bystander_prop, Some(bystander), None, None)
+            .unwrap();
+
+        // Warm both caches on an object outside the renumbered inheritance branch.
+        let resolved_owner = |tx: &WorldStateTransaction| {
+            tx.resolve_verb_handle(&other, verb, None, None)
+                .unwrap()
+                .owner()
+        };
+        let property_owner = |tx: &WorldStateTransaction| {
+            tx.retrieve_property_permissions(&other, other_prop)
+                .unwrap()
+                .owner()
+        };
+        assert_eq!(resolved_owner(&tx), owner);
+        assert_eq!(property_owner(&tx), owner);
         let new = tx
             .renumber_object(&owner, Some(ObjectKind::Objid(Obj::mk_id(99))))
             .unwrap();
+        assert_eq!(resolved_owner(&tx), new);
+        assert_eq!(property_owner(&tx), new);
         assert!(matches!(tx.commit(), Ok(CommitResult::Success { .. })));
 
         let tx = db.start_transaction();
+        assert_eq!(resolved_owner(&tx), new);
         let verb_owner = |obj: &Obj| tx.get_verbs(obj).unwrap().iter().next().unwrap().owner();
         let prop_owner =
             |obj: &Obj, uuid| tx.retrieve_property_permissions(obj, uuid).unwrap().owner();
