@@ -218,6 +218,7 @@ mod tests {
                 env.scheduler_client.clone(),
                 client,
                 ClientRequest::ReplayClientEvents {
+                    stream_id: None,
                     client_token: token,
                     after_sequence: 0,
                     limit: 64,

@@ -515,7 +515,10 @@ mod tests {
 
     #[test]
     fn a_reply_that_is_not_an_invocation_response_is_an_error() {
-        let reply = ClientReply::TaskSubmitted { task_id: 1 };
+        let reply = ClientReply::TaskSubmitted {
+            stream_id: None,
+            task_id: 1,
+        };
 
         assert_eq!(
             invocation_response(reply),

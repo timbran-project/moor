@@ -467,7 +467,7 @@ pub async fn session_input_handler(
         )
         .await
     {
-        Ok(ClientReply::InputThanks) => StatusCode::NO_CONTENT.into_response(),
+        Ok(ClientReply::InputThanks { .. }) => StatusCode::NO_CONTENT.into_response(),
         Ok(_) => StatusCode::BAD_GATEWAY.into_response(),
         Err(error) => rpc_status(error).into_response(),
     }
@@ -508,7 +508,10 @@ mod tests {
                 return if self.denied {
                     Err(RpcError::Daemon(RpcMessageError::PermissionDenied))
                 } else {
-                    Ok(ClientReply::TaskSubmitted { task_id: 1 })
+                    Ok(ClientReply::TaskSubmitted {
+                        stream_id: None,
+                        task_id: 1,
+                    })
                 };
             }
             let ClientRequest::EventStream { request, .. } = request else {
@@ -635,6 +638,7 @@ mod tests {
     fn payload(sequence: u64) -> Arc<[u8]> {
         moor_runtime_api::api_codec::encode_client_event_bytes(
             &moor_runtime_api::api::ClientEventMessage {
+                stream_id: None,
                 sequence,
                 event: moor_runtime_api::api::ClientEvent::SystemMessage {
                     player: moor_var::Obj::mk_id(1),

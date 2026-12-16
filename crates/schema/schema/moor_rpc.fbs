@@ -1007,6 +1007,7 @@ table ReplayClientEvents {
     client_token: ClientToken (required);
     after_sequence: uint64;
     limit: uint32;
+    stream_id: MoorCommon.Uuid;
 }
 
 table RequestHistory {
@@ -1146,9 +1147,11 @@ table SysPropValue {
 
 table TaskSubmitted {
     task_id: uint64;
+    stream_id: MoorCommon.Uuid;
 }
 
 table InputThanks {
+    stream_id: MoorCommon.Uuid;
 }
 
 table ThanksPong {
@@ -1158,6 +1161,7 @@ table ThanksPong {
 table ClientEvents {
     events: [ClientEvent] (required);
     latest_sequence: uint64;
+    stream_id: MoorCommon.Uuid;
 }
 
 table VerbsReply {
@@ -1319,6 +1323,7 @@ table CredentialsUpdatedEvent {
 table ClientEvent {
     event: ClientEventUnion (required);
     sequence: uint64;
+    stream_id: MoorCommon.Uuid;
 }
 
 // ============================================================================

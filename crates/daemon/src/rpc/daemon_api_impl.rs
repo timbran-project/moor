@@ -283,16 +283,18 @@ impl RuntimeApi for RpcMessageHandler {
             }
 
             ClientRequest::ReplayClientEvents {
+                stream_id,
                 client_token,
                 after_sequence,
                 limit,
             } => {
                 self.client_auth(client_token, client_id)?;
-                let (events, latest_sequence) = self
+                let (events, latest_sequence, current) = self
                     .client_events
-                    .replay(client_id, after_sequence, limit)
+                    .replay(client_id, stream_id, after_sequence, limit)
                     .map_err(|error| RpcMessageError::InternalError(error.to_string()))?;
                 Ok(ClientReply::ClientEvents {
+                    stream_id: Some(current),
                     events,
                     latest_sequence,
                 })
@@ -462,13 +464,24 @@ impl RuntimeApi for RpcMessageHandler {
                 let _ = self
                     .connections
                     .record_client_activity(client_id, connection);
-                if let Err(e) =
-                    scheduler_client.submit_requested_input(&connection, &player, request_id, input)
-                {
+                if let Err(e) = scheduler_client.submit_requested_input_with_session(
+                    &connection,
+                    &player,
+                    request_id,
+                    input,
+                    Some(Arc::new(
+                        self.new_rpc_session(client_id, connection, player),
+                    )),
+                ) {
+                    if matches!(e, SchedulerError::InputRequestNotFound(_)) {
+                        return Err(RpcMessageError::Rejected(e));
+                    }
                     error!(error = ?e, "Error submitting requested input");
                     return Err(RpcMessageError::InternalError(e.to_string()));
                 }
-                Ok(ClientReply::InputThanks)
+                Ok(ClientReply::InputThanks {
+                    stream_id: Some(self.client_events.stream_id(client_id)),
+                })
             }
 
             ClientRequest::OutOfBand {
@@ -499,6 +512,7 @@ impl RuntimeApi for RpcMessageHandler {
                     }
                 };
                 Ok(ClientReply::TaskSubmitted {
+                    stream_id: Some(self.client_events.stream_id(client_id)),
                     task_id: task_handle.task_id() as u64,
                 })
             }
@@ -533,6 +547,7 @@ impl RuntimeApi for RpcMessageHandler {
                     }
                 };
                 Ok(ClientReply::TaskSubmitted {
+                    stream_id: Some(self.client_events.stream_id(client_id)),
                     task_id: task_handle.task_id() as u64,
                 })
             }
@@ -602,6 +617,7 @@ impl RuntimeApi for RpcMessageHandler {
                     };
                     // The session tells the client each time the task stops.
                     Ok(ClientReply::TaskSubmitted {
+                        stream_id: Some(self.client_events.stream_id(client_id)),
                         task_id: task_handle.task_id() as u64,
                     })
                 }
@@ -1329,6 +1345,7 @@ impl RpcMessageHandler {
 
         // The session tells the client each time the task stops.
         Ok(ClientReply::TaskSubmitted {
+            stream_id: Some(self.client_events.stream_id(client_id)),
             task_id: parse_command_task_handle.task_id() as u64,
         })
     }

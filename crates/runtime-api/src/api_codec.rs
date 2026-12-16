@@ -190,6 +190,11 @@ pub fn encode_client_event(
     message: &ClientEventMessage,
 ) -> Result<moor_rpc::ClientEvent, RpcMessageError> {
     let event = match &message.event {
+        ClientEvent::StreamChanged { .. } => {
+            return Err(RpcMessageError::InternalError(
+                "A local stream change cannot be published".into(),
+            ));
+        }
         ClientEvent::EventsAvailable => moor_rpc::ClientEventUnion::EventsAvailableEvent(Box::new(
             moor_rpc::EventsAvailableEvent {},
         )),
@@ -281,6 +286,7 @@ pub fn encode_client_event(
         )),
     };
     Ok(moor_rpc::ClientEvent {
+        stream_id: message.stream_id.map(uuid_fb),
         sequence: message.sequence,
         event,
     })
@@ -488,7 +494,17 @@ pub fn decode_client_event_message_ref(
         .sequence()
         .map_err(|e| RpcError::CouldNotDecode(format!("Missing client event sequence: {e}")))?;
     let event = decode_client_event_ref(message)?;
-    Ok(ClientEventMessage { sequence, event })
+    let stream_id = message
+        .stream_id()
+        .map_err(|e| RpcError::CouldNotDecode(e.to_string()))?
+        .map(convert::uuid_from_ref)
+        .transpose()
+        .map_err(RpcError::CouldNotDecode)?;
+    Ok(ClientEventMessage {
+        stream_id,
+        sequence,
+        event,
+    })
 }
 
 pub fn decode_broadcast_event_ref(
@@ -743,6 +759,12 @@ pub fn decode_client_request(
             let after_sequence = replay.after_sequence().rpc_err()?;
             let limit = replay.limit().rpc_err()? as usize;
             Ok(ClientRequest::ReplayClientEvents {
+                stream_id: replay
+                    .stream_id()
+                    .rpc_err()?
+                    .map(convert::uuid_from_ref)
+                    .transpose()
+                    .rpc_err()?,
                 client_token,
                 after_sequence,
                 limit,
@@ -1458,11 +1480,16 @@ pub fn encode_client_reply(
                     .transpose()?,
             })),
         },
-        ClientReply::TaskSubmitted { task_id } => moor_rpc::DaemonToClientReply {
-            reply: U::TaskSubmitted(Box::new(moor_rpc::TaskSubmitted { task_id })),
+        ClientReply::TaskSubmitted { task_id, stream_id } => moor_rpc::DaemonToClientReply {
+            reply: U::TaskSubmitted(Box::new(moor_rpc::TaskSubmitted {
+                task_id,
+                stream_id: stream_id.map(uuid_fb),
+            })),
         },
-        ClientReply::InputThanks => moor_rpc::DaemonToClientReply {
-            reply: U::InputThanks(Box::new(moor_rpc::InputThanks {})),
+        ClientReply::InputThanks { stream_id } => moor_rpc::DaemonToClientReply {
+            reply: U::InputThanks(Box::new(moor_rpc::InputThanks {
+                stream_id: stream_id.map(uuid_fb),
+            })),
         },
         ClientReply::ThanksPong { timestamp } => mk_thanks_pong_reply(timestamp),
         ClientReply::EventStream(state) => moor_rpc::DaemonToClientReply {
@@ -1481,6 +1508,7 @@ pub fn encode_client_reply(
             })),
         },
         ClientReply::ClientEvents {
+            stream_id,
             events,
             latest_sequence,
         } => {
@@ -1490,6 +1518,7 @@ pub fn encode_client_reply(
                 .collect::<Result<Vec<_>, _>>()?;
             moor_rpc::DaemonToClientReply {
                 reply: U::ClientEvents(Box::new(moor_rpc::ClientEvents {
+                    stream_id: stream_id.map(uuid_fb),
                     events,
                     latest_sequence,
                 })),
@@ -2584,6 +2613,7 @@ mod tests {
     #[test]
     fn client_event_sequence_round_trip() {
         let original = ClientEventMessage {
+            stream_id: Some(uuid::Uuid::new_v4()),
             sequence: 42,
             event: ClientEvent::Disconnect,
         };
@@ -2592,6 +2622,7 @@ mod tests {
         let decoded = decode_client_event_message_ref(event).unwrap();
 
         assert_eq!(decoded.sequence, original.sequence);
+        assert_eq!(decoded.stream_id, original.stream_id);
         assert!(matches!(decoded.event, ClientEvent::Disconnect));
     }
 

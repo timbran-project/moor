@@ -1606,3 +1606,119 @@ fn lines_sent_together_reach_the_reads_of_a_background_task() {
     c.send(b"one\r\ntwo\r\n");
     c.expect_text_contains(b"got onetwo\r\n");
 }
+
+// 17. Keep the host and the original TCP connection across a daemon restart (#693).
+// Each case needs its own database and daemon, independent of the shared fixture.
+fn check_daemon_restart(signal: i32) {
+    use std::os::unix::process::ExitStatusExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let workdir = dir.path();
+    common::write_keys(workdir);
+    let uuid = Uuid::new_v4();
+    let port = common::free_port();
+    let daemon = common::daemon_command(workdir, uuid).spawn().unwrap();
+    let pid = daemon.id();
+    let mut children = [
+        ManagedChild::new("daemon", daemon),
+        spawn(
+            "telnet-host",
+            common::telnet_host_command(workdir, uuid, port),
+        ),
+    ];
+    wait_until_login_works(port, &mut children);
+    let mut original = Client::connect(port);
+    original.login();
+    let conn = original.conn();
+    original.run(r#"add_property(#0, "restart_log", {}, {player, "rw"});"#);
+    // Advance the old stream past both post-restart replies and task outcomes.
+    for _ in 0..4 {
+        assert_eq!(original.conn(), conn);
+    }
+    let mut reader = Client::connect(port);
+    reader.login();
+    reader.line(r#"; fork (0) notify(player, "waiting"); answer = read(player); notify(player, "answered"); endfork"#);
+    reader.expect_text_contains(b"waiting\r\n");
+    // The connection registry flushes once per second. Exercise persisted connections
+    // even when the daemon has no opportunity to flush during shutdown.
+    std::thread::sleep(Duration::from_secs(2));
+
+    // SAFETY: the child has not been reaped, so its PID cannot have been reused.
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, signal) }, 0);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = children[0].try_wait().unwrap() {
+            if signal == libc::SIGTERM {
+                assert!(status.success(), "daemon shutdown failed: {status}");
+            } else {
+                assert_eq!(status.signal(), Some(signal));
+            }
+            break;
+        }
+        assert!(Instant::now() < deadline, "daemon did not exit");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    children[0] = spawn(
+        "restarted daemon",
+        common::restart_daemon_command(workdir, uuid),
+    );
+    wait_until_login_works(port, &mut children);
+    let mut control = Client::connect(port);
+    control.login();
+    assert_eq!(control.value("#0.restart_log"), "{}");
+
+    // Send each command exactly once. If output stalls, the independent session
+    // can still distinguish a missing reply from a command that never ran.
+    for n in 1..=2 {
+        original.line(&format!(
+            r#"; #0.restart_log = {{@#0.restart_log, {{{n}, player, connection()}}}}; return "restart-{n}";"#
+        ));
+    }
+    let mut replies = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        replies.extend(original.queue.drain(..));
+        if contains(&text_of(&replies), b"\"restart-2\"\r\n") || original.closed {
+            break;
+        }
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if !original.pump(left) {
+            break;
+        }
+    }
+    let log = control.value("#0.restart_log");
+    let text = String::from_utf8(text_of(&replies)).unwrap();
+    let markers: Vec<_> = text
+        .lines()
+        .filter(|line| line.starts_with("\"restart-"))
+        .collect();
+    assert!(!original.closed, "original socket closed, commands: {log}");
+    assert_eq!(
+        markers,
+        ["\"restart-1\"", "\"restart-2\""],
+        "commands: {log}, output: {text:?}"
+    );
+    assert_eq!(log, format!("{{{{1, #3, {conn}}}, {{2, #3, {conn}}}}}"));
+
+    reader.line("; #0.restart_log = {};");
+    if signal == libc::SIGKILL {
+        reader.expect_text_contains(b"That input request has expired.");
+    } else {
+        reader.expect_text_contains(b"answered\r\n");
+    }
+    assert_eq!(reader.value("#0.restart_log"), log);
+}
+
+#[test]
+#[serial(telnet_protocols)]
+fn telnet_survives_daemon_restart_after_shutdown() {
+    check_daemon_restart(libc::SIGTERM);
+}
+
+#[test]
+#[serial(telnet_protocols)]
+fn telnet_survives_daemon_restart_after_crash() {
+    check_daemon_restart(libc::SIGKILL);
+}
