@@ -140,6 +140,9 @@ impl DbWorldState {
             || pname == *W_SYM
             || pname == *F_SYM
         {
+            if !self.valid(obj)? {
+                return Err(WorldStateError::ObjectNotFound(ObjectRef::Id(*obj)));
+            }
             let (mut flags, objowner) = (self.flags_of(obj)?, self.owner_of(obj)?);
 
             if pname == *NAME_SYM {
@@ -212,7 +215,9 @@ impl DbWorldState {
             // Caller *must* be a wizard for either of these.
             auth.require(AuthRule::property_wizard())?;
 
-            // Gott get and then set flags
+            if !self.valid(obj)? {
+                return Err(WorldStateError::ObjectNotFound(ObjectRef::Id(*obj)));
+            }
             let mut flags = self.flags_of(obj)?;
             if pname == *PROGRAMMER_SYM {
                 if value.is_true() {
@@ -382,6 +387,9 @@ impl WorldState for DbWorldState {
         let _t = db_counters()
             .timers_hot
             .start(WorldStateTimerOp::SetFlagsOf);
+        if !self.valid(obj)? {
+            return Err(WorldStateError::ObjectNotFound(ObjectRef::Id(*obj)));
+        }
         let owner = self.owner_of(obj)?;
         self.auth_context(permissions)?
             .require(AuthRule::object_owner_or_wizard(&owner))?;
@@ -522,6 +530,9 @@ impl WorldState for DbWorldState {
 
     fn verbs(&self, permissions: &TaskPermissions, obj: &Obj) -> Result<VerbDefs, WorldStateError> {
         let _t = db_counters().timers_hot.start(WorldStateTimerOp::Verbs);
+        if !self.valid(obj)? {
+            return Err(WorldStateError::ObjectNotFound(ObjectRef::Id(*obj)));
+        }
         let (flags, owner) = (self.flags_of(obj)?, self.owner_of(obj)?);
         self.auth_context(permissions)?
             .require(AuthRule::object_allows(
@@ -539,6 +550,9 @@ impl WorldState for DbWorldState {
         permissions: &TaskPermissions,
         obj: &Obj,
     ) -> Result<PropDefs, WorldStateError> {
+        if !self.valid(obj)? {
+            return Err(WorldStateError::ObjectNotFound(ObjectRef::Id(*obj)));
+        }
         let (flags, owner) = (self.flags_of(obj)?, self.owner_of(obj)?);
         self.auth_context(permissions)?
             .require(AuthRule::object_allows(
