@@ -104,7 +104,11 @@ function wire(type: EventUnion, payload: (b: Builder) => number) {
     const message = NarrativeEventMessage.endNarrativeEventMessage(b);
     b.finish(message);
     const live = NarrativeEventMessage.getRootAsNarrativeEventMessage(new ByteBuffer(b.asUint8Array().slice()));
-    b.finish(ClientEvent.createClientEvent(b, ClientEventUnion.NarrativeEventMessage, message, 1n));
+    ClientEvent.startClientEvent(b);
+    ClientEvent.addEventType(b, ClientEventUnion.NarrativeEventMessage);
+    ClientEvent.addEvent(b, message);
+    ClientEvent.addSequence(b, 1n);
+    b.finish(ClientEvent.endClientEvent(b));
     return { live, bytes: b.asUint8Array().slice(), historyBytes };
 }
 function notify(type: string | null, content: Value = "hello", metadata: Record<string, Value> = {}) {

@@ -39,13 +39,11 @@ function playerSwitchedEventBytes(
     PlayerSwitchedEvent.addSilent(builder, silent);
     PlayerSwitchedEvent.addPreserveHistory(builder, preserveHistory);
     const playerSwitched = PlayerSwitchedEvent.endPlayerSwitchedEvent(builder);
-    const event = ClientEvent.createClientEvent(
-        builder,
-        ClientEventUnion.PlayerSwitchedEvent,
-        playerSwitched,
-        1n,
-    );
-    builder.finish(event);
+    ClientEvent.startClientEvent(builder);
+    ClientEvent.addEventType(builder, ClientEventUnion.PlayerSwitchedEvent);
+    ClientEvent.addEvent(builder, playerSwitched);
+    ClientEvent.addSequence(builder, 1n);
+    builder.finish(ClientEvent.endClientEvent(builder));
     return builder.asUint8Array();
 }
 
