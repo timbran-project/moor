@@ -162,6 +162,11 @@ impl<'db> PreparedCommit<'db> {
         };
         let next_root =
             checkers.build_snapshot(&current_root, tx_timestamp, combined_caches, bloom.clone());
+        if snapshot_version != current_root.version {
+            next_root
+                .check_hierarchy(&current_root, &relation_ws)
+                .map_err(PrepareError::Conflict)?;
+        }
         drop(_t);
 
         let admission =
@@ -244,6 +249,7 @@ impl<'db> RebaseRequired<'db> {
             data.caches.fork(),
             &data.bloom,
         );
+        candidate.check_hierarchy(&winner, &data.working_sets)?;
         Ok(PreparedCommit {
             data,
             checked_root: winner,

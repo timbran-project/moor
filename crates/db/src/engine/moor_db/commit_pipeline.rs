@@ -22,6 +22,7 @@ use moor_common::model::{CommitResult, WorldStateError, WorldStateTimerOp};
 use moor_common::util::Instant;
 use tracing::warn;
 
+mod hierarchy;
 mod state;
 pub(super) use state::RootPublication;
 use state::{PrepareError, PreparedCommit};
