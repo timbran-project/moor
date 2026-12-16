@@ -153,7 +153,13 @@ impl ObjFileContext {
     /// Set the base directory for resolving `include!` / `include_bin!` paths.
     /// Typically the parent directory of the `.moo` source file being compiled.
     pub fn set_base_path(&mut self, source_file: &Path) {
-        self.base_path = source_file.parent().map(|p| p.to_path_buf());
+        self.base_path = source_file.parent().map(|p| {
+            if p.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                p.to_path_buf()
+            }
+        });
     }
 
     /// Remove filesystem include authority when switching to an in-memory source.
@@ -1288,6 +1294,202 @@ mod tests {
         assert_eq!(items[0].as_string().unwrap(), "image/png");
         let binary_data = items[1].as_binary().expect("Expected binary in list");
         assert_eq!(binary_data.as_bytes(), &png_bytes[..]);
+    }
+
+    fn include_spec(expr: &str) -> String {
+        format!(
+            r#"object #1
+                parent: #1
+                name: "Test"
+                wizard: false
+                programmer: false
+                player: false
+                fertile: false
+                readable: true
+
+                property data (owner: #1, flags: "") = {expr};
+            endobject"#
+        )
+    }
+
+    #[test]
+    fn test_include_bare_relative_base_path_rejects_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, "top-secret").unwrap();
+
+        for macro_name in ["include!", "include_bin!"] {
+            let spec = include_spec(&format!("{macro_name}(\"{}\")", secret.display()));
+            let mut context = ObjFileContext::new();
+            context.set_base_path(Path::new("foo.moo"));
+            let err = compile_object_definitions(&spec, &CompileOptions::default(), &mut context)
+                .err()
+                .expect("bare relative base path must reject absolute include");
+            assert!(
+                err.to_string().contains("escapes the source directory"),
+                "Expected escape error for {macro_name}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_include_nonexistent_root_or_base_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, "top-secret").unwrap();
+
+        // Nonexistent root_path with valid base_path must fail closed.
+        let mut ctx_bad_root = ObjFileContext::new();
+        ctx_bad_root.set_root_path(&dir.path().join("no_such_root"));
+        ctx_bad_root.set_base_path(&dir.path().join("test.moo"));
+        let spec_rel = include_spec(r#"include!("secret.txt")"#);
+        assert!(
+            compile_object_definitions(&spec_rel, &CompileOptions::default(), &mut ctx_bad_root)
+                .is_err(),
+            "nonexistent root_path must fail closed"
+        );
+
+        // Nonexistent base_path with absolute include target must fail closed.
+        let mut ctx_bad_base = ObjFileContext::new();
+        ctx_bad_base.set_base_path(&dir.path().join("no_such_dir").join("test.moo"));
+        let spec_abs = include_spec(&format!("include!(\"{}\")", secret.display()));
+        let err =
+            compile_object_definitions(&spec_abs, &CompileOptions::default(), &mut ctx_bad_base)
+                .err()
+                .expect("nonexistent base_path must fail closed");
+        assert!(
+            err.to_string().contains("escapes the source directory"),
+            "Expected escape error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_include_rejects_missing_outside_path_and_sibling_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_dir = dir.path().join("app");
+        let sibling_dir = dir.path().join("app_secret");
+        std::fs::create_dir(&app_dir).unwrap();
+        std::fs::create_dir(&sibling_dir).unwrap();
+        std::fs::write(sibling_dir.join("secret.txt"), "secret").unwrap();
+
+        let moo_file = app_dir.join("test.moo");
+
+        for expr in [
+            r#"include!("../does_not_exist.txt")"#,
+            r#"include_bin!("../does_not_exist.bin")"#,
+            r#"include!("../app_secret/secret.txt")"#,
+            r#"include_bin!("../app_secret/secret.txt")"#,
+        ] {
+            let mut context = ObjFileContext::new();
+            context.set_base_path(&moo_file);
+            let err = compile_object_definitions(
+                &include_spec(expr),
+                &CompileOptions::default(),
+                &mut context,
+            )
+            .err()
+            .expect("outside include must fail");
+            assert!(
+                err.to_string().contains("escapes the source directory"),
+                "Expected escape error for {expr}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_include_allows_parent_within_root_and_rejects_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("world");
+        let sub = root.join("sub");
+        let assets = root.join("assets");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::write(assets.join("hello.txt"), "within-root").unwrap();
+        std::fs::write(dir.path().join("outside.txt"), "outside").unwrap();
+
+        let moo_file = sub.join("obj.moo");
+        let mut context = ObjFileContext::new();
+        context.set_root_path(&root);
+        context.set_base_path(&moo_file);
+
+        let objs = compile_object_definitions(
+            &include_spec(r#"include!("../assets/hello.txt")"#),
+            &CompileOptions::default(),
+            &mut context,
+        )
+        .unwrap();
+        assert_eq!(
+            objs[0].property_definitions[0]
+                .value
+                .as_ref()
+                .unwrap()
+                .as_string(),
+            Some("within-root")
+        );
+
+        let err = compile_object_definitions(
+            &include_spec(r#"include!("../../outside.txt")"#),
+            &CompileOptions::default(),
+            &mut context,
+        )
+        .err()
+        .expect("escaping root_path must fail");
+        assert!(err.to_string().contains("escapes the source directory"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_include_rejects_symlinks_escaping_root() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("world");
+        let outside_dir = dir.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let secret = outside_dir.join("secret.txt");
+        std::fs::write(&secret, "secret").unwrap();
+
+        symlink(&secret, root.join("file_link.txt")).unwrap();
+        symlink(&outside_dir, root.join("dir_link")).unwrap();
+        symlink(outside_dir.join("missing.txt"), root.join("dangling.txt")).unwrap();
+
+        let moo_file = root.join("test.moo");
+
+        for expr in [
+            r#"include!("file_link.txt")"#,
+            r#"include_bin!("file_link.txt")"#,
+            r#"include!("dir_link/secret.txt")"#,
+            r#"include_bin!("dir_link/secret.txt")"#,
+        ] {
+            let mut context = ObjFileContext::new();
+            context.set_root_path(&root);
+            context.set_base_path(&moo_file);
+            let err = compile_object_definitions(
+                &include_spec(expr),
+                &CompileOptions::default(),
+                &mut context,
+            )
+            .err()
+            .expect("escaping symlink must fail");
+            assert!(
+                err.to_string().contains("escapes the source directory"),
+                "Expected escape error for {expr}, got: {err}"
+            );
+        }
+
+        let mut context = ObjFileContext::new();
+        context.set_root_path(&root);
+        context.set_base_path(&moo_file);
+        assert!(
+            compile_object_definitions(
+                &include_spec(r#"include!("dangling.txt")"#),
+                &CompileOptions::default(),
+                &mut context,
+            )
+            .is_err(),
+            "dangling symlink must fail closed"
+        );
     }
 
     #[test]
