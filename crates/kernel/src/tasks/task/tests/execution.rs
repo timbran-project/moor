@@ -256,3 +256,141 @@ fn test_listen_unlisten_and_listeners_name_kinds() {
         ]
     );
 }
+
+/// Active-task visibility (`active_tasks()`) and pending same-transaction `schedule_stop()`
+/// follow the task's live authority principal after `set_task_perms()`, without suspending.
+#[test]
+fn active_tasks_and_pending_schedule_stop_follow_live_authority() {
+    let db = setup_database(&[]);
+    let mut tx = db.new_world_state().unwrap();
+    let non_wiz = tx
+        .create_object(
+            &system_permissions(),
+            &NOTHING,
+            &SYSTEM_OBJECT,
+            BitEnum::new_with(ObjFlag::User) | ObjFlag::Programmer,
+            ObjectKind::NextObjid,
+        )
+        .unwrap();
+    tx.update_property(
+        &system_permissions(),
+        &non_wiz,
+        Symbol::mk("owner"),
+        &v_obj(non_wiz),
+    )
+    .unwrap();
+    tx.add_verb(
+        &system_permissions(),
+        &SYSTEM_OBJECT,
+        vec![Symbol::mk("noop")],
+        &SYSTEM_OBJECT,
+        VerbFlag::rxd(),
+        VerbArgsSpec::this_none_this(),
+        ProgramType::MooR(compile("return 1;", CompileOptions::default()).unwrap()),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    let (client, _sched) = start_scheduler(Box::new(db));
+    let code = format!(
+        r#"
+        sid = schedule_at(#0, "noop", time() + 3600);
+        set_task_perms({non_wiz});
+        seen = active_tasks();
+        send_ok = task_send(task_id(), 42);
+        stop_err = `schedule_stop(sid) ! ANY';
+        return {{length(seen), seen[1][1] == task_id(), seen[1][2], send_ok, stop_err}};
+        "#
+    );
+    let handle = client
+        .submit_eval_task(
+            &SYSTEM_OBJECT,
+            &SYSTEM_OBJECT,
+            code,
+            None,
+            Arc::new(NoopClientSession::new()),
+            Arc::new(FeaturesConfig::default()),
+        )
+        .unwrap();
+    let result = wait_result(&handle).unwrap();
+    assert_eq!(
+        result,
+        moor_var::v_list(&[
+            v_int(1),
+            v_int(1),
+            v_obj(SYSTEM_OBJECT),
+            v_int(0),
+            moor_var::v_err(moor_var::E_PERM),
+        ])
+    );
+}
+
+/// When a wizard-owned `#0:do_command` returns 0, command parsing falls back under the commanding
+/// player's permissions rather than retaining wizard authority from `#0:do_command`.
+#[test]
+fn do_command_fallback_resets_authority_to_player() {
+    let db = setup_database(&[]);
+    let mut tx = db.new_world_state().unwrap();
+    let player = tx
+        .create_object(
+            &system_permissions(),
+            &NOTHING,
+            &SYSTEM_OBJECT,
+            BitEnum::new_with(ObjFlag::User) | ObjFlag::Programmer,
+            ObjectKind::NextObjid,
+        )
+        .unwrap();
+    tx.update_property(
+        &system_permissions(),
+        &player,
+        Symbol::mk("owner"),
+        &v_obj(player),
+    )
+    .unwrap();
+    tx.add_verb(
+        &system_permissions(),
+        &SYSTEM_OBJECT,
+        vec![Symbol::mk("do_command")],
+        &SYSTEM_OBJECT,
+        VerbFlag::rxd(),
+        VerbArgsSpec::this_none_this(),
+        ProgramType::MooR(compile("return 0;", CompileOptions::default()).unwrap()),
+    )
+    .unwrap();
+    tx.add_verb(
+        &system_permissions(),
+        &player,
+        vec![Symbol::mk("ping")],
+        &player,
+        VerbFlag::rxd(),
+        VerbArgsSpec {
+            dobj: ArgSpec::None,
+            prep: PrepSpec::None,
+            iobj: ArgSpec::None,
+        },
+        ProgramType::MooR(
+            compile(
+                "seen = active_tasks(); return {length(seen), seen[1][1] == task_id(), seen[1][2]};",
+                CompileOptions::default(),
+            )
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    let (client, _sched) = start_scheduler(Box::new(db));
+    let handle = client
+        .submit_command_task(
+            &SYSTEM_OBJECT,
+            &player,
+            "ping",
+            Arc::new(NoopClientSession::new()),
+        )
+        .unwrap();
+    let result = wait_result(&handle).unwrap();
+    assert_eq!(
+        result,
+        moor_var::v_list(&[v_int(1), v_int(1), v_obj(player)])
+    );
+}

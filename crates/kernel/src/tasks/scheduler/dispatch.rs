@@ -24,7 +24,7 @@ use crate::{
     task_context::TaskGuard,
     tasks::{
         SchedulerOp,
-        registry::{LiveTaskRegistration, RunningTask, RunningTaskPhase},
+        registry::{ActiveAuthority, LiveTaskRegistration, RunningTask, RunningTaskPhase},
         sched_counters,
         task::Task,
         task_control::TaskControl,
@@ -75,12 +75,15 @@ impl TaskLifecycle {
 
         let control = Arc::new(TaskControl::new());
         task.control = control.clone();
+        let authority_principal = ActiveAuthority::new(task.authority_principal());
+        task.set_active_authority(authority_principal.clone());
         let run_baseline = Arc::new(OnceLock::new());
         let task_control = RunningTask {
             registration,
             effects: Default::default(),
             phase: RunningTaskPhase::Running,
             player,
+            authority_principal,
             control,
             session: session.clone(),
             result_sender,
@@ -139,6 +142,8 @@ impl TaskLifecycle {
                         // Setup failed (e.g., verb not found)
                         return;
                     }
+
+                    task.sync_authority_from_vm();
 
                     // Transition to Running state
                     if let crate::tasks::task::TaskState::Pending(start) = &task.state {

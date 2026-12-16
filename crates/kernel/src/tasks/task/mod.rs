@@ -86,6 +86,8 @@ pub struct Task {
     player: Obj,
     /// The object on behalf of which task permissions are evaluated.
     authority_principal: Obj,
+    /// Shared live authority handle observed by scheduler-side active task checks.
+    active_authority: Option<crate::tasks::registry::ActiveAuthority>,
     /// Cached flags for the authority principal.
     authority_principal_flags: BitEnum<ObjFlag>,
     /// The actual VM host which is managing the execution of this task.
@@ -143,6 +145,7 @@ impl Task {
             state,
             vm_host,
             authority_principal,
+            active_authority: None,
             authority_principal_flags: BitEnum::new(),
             control,
             committed_boundary: None,
@@ -185,6 +188,23 @@ impl Task {
         self.authority_principal
     }
 
+    pub(crate) fn set_active_authority(
+        &mut self,
+        active_authority: crate::tasks::registry::ActiveAuthority,
+    ) {
+        active_authority.store(self.authority_principal);
+        self.active_authority = Some(active_authority);
+    }
+
+    pub(crate) fn set_authority_principal(&mut self, principal: Obj) {
+        if self.authority_principal != principal {
+            self.authority_principal = principal;
+            if let Some(active) = &self.active_authority {
+                active.store(principal);
+            }
+        }
+    }
+
     #[inline]
     fn task_permissions(&self) -> TaskPermissions {
         TaskPermissions::new(self.authority_principal, self.authority_principal_flags)
@@ -213,6 +233,7 @@ impl Task {
             state,
             vm_host,
             authority_principal,
+            active_authority: None,
             authority_principal_flags,
             control,
             committed_boundary: None,
@@ -268,15 +289,15 @@ impl Task {
         // Transaction is automatically cleaned up by _tx_guard drop
     }
 
-    fn sync_authority_from_vm(&mut self) {
+    pub(crate) fn sync_authority_from_vm(&mut self) {
         let authority_principal = self.vm_host.vm_exec_state().task_authority_principal();
         if !authority_principal.is_nothing() {
-            self.authority_principal = authority_principal;
+            self.set_authority_principal(authority_principal);
             self.refresh_authority_principal_flags();
         }
     }
 
-    fn refresh_authority_principal_flags(&mut self) {
+    pub(crate) fn refresh_authority_principal_flags(&mut self) {
         self.authority_principal_flags =
             with_current_transaction(|ws| ws.flags_of(&self.authority_principal))
                 .unwrap_or_default();

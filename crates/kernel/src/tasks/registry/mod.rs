@@ -44,7 +44,8 @@ mod suspension;
 mod task_writer;
 
 pub(crate) use active::{
-    LiveTaskRegistration, LiveTaskRegistry, RunningTask, RunningTaskPhase, TaskDispatch,
+    ActiveAuthority, LiveTaskRegistration, LiveTaskRegistry, RunningTask, RunningTaskPhase,
+    TaskDispatch,
 };
 pub(crate) use suspension::RegisteredSuspendedTask;
 pub use suspension::{SuspendedTask, SuspensionQ, WakeCondition, WakeConditionType};
@@ -213,7 +214,7 @@ impl TaskQ {
             return Err(E_INVARG);
         };
 
-        if sender_authority.controls(&tc.player) {
+        if sender_authority.controls(&tc.authority_principal.load()) {
             return Ok(false);
         }
 
@@ -280,7 +281,7 @@ impl TaskQ {
     pub(crate) fn task_owner(&self, task_id: TaskId) -> Option<Obj> {
         // Check active tasks first
         if let Some(running) = self.active.get(&task_id) {
-            return Some(running.player);
+            return Some(running.authority_principal.load());
         }
 
         // Check suspended tasks

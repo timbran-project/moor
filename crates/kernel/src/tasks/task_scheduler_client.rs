@@ -476,7 +476,15 @@ impl TaskSchedulerClient {
     }
 }
 
-pub type ActiveTaskDescriptions = Vec<(TaskId, Obj, TaskStart)>;
+#[derive(Clone, Debug)]
+pub struct ActiveTaskDescription {
+    pub task_id: TaskId,
+    pub player: Obj,
+    pub authority_principal: Obj,
+    pub task_start: TaskStart,
+}
+
+pub type ActiveTaskDescriptions = Vec<ActiveTaskDescription>;
 
 // TaskStart re-exported for the type alias above
 use crate::tasks::TaskStart;

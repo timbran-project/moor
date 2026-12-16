@@ -133,6 +133,27 @@ pub(crate) enum RunningTaskPhase {
     RequestingInput,
 }
 
+/// Live authority principal shared between a running worker and the scheduler.
+#[derive(Clone, Debug)]
+pub(crate) struct ActiveAuthority(Arc<AtomicU64>);
+
+impl ActiveAuthority {
+    pub(crate) fn new(principal: Obj) -> Self {
+        Self(Arc::new(AtomicU64::new(principal.as_u64())))
+    }
+
+    #[inline]
+    pub(crate) fn load(&self) -> Obj {
+        Obj::try_read(self.0.load(Ordering::Acquire))
+            .expect("ActiveAuthority stores a valid Obj encoding")
+    }
+
+    #[inline]
+    pub(crate) fn store(&self, principal: Obj) {
+        self.0.store(principal.as_u64(), Ordering::Release);
+    }
+}
+
 /// Scheduler-side per-task record protected by the scheduler lifecycle lock.
 /// The actual `Task` is owned by the task thread until it is suspended or completed.
 /// (When suspended it is moved into a `SuspendedTask` in the `.suspended` list)
@@ -144,6 +165,9 @@ pub(crate) struct RunningTask {
     pub(crate) phase: RunningTaskPhase,
     /// For which player this task is running on behalf of.
     pub(crate) player: Obj,
+    /// Current authority principal of this active task, updated by the worker when task
+    /// permissions change.
+    pub(crate) authority_principal: ActiveAuthority,
     /// What triggered this task to start.
     pub(crate) task_start: TaskStart,
     /// When this task was submitted to the task-pool queue.

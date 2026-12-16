@@ -433,7 +433,12 @@ impl Scheduler {
         let lc = self.lifecycle.lock();
         let mut results = vec![];
         for (task_id, tc) in lc.task_q.active.iter() {
-            results.push((*task_id, tc.player, tc.task_start.clone()));
+            results.push(crate::tasks::task_scheduler_client::ActiveTaskDescription {
+                task_id: *task_id,
+                player: tc.player,
+                authority_principal: tc.authority_principal.load(),
+                task_start: tc.task_start.clone(),
+            });
         }
         Ok(results)
     }

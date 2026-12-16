@@ -202,6 +202,10 @@ impl TaskLifecycle {
 
         // Run again from the VM's last snapshot.
         task.vm_host.retry_from(&task.retry_state);
+        let restored_principal = task.vm_host.vm_exec_state().task_authority_principal();
+        if !restored_principal.is_nothing() {
+            task.set_authority_principal(restored_principal);
+        }
         task.reclaim_program_cache();
         task.vm_host.reset_time();
 
@@ -236,6 +240,9 @@ impl TaskLifecycle {
 
         let control = Arc::new(TaskControl::new());
         task.control = control.clone();
+        let authority_principal =
+            crate::tasks::registry::ActiveAuthority::new(task.authority_principal());
+        task.set_active_authority(authority_principal.clone());
         let run_baseline = Arc::new(OnceLock::new());
 
         let task_control = RunningTask {
@@ -243,6 +250,7 @@ impl TaskLifecycle {
             effects: Default::default(),
             phase: RunningTaskPhase::Running,
             player: task.player(),
+            authority_principal,
             control,
             session: new_session.clone(),
             result_sender,
@@ -281,6 +289,7 @@ impl TaskLifecycle {
                     player,
                     new_session.clone(),
                 );
+                task.refresh_authority_principal_flags();
 
                 trace!(
                     ?task_id,

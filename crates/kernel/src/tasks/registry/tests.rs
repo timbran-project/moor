@@ -102,7 +102,17 @@ fn add_input_suspended_task(
 }
 
 fn add_active_task(task_q: &mut TaskQ, task_id: TaskId, player: Obj) {
+    add_active_task_with_authority(task_q, task_id, player, player);
+}
+
+fn add_active_task_with_authority(
+    task_q: &mut TaskQ,
+    task_id: TaskId,
+    player: Obj,
+    authority_principal: Obj,
+) -> ActiveAuthority {
     let registration = task_q.register_task(task_id);
+    let active_authority = ActiveAuthority::new(authority_principal);
     task_q.insert_active(
         task_id,
         RunningTask {
@@ -110,6 +120,7 @@ fn add_active_task(task_q: &mut TaskQ, task_id: TaskId, player: Obj) {
             effects: Default::default(),
             phase: RunningTaskPhase::Running,
             player,
+            authority_principal: active_authority.clone(),
             task_start: TaskStart::StartEval {
                 player,
                 program: Default::default(),
@@ -123,6 +134,7 @@ fn add_active_task(task_q: &mut TaskQ, task_id: TaskId, player: Obj) {
             abort_error: None,
         },
     );
+    active_authority
 }
 
 #[test]
@@ -147,21 +159,39 @@ fn kill_authority_matches_suspended_task_permissions_or_wizard() {
 }
 
 #[test]
-fn kill_authority_controls_active_task_player() {
+fn kill_authority_controls_active_task_authority_principal() {
     let mut task_q = task_q();
-    add_active_task(&mut task_q, 10, Obj::mk_id(2));
+    let player = Obj::mk_id(3);
+    let authority_principal = Obj::mk_id(2);
+    let live = add_active_task_with_authority(&mut task_q, 10, player, authority_principal);
 
-    assert_eq!(
-        task_q.authority_may_kill_task(10, authority(2, BitEnum::new())),
-        Ok(false)
-    );
+    // Non-wizard player cannot kill an active task running with another principal's authority.
     assert_eq!(
         task_q.authority_may_kill_task(10, authority(3, BitEnum::new())),
         Err(E_PERM)
     );
     assert_eq!(
+        task_q.authority_may_kill_task(10, authority(2, BitEnum::new())),
+        Ok(false)
+    );
+    assert_eq!(
+        task_q.authority_may_kill_task(10, authority(4, BitEnum::new_with(ObjFlag::Wizard))),
+        Ok(false)
+    );
+    assert_eq!(
         task_q.authority_may_kill_task(99, authority(1, BitEnum::new())),
         Err(E_INVARG)
+    );
+
+    // Updating the live authority principal immediately changes who may kill the task.
+    live.store(player);
+    assert_eq!(
+        task_q.authority_may_kill_task(10, authority(3, BitEnum::new())),
+        Ok(false)
+    );
+    assert_eq!(
+        task_q.authority_may_kill_task(10, authority(2, BitEnum::new())),
+        Err(E_PERM)
     );
 }
 
@@ -347,22 +377,36 @@ fn resume_authority_reports_missing_task_for_wizard() {
 #[test]
 fn task_send_authority_controls_target_task_owner() {
     let mut task_q = task_q();
-    add_active_task(&mut task_q, 10, Obj::mk_id(2));
+    let player = Obj::mk_id(3);
+    let authority_principal = Obj::mk_id(2);
+    let live = add_active_task_with_authority(&mut task_q, 10, player, authority_principal);
 
-    assert_eq!(
-        task_q.require_task_send_authority(10, authority(2, BitEnum::new())),
-        Ok(())
-    );
+    // Non-wizard player cannot send to an active task whose authority principal is #2.
     assert_eq!(
         task_q.require_task_send_authority(10, authority(3, BitEnum::new())),
         Err(E_PERM)
     );
     assert_eq!(
-        task_q.require_task_send_authority(10, authority(3, BitEnum::new_with(ObjFlag::Wizard))),
+        task_q.require_task_send_authority(10, authority(2, BitEnum::new())),
+        Ok(())
+    );
+    assert_eq!(
+        task_q.require_task_send_authority(10, authority(4, BitEnum::new_with(ObjFlag::Wizard))),
         Ok(())
     );
     assert_eq!(
         task_q.require_task_send_authority(99, authority(2, BitEnum::new())),
         Err(E_INVARG)
+    );
+
+    // Live authority change immediately updates task_send ownership.
+    live.store(player);
+    assert_eq!(
+        task_q.require_task_send_authority(10, authority(3, BitEnum::new())),
+        Ok(())
+    );
+    assert_eq!(
+        task_q.require_task_send_authority(10, authority(2, BitEnum::new())),
+        Err(E_PERM)
     );
 }

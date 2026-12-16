@@ -77,6 +77,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `kill_task()`, `task_send()`, and `active_tasks()` now check the running task's current
+  permissions rather than the player who started it. A non-wizard player can no longer kill,
+  message, or inspect an active wizard-permission task running on their behalf, and changes from
+  verb calls or `set_task_perms()` take effect immediately while the task is active. Calling
+  `schedule_stop()` on a schedule created earlier in the same task now also checks schedule
+  ownership, and falling back from `#0:do_command` to command parsing restores the player's
+  permissions before matching commands.
 - `load_object()` and `reload_object()` now reject a nonexistent location before changing any
   objects.
 - Concurrent moves and parent changes can no longer create cycles that hang lookups. If another task

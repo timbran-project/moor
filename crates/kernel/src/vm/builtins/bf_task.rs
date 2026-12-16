@@ -391,11 +391,11 @@ fn bf_active_tasks(bf_args: &mut BfCallState<'_>) -> Result<BfRet, BfErr> {
     let can_see_all = authority.is_wizard() || authority.can_call_builtin(bf_args.name);
     let authority_principal = authority.principal();
 
-    let results = tasks.iter().filter(|(_, player_id, _)| {
+    let results = tasks.iter().filter(|task| {
         if can_see_all {
             true
         } else {
-            *player_id == authority_principal
+            task.authority_principal == authority_principal
         }
     });
 
@@ -409,9 +409,9 @@ fn bf_active_tasks(bf_args: &mut BfCallState<'_>) -> Result<BfRet, BfErr> {
 
     let mut output = vec![];
     for r in results {
-        let task_id = v_int(r.0 as i64);
-        let player_id = v_obj(r.1);
-        let task_start = match &r.2 {
+        let task_id = v_int(r.task_id as i64);
+        let player_id = v_obj(r.player);
+        let task_start = match &r.task_start {
             TaskStart::StartCommandVerb {
                 handler_object,
                 player,

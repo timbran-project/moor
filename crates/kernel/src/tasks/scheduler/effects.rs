@@ -62,6 +62,13 @@ impl PendingTaskEffects {
             .any(|op| matches!(op, PendingScheduleOp::Create(c) if c.id == id))
     }
 
+    pub(crate) fn pending_schedule_owner(&self, id: ScheduleId) -> Option<moor_var::Obj> {
+        self.schedules.iter().find_map(|op| match op {
+            PendingScheduleOp::Create(c) if c.id == id => Some(c.owner),
+            _ => None,
+        })
+    }
+
     pub(crate) fn cancel_created_schedule(&mut self, id: ScheduleId) -> bool {
         let created = self.contains_schedule(id);
         self.schedules

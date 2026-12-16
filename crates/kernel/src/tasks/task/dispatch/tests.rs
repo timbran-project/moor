@@ -17,7 +17,7 @@ use crate::{
     task_context::TaskGuard,
     tasks::{
         NoopTasksDb, TaskResult,
-        registry::{RunningTask, RunningTaskPhase},
+        registry::{ActiveAuthority, RunningTask, RunningTaskPhase},
         scheduler::{Scheduler, lifecycle::SchedulerState},
         task_control::TaskControl,
     },
@@ -109,6 +109,8 @@ fn dispatch_test(unreadable_handler: bool) -> DispatchTest {
         scheduler.server_options.load().as_ref(),
         control.clone(),
     );
+    let authority_principal = ActiveAuthority::new(task.authority_principal());
+    task.set_active_authority(authority_principal.clone());
     let session: Arc<dyn Session> = Arc::new(NoopClientSession::new());
     let (sender, results) = flume::unbounded();
     {
@@ -122,6 +124,7 @@ fn dispatch_test(unreadable_handler: bool) -> DispatchTest {
                 effects: Default::default(),
                 phase: RunningTaskPhase::Running,
                 player,
+                authority_principal,
                 task_start,
                 dispatched_at: Instant::now(),
                 run_baseline: Arc::new(OnceLock::new()),

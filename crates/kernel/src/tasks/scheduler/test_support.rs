@@ -225,7 +225,7 @@ pub(super) fn insert_active_task_for_player(
         initial_env: None,
     };
     let control = Arc::new(TaskControl::new());
-    let task = Task::new(
+    let mut task = Task::new(
         task_id,
         player,
         player,
@@ -233,6 +233,10 @@ pub(super) fn insert_active_task_for_player(
         scheduler.server_options.load().as_ref(),
         control.clone(),
     );
+
+    let authority_principal =
+        crate::tasks::registry::ActiveAuthority::new(task.authority_principal());
+    task.set_active_authority(authority_principal.clone());
 
     let mut lifecycle = scheduler.lifecycle.lock();
     let registration = lifecycle.task_q.register_task(task_id);
@@ -243,6 +247,7 @@ pub(super) fn insert_active_task_for_player(
             effects: Default::default(),
             phase: RunningTaskPhase::Running,
             player,
+            authority_principal,
             task_start,
             dispatched_at: Instant::now(),
             run_baseline: Arc::new(OnceLock::new()),

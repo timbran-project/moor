@@ -200,11 +200,17 @@ impl Task {
                     command: command.clone(),
                 });
 
+                // Reset authority to the commanding player before falling back to command parsing,
+                // so a wizard-owned $do_command returning 0 does not grant wizard lookup perms.
+                self.set_authority_principal(player);
+                self.refresh_authority_principal_flags();
+
                 if let Err(e) = with_current_transaction_mut(|world_state| {
                     self.setup_start_parse_command(&player, &command, world_state)
                 }) {
                     return self.terminal_outcome(TerminalCompletion::CommandError(e));
                 }
+                self.sync_authority_from_vm();
                 return ExecutionOutcome::Continue(self);
             }
         }
@@ -381,6 +387,8 @@ impl Task {
                         }
                     },
                 );
+
+                self.sync_authority_from_vm();
 
                 // Continue execution - the handler will now run
                 return ExecutionOutcome::Continue(self);
