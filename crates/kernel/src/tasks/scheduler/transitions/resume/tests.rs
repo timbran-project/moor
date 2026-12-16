@@ -444,7 +444,7 @@ impl WakeSource {
         match self {
             Self::Input => {
                 scheduler
-                    .submit_task_input_inner(SYSTEM_OBJECT, SYSTEM_OBJECT, request, v_int(42))
+                    .submit_task_input_inner(SYSTEM_OBJECT, SYSTEM_OBJECT, request, v_int(42), None)
                     .unwrap();
             }
             Self::WorkerValue => scheduler.handle_worker_response(WorkerResponse::Response {
@@ -587,7 +587,8 @@ fn duplicate_responses_cannot_replace_a_deferred_resume() {
                     SYSTEM_OBJECT,
                     SYSTEM_OBJECT,
                     test.request,
-                    v_int(99)
+                    v_int(99),
+                    None
                 ),
                 Err(SchedulerError::InputRequestNotFound(_))
             ));
@@ -688,7 +689,8 @@ fn direct_wakes_cannot_dispatch_after_shutdown() {
                         SYSTEM_OBJECT,
                         SYSTEM_OBJECT,
                         test.request,
-                        v_int(42)
+                        v_int(42),
+                        None
                     ),
                     Err(SchedulerError::SchedulerNotResponding)
                 )),

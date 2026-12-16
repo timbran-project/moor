@@ -246,6 +246,8 @@ pub struct HistoryResponse {
 /// A decoded per-client event.
 #[derive(Debug, Clone)]
 pub struct ClientEventMessage {
+    /// Identifies the queue that assigned this sequence. Absent on ephemeral and legacy events.
+    pub stream_id: Option<Uuid>,
     /// Position in the client's delivery queue, or [`UNSEQUENCED`] for an ephemeral event,
     /// which is not queued, acknowledged or replayed.
     pub sequence: u64,
@@ -260,6 +262,7 @@ impl ClientEventMessage {
     #[must_use]
     pub fn unsequenced(event: ClientEvent) -> Self {
         Self {
+            stream_id: None,
             sequence: UNSEQUENCED,
             event,
         }
@@ -303,17 +306,27 @@ pub struct EventStreamState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FedTask {
     /// The task that a command started.
-    Command(u64),
+    Command(u64, Option<Uuid>),
     /// The input request that was answered.
-    Input(Uuid),
+    Input(Uuid, Option<Uuid>),
 }
 
 impl FedTask {
+    pub fn belongs_to(self, stream_id: Option<Uuid>) -> bool {
+        match self {
+            Self::Command(_, id) | Self::Input(_, id) => id == stream_id,
+        }
+    }
+
     /// What a [`ClientEvent::TaskOutcome`] with these fields reports on.
-    pub fn reported_by(task_id: u64, input_request_id: Option<Uuid>) -> Self {
+    pub fn reported_by(
+        task_id: u64,
+        input_request_id: Option<Uuid>,
+        stream_id: Option<Uuid>,
+    ) -> Self {
         match input_request_id {
-            Some(request_id) => Self::Input(request_id),
-            None => Self::Command(task_id),
+            Some(request_id) => Self::Input(request_id, stream_id),
+            None => Self::Command(task_id, stream_id),
         }
     }
 }
@@ -321,6 +334,10 @@ impl FedTask {
 /// Events the daemon publishes to one client session.
 #[derive(Debug, Clone)]
 pub enum ClientEvent {
+    /// Local notification from replay, delivered before events from a replacement queue.
+    StreamChanged {
+        stream_id: Option<Uuid>,
+    },
     /// A watermark notification; retrieve the retained payloads through EventStream.
     EventsAvailable,
     Narrative {
@@ -545,6 +562,7 @@ pub enum ClientRequest {
         socket_addr: String,
     },
     ReplayClientEvents {
+        stream_id: Option<Uuid>,
         client_token: ClientToken,
         after_sequence: u64,
         limit: usize,
@@ -735,13 +753,17 @@ pub enum ClientReply {
         value: Option<Var>,
     },
     TaskSubmitted {
+        stream_id: Option<Uuid>,
         task_id: u64,
     },
-    InputThanks,
+    InputThanks {
+        stream_id: Option<Uuid>,
+    },
     ThanksPong {
         timestamp: u64,
     },
     ClientEvents {
+        stream_id: Option<Uuid>,
         events: Vec<ClientEventMessage>,
         latest_sequence: u64,
     },

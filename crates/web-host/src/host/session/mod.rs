@@ -111,6 +111,7 @@ impl ClientSession {
     /// Build a CredentialsUpdatedEvent as serialized FlatBuffer bytes.
     fn build_credentials_event(&self) -> Result<Vec<u8>, moor_runtime_api::RpcMessageError> {
         let event = moor_runtime_api::api::ClientEventMessage {
+            stream_id: None,
             sequence: 0,
             event: ClientEvent::CredentialsUpdated {
                 client_id: self.client_id,
@@ -324,13 +325,20 @@ impl ClientSession {
                 // read before the session knows the task exists.
                 Ok(event_msg) = self.narrative_sub.recv_client_event(), if submission.is_none() => {
                     match &event_msg.event {
+                        ClientEvent::StreamChanged { stream_id } => {
+                            self.fed_task = self.fed_task.filter(|task| task.belongs_to(*stream_id));
+                            continue;
+                        }
                         ClientEvent::RequestInput { request_id, .. } => {
                             expecting_input.push_back(*request_id);
                         }
                         ClientEvent::TaskOutcome { task_id, input_request_id, .. } => {
                             // An answer to a later read() of the same task has its own outcome
                             // coming.
-                            if self.fed_task == Some(FedTask::reported_by(*task_id, *input_request_id)) {
+                            let reported = FedTask::reported_by(
+                                *task_id, *input_request_id, event_msg.stream_id,
+                            );
+                            if self.fed_task == Some(reported) {
                                 self.fed_task = None;
                             }
                         }
@@ -448,10 +456,10 @@ impl ClientSession {
         };
 
         match reply {
-            ClientReply::TaskSubmitted { task_id } => {
-                self.fed_task = Some(FedTask::Command(task_id));
+            ClientReply::TaskSubmitted { task_id, stream_id } => {
+                self.fed_task = Some(FedTask::Command(task_id, stream_id));
             }
-            ClientReply::InputThanks => {
+            ClientReply::InputThanks { .. } => {
                 warn!("Received input thanks unprovoked, out of order")
             }
             _ => {
@@ -495,9 +503,9 @@ impl ClientSession {
         };
 
         match reply {
-            ClientReply::InputThanks => {
+            ClientReply::InputThanks { stream_id } => {
                 expecting_input.pop_front();
-                self.fed_task = Some(FedTask::Input(input_request_id));
+                self.fed_task = Some(FedTask::Input(input_request_id, stream_id));
             }
             _ => {
                 error!("Unexpected daemon to client reply");

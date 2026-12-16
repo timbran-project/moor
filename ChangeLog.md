@@ -14,6 +14,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased 2.0 series (`v2.0-release` branch)
 
+- Telnet players can keep using their connection after the daemon restarts. Previously, commands
+  could stop producing output until the player reconnected. Upgrade both the daemon and telnet host.
 - `age_encrypt()` and `age_decrypt()` now reject a key whose prefix is in the wrong case: an `age1`
   public key written in capital letters, or an `AGE-SECRET-KEY-1` private key written in lower case.
   Such a key counts as an invalid key. Keys from `age_generate_keypair()` are not affected.

@@ -59,9 +59,12 @@ impl RuntimeClient for Runtime {
             ClientRequest::Command { .. } => {
                 let mut next = self.next_task.lock().unwrap();
                 *next += 1;
-                ClientReply::TaskSubmitted { task_id: *next }
+                ClientReply::TaskSubmitted {
+                    stream_id: None,
+                    task_id: *next,
+                }
             }
-            ClientRequest::RequestedInput { .. } => ClientReply::InputThanks,
+            ClientRequest::RequestedInput { .. } => ClientReply::InputThanks { stream_id: None },
             _ => ClientReply::ClientAttributeSet,
         };
         let _ = self.requests.send(request);
@@ -190,6 +193,7 @@ impl Harness {
         self.sequence += 1;
         self.events
             .send(ClientEventMessage {
+                stream_id: None,
                 sequence: self.sequence,
                 event,
             })
@@ -457,5 +461,21 @@ async fn ephemeral_events_reach_the_websocket() {
     let expected = encode_client_event_bytes(&message).unwrap();
     harness.events.send(message).unwrap();
     assert_eq!(harness.next_sent().await, expected);
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn queue_change_releases_only_a_command_from_the_previous_queue() {
+    let mut harness = Harness::start();
+    harness.send(Message::Text("look".into()));
+    assert_eq!(command(&harness.next_request().await), Some("look"));
+    harness.send(Message::Text("east".into()));
+    harness.event(ClientEvent::StreamChanged { stream_id: None });
+    settle().await;
+    harness.no_request();
+    harness.event(ClientEvent::StreamChanged {
+        stream_id: Some(Uuid::new_v4()),
+    });
+    assert_eq!(command(&harness.next_request().await), Some("east"));
     harness.close().await;
 }

@@ -71,11 +71,18 @@ pub fn write_keys(workdir: &Path) {
 
 /// The daemon command: imports `Test.db` and listens on IPC sockets named after `uuid`.
 pub fn daemon_command(workdir: &Path, uuid: Uuid) -> Command {
-    let mut command = Command::new(daemon_host_bin());
+    let mut command = restart_daemon_command(workdir, uuid);
     command
         .arg("--import")
         .arg(test_db_path())
-        .args(["--import-format", "textdump"])
+        .args(["--import-format", "textdump"]);
+    command
+}
+
+/// Reopen the same database and IPC endpoints without importing the fixture again.
+pub fn restart_daemon_command(workdir: &Path, uuid: Uuid) -> Command {
+    let mut command = Command::new(daemon_host_bin());
+    command
         .env("XDG_CONFIG_HOME", workdir.join("config"))
         .arg("--private-key")
         .arg(workdir.join("moor-signing-key.pem"))
