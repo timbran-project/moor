@@ -429,3 +429,5 @@ fn rebase_reuses_admission_when_the_queue_has_no_free_permits() {
     db.wait_for_persistence().unwrap();
     drop(db.batch_writer.hold_all_admission());
 }
+
+mod hierarchy;
