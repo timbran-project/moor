@@ -25,6 +25,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `pcre_replace()` and `pcre_match()` use less temporary memory when a pattern matches many times.
+  Both still return the full result.
 - The published container images now carry line-number debugging information only, not the full set.
   Crash reports still show the file and line. The programs in an image are less than half the size
   they were.
