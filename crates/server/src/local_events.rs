@@ -193,6 +193,7 @@ mod tests {
         bus.publish_client_event(
             client_id,
             moor_runtime_api::api::ClientEventMessage {
+                stream_id: None,
                 sequence: 1,
                 event: ClientEvent::Disconnect,
             },

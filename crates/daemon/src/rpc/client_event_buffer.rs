@@ -192,6 +192,17 @@ impl ClientEventBuffer {
         }
     }
 
+    /// Identify the queue at submission time, even before a task emits its first event.
+    pub(crate) fn stream_id(&self, client_id: Uuid) -> Uuid {
+        self.state
+            .lock()
+            .unwrap()
+            .clients
+            .entry(client_id)
+            .or_default()
+            .stream_id
+    }
+
     pub(crate) fn push(
         &self,
         client_id: Uuid,
@@ -206,7 +217,12 @@ impl ClientEventBuffer {
         let client = state.clients.entry(client_id).or_default();
         let sequence = client.next_sequence;
         let browser_owned = client.browser_owned;
-        let message = ClientEventMessage { sequence, event };
+        let stream_id = Some(client.stream_id);
+        let message = ClientEventMessage {
+            stream_id,
+            sequence,
+            event,
+        };
         let encoded = encode_client_event_bytes(&message)
             .map_err(|e| ClientEventBufferError::Encoding(e.to_string()))?;
         let bytes = encoded.len();
@@ -235,6 +251,7 @@ impl ClientEventBuffer {
         state.total_bytes += bytes;
         if browser_owned {
             let notification = ClientEventMessage {
+                stream_id,
                 sequence,
                 event: ClientEvent::EventsAvailable,
             };
@@ -249,12 +266,19 @@ impl ClientEventBuffer {
     pub(crate) fn replay(
         &self,
         client_id: Uuid,
+        stream_id: Option<Uuid>,
         after_sequence: u64,
         limit: usize,
-    ) -> Result<(Vec<ClientEventMessage>, u64), ClientEventBufferError> {
+    ) -> Result<(Vec<ClientEventMessage>, u64, Uuid), ClientEventBufferError> {
         let mut state = self.state.lock().unwrap();
-        let Some(client) = state.clients.get_mut(&client_id) else {
-            return Ok((Vec::new(), 0));
+        let client = state.clients.entry(client_id).or_default();
+        let current = client.stream_id;
+        // Never acknowledge entries in a replacement queue, even if its sequence
+        // has already overtaken the old one. Legacy hosts omit the stream ID.
+        let after_sequence = if stream_id.is_some_and(|id| id != current) {
+            0
+        } else {
+            after_sequence
         };
         if client.browser_owned {
             return Err(ClientEventBufferError::BrowserOwned);
@@ -287,7 +311,7 @@ impl ClientEventBuffer {
             })
             .collect::<Result<Vec<_>, _>>();
         state.total_bytes -= removed;
-        Ok((events?, latest))
+        Ok((events?, latest, current))
     }
 
     pub(crate) fn stream(
@@ -416,7 +440,7 @@ mod tests {
         assert_eq!(first.payloads.len(), 3);
         assert_eq!(first.acknowledged_sequence, 0);
         assert!(matches!(
-            buffer.replay(client, 3, 128),
+            buffer.replay(client, None, 3, 128),
             Err(ClientEventBufferError::BrowserOwned)
         ));
         buffer
@@ -569,12 +593,12 @@ mod tests {
         assert_eq!(first.sequence, 1);
         assert_eq!(second.sequence, 2);
 
-        let (events, latest) = buffer.replay(client_id, 1, 8).unwrap();
+        let (events, latest, _) = buffer.replay(client_id, None, 1, 8).unwrap();
         assert_eq!(latest, 2);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].sequence, 2);
 
-        let (events, latest) = buffer.replay(client_id, 2, 8).unwrap();
+        let (events, latest, _) = buffer.replay(client_id, None, 2, 8).unwrap();
         assert_eq!(latest, 2);
         assert!(events.is_empty());
     }
@@ -598,12 +622,31 @@ mod tests {
         let client_id = Uuid::new_v4();
         buffer.push(client_id, ClientEvent::Disconnect).unwrap();
         buffer.push(client_id, ClientEvent::Disconnect).unwrap();
-        buffer.replay(client_id, 2, 8).unwrap();
+        buffer.replay(client_id, None, 2, 8).unwrap();
         let (third, _) = buffer.push(client_id, ClientEvent::Disconnect).unwrap();
 
-        let (events, latest) = buffer.replay(client_id, 0, 8).unwrap();
+        let (events, latest, _) = buffer.replay(client_id, None, 0, 8).unwrap();
         assert_eq!(latest, 3);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].sequence, third.sequence);
+    }
+
+    #[test]
+    fn stale_acknowledgement_cannot_discard_replacement_events() {
+        let buffer = ClientEventBuffer::new();
+        let client = Uuid::new_v4();
+        let old = buffer.stream_id(client);
+        buffer.remove_client(client);
+        for _ in 0..2 {
+            buffer.push(client, ClientEvent::Disconnect).unwrap();
+        }
+        for cursor in [12, 2] {
+            let (events, latest, current) = buffer.replay(client, Some(old), cursor, 8).unwrap();
+            assert_ne!(old, current);
+            assert_eq!(latest, 2);
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].stream_id, Some(current));
+            assert_eq!(events[0].sequence, 1);
+        }
     }
 }

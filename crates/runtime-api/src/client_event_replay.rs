@@ -21,7 +21,10 @@ use uuid::Uuid;
 
 use crate::{
     ClientToken, RpcError,
-    api::{ClientEventMessage, ClientEventSubscription, ClientReply, ClientRequest, RuntimeClient},
+    api::{
+        ClientEvent, ClientEventMessage, ClientEventSubscription, ClientReply, ClientRequest,
+        RuntimeClient,
+    },
 };
 
 const EVENT_REPLAY_LIMIT: usize = 512;
@@ -38,6 +41,7 @@ pub struct RecoveringClientEventSubscription {
     last_delivered: u64,
     delivered_since_ack: usize,
     initialized: bool,
+    stream_id: Option<Uuid>,
 }
 
 impl RecoveringClientEventSubscription {
@@ -56,6 +60,7 @@ impl RecoveringClientEventSubscription {
             last_delivered: 0,
             delivered_since_ack: 0,
             initialized: false,
+            stream_id: None,
         }
     }
 
@@ -66,12 +71,16 @@ impl RecoveringClientEventSubscription {
                 self.client_id,
                 ClientRequest::ReplayClientEvents {
                     client_token: self.client_token.clone(),
+                    // A legacy daemon ignores this field. An upgraded daemon must
+                    // never apply a legacy cursor to its own queue.
+                    stream_id: Some(self.stream_id.unwrap_or_else(Uuid::nil)),
                     after_sequence: self.last_delivered,
                     limit: EVENT_REPLAY_LIMIT,
                 },
             )
             .await?;
         let ClientReply::ClientEvents {
+            stream_id,
             events,
             latest_sequence,
         } = reply
@@ -81,30 +90,38 @@ impl RecoveringClientEventSubscription {
             ));
         };
 
-        if !self.initialized {
-            self.last_delivered = events
+        let changed = self.initialized && stream_id != self.stream_id;
+        let cursor = if !self.initialized || changed {
+            events
                 .first()
-                .map_or(latest_sequence, |event| event.sequence.saturating_sub(1));
-        }
-
-        let mut expected = self.last_delivered.saturating_add(1);
-        for event in events {
-            if event.sequence != expected {
+                .map_or(latest_sequence, |event| event.sequence.saturating_sub(1))
+        } else {
+            self.last_delivered
+        };
+        let mut expected = cursor.saturating_add(1);
+        for event in &events {
+            if event.stream_id != stream_id || event.sequence != expected {
                 return Err(RpcError::CouldNotReceive(format!(
-                    "Client event replay is not contiguous: expected {expected}, received {}",
-                    event.sequence
+                    "Invalid client event replay: expected {stream_id:?}/{expected}, received {:?}/{}",
+                    event.stream_id, event.sequence
                 )));
             }
             expected = expected.saturating_add(1);
-            self.pending.push_back(event);
         }
-        if self.pending.is_empty() && latest_sequence > self.last_delivered {
+        if events.is_empty() && latest_sequence > cursor {
             return Err(RpcError::CouldNotReceive(format!(
-                "Client event replay ended at {}, but daemon latest is {latest_sequence}",
-                self.last_delivered
+                "Client event replay ended at {cursor}, but daemon latest is {latest_sequence}"
             )));
         }
 
+        if changed {
+            self.pending.push_back(ClientEventMessage::unsequenced(
+                ClientEvent::StreamChanged { stream_id },
+            ));
+        }
+        self.pending.extend(events);
+        self.stream_id = stream_id;
+        self.last_delivered = cursor;
         self.delivered_since_ack = 0;
         self.initialized = true;
         Ok(())
@@ -129,7 +146,11 @@ impl ClientEventSubscription for RecoveringClientEventSubscription {
     async fn recv_client_event(&mut self) -> Result<ClientEventMessage, RpcError> {
         loop {
             if let Some(message) = self.pending.pop_front() {
-                return self.deliver(message);
+                return if message.is_sequenced() {
+                    self.deliver(message)
+                } else {
+                    Ok(message)
+                };
             }
 
             if !self.initialized || self.delivered_since_ack >= EVENT_ACK_BATCH {
@@ -154,6 +175,12 @@ impl ClientEventSubscription for RecoveringClientEventSubscription {
             // Ephemeral events are outside the queue: no gap to detect, nothing to replay.
             if !live.is_sequenced() {
                 return Ok(live);
+            }
+            // A delayed publication can belong to an older queue. Only replay
+            // can confirm which queue currently owns the connection.
+            if live.stream_id != self.stream_id {
+                self.synchronize().await?;
+                continue;
             }
             if live.sequence <= self.last_delivered {
                 continue;
@@ -246,6 +273,7 @@ mod tests {
 
     fn message(sequence: u64) -> ClientEventMessage {
         ClientEventMessage {
+            stream_id: None,
             sequence,
             event: ClientEvent::Disconnect,
         }
@@ -271,6 +299,7 @@ mod tests {
     async fn initial_replay_resumes_at_retained_sequence() {
         let runtime = Arc::new(TestRuntime {
             replies: Mutex::new(VecDeque::from([ClientReply::ClientEvents {
+                stream_id: None,
                 events: vec![message(3)],
                 latest_sequence: 3,
             }])),
@@ -288,10 +317,12 @@ mod tests {
         let runtime = Arc::new(TestRuntime {
             replies: Mutex::new(VecDeque::from([
                 ClientReply::ClientEvents {
+                    stream_id: None,
                     events: vec![],
                     latest_sequence: 0,
                 },
                 ClientReply::ClientEvents {
+                    stream_id: None,
                     events: vec![message(1), message(2)],
                     latest_sequence: 2,
                 },
@@ -309,6 +340,7 @@ mod tests {
     async fn unsequenced_events_pass_through_without_replay() {
         let runtime = Arc::new(TestRuntime {
             replies: Mutex::new(VecDeque::from([ClientReply::ClientEvents {
+                stream_id: None,
                 events: vec![],
                 latest_sequence: 4,
             }])),
@@ -326,5 +358,86 @@ mod tests {
         assert_eq!(subscription.recv_client_event().await.unwrap().sequence, 5);
         // Only the initial synchronization asked the daemon for events.
         assert_eq!(*runtime.acknowledged.lock().unwrap(), vec![0]);
+    }
+
+    fn queued(id: Uuid, sequence: u64) -> ClientEventMessage {
+        ClientEventMessage {
+            stream_id: Some(id),
+            ..message(sequence)
+        }
+    }
+
+    #[tokio::test]
+    async fn replacement_replays_from_one_and_ignores_late_old_publications() {
+        let old = Uuid::new_v4();
+        let new = Uuid::new_v4();
+        let runtime = Arc::new(TestRuntime {
+            replies: Mutex::new(VecDeque::from([
+                ClientReply::ClientEvents {
+                    stream_id: Some(old),
+                    events: vec![],
+                    latest_sequence: 12,
+                },
+                ClientReply::ClientEvents {
+                    stream_id: Some(new),
+                    events: vec![queued(new, 1), queued(new, 2)],
+                    latest_sequence: 2,
+                },
+                ClientReply::ClientEvents {
+                    stream_id: Some(new),
+                    events: vec![],
+                    latest_sequence: 2,
+                },
+            ])),
+            acknowledged: Mutex::new(Vec::new()),
+        });
+        let mut sub = subscription(
+            runtime.clone(),
+            vec![Ok(queued(new, 2)), Ok(queued(old, 3)), Ok(queued(new, 3))],
+        );
+        assert!(
+            matches!(sub.recv_client_event().await.unwrap().event, ClientEvent::StreamChanged {stream_id} if stream_id == Some(new))
+        );
+        for sequence in 1..=3 {
+            let event = sub.recv_client_event().await.unwrap();
+            assert_eq!(event.stream_id, Some(new));
+            assert_eq!(event.sequence, sequence);
+        }
+        assert_eq!(*runtime.acknowledged.lock().unwrap(), vec![0, 12, 2]);
+    }
+
+    #[tokio::test]
+    async fn empty_replacement_releases_only_waits_from_the_old_queue() {
+        use crate::api::FedTask;
+        let old = Some(Uuid::new_v4());
+        let new = Some(Uuid::new_v4());
+        let runtime = Arc::new(TestRuntime {
+            replies: Mutex::new(VecDeque::from([
+                ClientReply::ClientEvents {
+                    stream_id: old,
+                    events: vec![],
+                    latest_sequence: 0,
+                },
+                ClientReply::ClientEvents {
+                    stream_id: new,
+                    events: vec![],
+                    latest_sequence: 0,
+                },
+            ])),
+            acknowledged: Mutex::new(Vec::new()),
+        });
+        let mut sub = subscription(
+            runtime,
+            vec![Err(RpcError::Recoverable("reconnected".into()))],
+        );
+        let ClientEvent::StreamChanged { stream_id } = sub.recv_client_event().await.unwrap().event
+        else {
+            panic!("expected a queue change")
+        };
+        assert_eq!(stream_id, new);
+        assert!(!FedTask::Command(1, old).belongs_to(stream_id));
+        assert!(!FedTask::Input(Uuid::new_v4(), old).belongs_to(stream_id));
+        assert!(FedTask::Command(1, new).belongs_to(stream_id));
+        assert_ne!(FedTask::Command(1, new), FedTask::reported_by(1, None, old));
     }
 }

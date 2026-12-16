@@ -85,13 +85,13 @@ pub enum TaskClientError {
     UnexpectedReply(String),
     #[error("task {0} timed out after {1:?}")]
     Timeout(u64, Duration),
-    #[error("event dispatcher stopped (connection lost)")]
+    #[error("event stream interrupted (connection lost or daemon restarted)")]
     DispatcherGone,
     #[error("attach failed: {0}")]
     AttachFailed(String),
 }
 
-type WaiterMap = Mutex<HashMap<u64, oneshot::Sender<TaskOutcome>>>;
+type WaiterMap = Mutex<HashMap<(Option<Uuid>, u64), oneshot::Sender<TaskOutcome>>>;
 
 /// High-level async client for calling verbs on a moor daemon.
 ///
@@ -286,7 +286,7 @@ impl TaskClient {
             .await
             .map_err(TaskClientError::Rpc)?;
 
-        let ClientReply::TaskSubmitted { task_id } = reply else {
+        let ClientReply::TaskSubmitted { task_id, stream_id } = reply else {
             return Err(TaskClientError::UnexpectedReply(format!("{reply:?}")));
         };
 
@@ -296,18 +296,21 @@ impl TaskClient {
         // task could complete — the daemon returns TaskSubmitted before starting
         // execution, and the PubSub event requires a network round-trip.
         let (tx, rx) = oneshot::channel();
-        self.waiters.lock().unwrap().insert(task_id, tx);
+        self.waiters
+            .lock()
+            .unwrap()
+            .insert((stream_id, task_id), tx);
 
         // Await result with timeout
         match tokio::time::timeout(timeout_duration, rx).await {
             Ok(Ok(result)) => Ok(result),
             Ok(Err(_)) => {
-                // Sender was dropped — dispatcher died
+                // The dispatcher stopped or the daemon replaced the event queue.
                 Err(TaskClientError::DispatcherGone)
             }
             Err(_) => {
                 // Timeout — clean up the waiter to prevent leak
-                self.waiters.lock().unwrap().remove(&task_id);
+                self.waiters.lock().unwrap().remove(&(stream_id, task_id));
                 Err(TaskClientError::Timeout(task_id, timeout_duration))
             }
         }
@@ -386,11 +389,20 @@ async fn dispatcher_loop(
 
         match event_msg.event {
             ClientEvent::EventsAvailable => break,
+            ClientEvent::StreamChanged { stream_id } => {
+                waiters
+                    .lock()
+                    .unwrap()
+                    .retain(|(id, _), _| *id == stream_id);
+            }
             // ----- Task-correlated events → resolve waiters -----
             ClientEvent::TaskOutcome {
                 task_id, outcome, ..
             } => {
-                let sender = waiters.lock().unwrap().remove(&task_id);
+                let sender = waiters
+                    .lock()
+                    .unwrap()
+                    .remove(&(event_msg.stream_id, task_id));
                 if let Some(sender) = sender {
                     let _ = sender.send(outcome);
                 }
@@ -482,9 +494,13 @@ mod tests {
         tx: &tokio::sync::mpsc::Sender<crate::api::ClientEventMessage>,
         event: ClientEvent,
     ) {
-        tx.send(crate::api::ClientEventMessage { sequence: 1, event })
-            .await
-            .expect("send test event");
+        tx.send(crate::api::ClientEventMessage {
+            stream_id: None,
+            sequence: 1,
+            event,
+        })
+        .await
+        .expect("send test event");
     }
 
     // -----------------------------------------------------------------------
@@ -499,7 +515,7 @@ mod tests {
         let waiters = Arc::new(WaiterMap::new(HashMap::new()));
         let (session_tx, _) = broadcast::channel(16);
         let (tx, rx) = oneshot::channel();
-        waiters.lock().unwrap().insert(task_id, tx);
+        waiters.lock().unwrap().insert((None, task_id), tx);
 
         let handle = tokio::spawn(dispatcher_loop(sub, waiters.clone(), session_tx));
         send_test_event(
@@ -530,7 +546,7 @@ mod tests {
         let waiters = Arc::new(WaiterMap::new(HashMap::new()));
         let (session_tx, _) = broadcast::channel(16);
         let (tx, rx) = oneshot::channel();
-        waiters.lock().unwrap().insert(task_id, tx);
+        waiters.lock().unwrap().insert((None, task_id), tx);
 
         let handle = tokio::spawn(dispatcher_loop(sub, waiters.clone(), session_tx));
 
@@ -564,7 +580,10 @@ mod tests {
         let waiters = Arc::new(WaiterMap::new(HashMap::new()));
         let (session_tx, _) = broadcast::channel(16);
         let (tx, rx) = oneshot::channel();
-        waiters.lock().unwrap().insert(task_id_registered, tx);
+        waiters
+            .lock()
+            .unwrap()
+            .insert((None, task_id_registered), tx);
 
         let handle = tokio::spawn(dispatcher_loop(sub, waiters.clone(), session_tx));
 

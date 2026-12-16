@@ -81935,6 +81935,9 @@ mod root {
             pub after_sequence: u64,
             /// The field `limit` in the table `ReplayClientEvents`
             pub limit: u32,
+            /// The field `stream_id` in the table `ReplayClientEvents`
+            pub stream_id:
+                ::core::option::Option<::planus::alloc::boxed::Box<super::moor_common::Uuid>>,
         }
 
         #[allow(clippy::derivable_impls)]
@@ -81944,6 +81947,7 @@ mod root {
                     client_token: ::core::default::Default::default(),
                     after_sequence: 0,
                     limit: 0,
+                    stream_id: ::core::default::Default::default(),
                 }
             }
         }
@@ -81961,12 +81965,16 @@ mod root {
                 field_client_token: impl ::planus::WriteAs<::planus::Offset<self::ClientToken>>,
                 field_after_sequence: impl ::planus::WriteAsDefault<u64, u64>,
                 field_limit: impl ::planus::WriteAsDefault<u32, u32>,
+                field_stream_id: impl ::planus::WriteAsOptional<
+                    ::planus::Offset<super::moor_common::Uuid>,
+                >,
             ) -> ::planus::Offset<Self> {
                 let prepared_client_token = field_client_token.prepare(builder);
                 let prepared_after_sequence = field_after_sequence.prepare(builder, &0);
                 let prepared_limit = field_limit.prepare(builder, &0);
+                let prepared_stream_id = field_stream_id.prepare(builder);
 
-                let mut table_writer: ::planus::table_writer::TableWriter<10> =
+                let mut table_writer: ::planus::table_writer::TableWriter<12> =
                     ::core::default::Default::default();
                 if prepared_after_sequence.is_some() {
                     table_writer.write_entry::<u64>(1);
@@ -81974,6 +81982,9 @@ mod root {
                 table_writer.write_entry::<::planus::Offset<self::ClientToken>>(0);
                 if prepared_limit.is_some() {
                     table_writer.write_entry::<u32>(2);
+                }
+                if prepared_stream_id.is_some() {
+                    table_writer.write_entry::<::planus::Offset<super::moor_common::Uuid>>(3);
                 }
 
                 unsafe {
@@ -81986,6 +81997,10 @@ mod root {
                         object_writer.write::<_, _, 4>(&prepared_client_token);
                         if let ::core::option::Option::Some(prepared_limit) = prepared_limit {
                             object_writer.write::<_, _, 4>(&prepared_limit);
+                        }
+                        if let ::core::option::Option::Some(prepared_stream_id) = prepared_stream_id
+                        {
+                            object_writer.write::<_, _, 4>(&prepared_stream_id);
                         }
                     });
                 }
@@ -82028,6 +82043,7 @@ mod root {
                     &self.client_token,
                     self.after_sequence,
                     self.limit,
+                    &self.stream_id,
                 )
             }
         }
@@ -82096,6 +82112,26 @@ mod root {
         }
 
         impl<T0, T1, T2> ReplayClientEventsBuilder<(T0, T1, T2)> {
+            /// Setter for the [`stream_id` field](ReplayClientEvents#structfield.stream_id).
+            #[inline]
+            #[allow(clippy::type_complexity)]
+            pub fn stream_id<T3>(self, value: T3) -> ReplayClientEventsBuilder<(T0, T1, T2, T3)>
+            where
+                T3: ::planus::WriteAsOptional<::planus::Offset<super::moor_common::Uuid>>,
+            {
+                let (v0, v1, v2) = self.0;
+                ReplayClientEventsBuilder((v0, v1, v2, value))
+            }
+
+            /// Sets the [`stream_id` field](ReplayClientEvents#structfield.stream_id) to null.
+            #[inline]
+            #[allow(clippy::type_complexity)]
+            pub fn stream_id_as_null(self) -> ReplayClientEventsBuilder<(T0, T1, T2, ())> {
+                self.stream_id(())
+            }
+        }
+
+        impl<T0, T1, T2, T3> ReplayClientEventsBuilder<(T0, T1, T2, T3)> {
             /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [ReplayClientEvents].
             #[inline]
             pub fn finish(
@@ -82113,8 +82149,9 @@ mod root {
             T0: ::planus::WriteAs<::planus::Offset<self::ClientToken>>,
             T1: ::planus::WriteAsDefault<u64, u64>,
             T2: ::planus::WriteAsDefault<u32, u32>,
+            T3: ::planus::WriteAsOptional<::planus::Offset<super::moor_common::Uuid>>,
         > ::planus::WriteAs<::planus::Offset<ReplayClientEvents>>
-            for ReplayClientEventsBuilder<(T0, T1, T2)>
+            for ReplayClientEventsBuilder<(T0, T1, T2, T3)>
         {
             type Prepared = ::planus::Offset<ReplayClientEvents>;
 
@@ -82131,8 +82168,9 @@ mod root {
             T0: ::planus::WriteAs<::planus::Offset<self::ClientToken>>,
             T1: ::planus::WriteAsDefault<u64, u64>,
             T2: ::planus::WriteAsDefault<u32, u32>,
+            T3: ::planus::WriteAsOptional<::planus::Offset<super::moor_common::Uuid>>,
         > ::planus::WriteAsOptional<::planus::Offset<ReplayClientEvents>>
-            for ReplayClientEventsBuilder<(T0, T1, T2)>
+            for ReplayClientEventsBuilder<(T0, T1, T2, T3)>
         {
             type Prepared = ::planus::Offset<ReplayClientEvents>;
 
@@ -82149,15 +82187,17 @@ mod root {
             T0: ::planus::WriteAs<::planus::Offset<self::ClientToken>>,
             T1: ::planus::WriteAsDefault<u64, u64>,
             T2: ::planus::WriteAsDefault<u32, u32>,
-        > ::planus::WriteAsOffset<ReplayClientEvents> for ReplayClientEventsBuilder<(T0, T1, T2)>
+            T3: ::planus::WriteAsOptional<::planus::Offset<super::moor_common::Uuid>>,
+        > ::planus::WriteAsOffset<ReplayClientEvents>
+            for ReplayClientEventsBuilder<(T0, T1, T2, T3)>
         {
             #[inline]
             fn prepare(
                 &self,
                 builder: &mut ::planus::Builder,
             ) -> ::planus::Offset<ReplayClientEvents> {
-                let (v0, v1, v2) = &self.0;
-                ReplayClientEvents::create(builder, v0, v1, v2)
+                let (v0, v1, v2, v3) = &self.0;
+                ReplayClientEvents::create(builder, v0, v1, v2, v3)
             }
         }
 
@@ -82192,6 +82232,15 @@ mod root {
                         .unwrap_or(0),
                 )
             }
+
+            /// Getter for the [`stream_id` field](ReplayClientEvents#structfield.stream_id).
+            #[inline]
+            pub fn stream_id(
+                &self,
+            ) -> ::planus::Result<::core::option::Option<super::moor_common::UuidRef<'a>>>
+            {
+                self.0.access(3, "ReplayClientEvents", "stream_id")
+            }
         }
 
         impl<'a> ::core::fmt::Debug for ReplayClientEventsRef<'a> {
@@ -82200,6 +82249,10 @@ mod root {
                 f.field("client_token", &self.client_token());
                 f.field("after_sequence", &self.after_sequence());
                 f.field("limit", &self.limit());
+                if let ::core::option::Option::Some(field_stream_id) = self.stream_id().transpose()
+                {
+                    f.field("stream_id", &field_stream_id);
+                }
                 f.finish()
             }
         }
@@ -82215,6 +82268,13 @@ mod root {
                     ),
                     after_sequence: ::core::convert::TryInto::try_into(value.after_sequence()?)?,
                     limit: ::core::convert::TryInto::try_into(value.limit()?)?,
+                    stream_id: if let ::core::option::Option::Some(stream_id) = value.stream_id()? {
+                        ::core::option::Option::Some(::planus::alloc::boxed::Box::new(
+                            ::core::convert::TryInto::try_into(stream_id)?,
+                        ))
+                    } else {
+                        ::core::option::Option::None
+                    },
                 })
             }
         }
@@ -82295,7 +82355,7 @@ mod root {
         /// The table `RequestHistory` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `RequestHistory` in the file `moor_rpc.fbs:1012`
+        /// * Table `RequestHistory` in the file `moor_rpc.fbs:1013`
         #[derive(
             Clone,
             Debug,
@@ -82578,7 +82638,7 @@ mod root {
         /// The table `RequestCurrentPresentations` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `RequestCurrentPresentations` in the file `moor_rpc.fbs:1017`
+        /// * Table `RequestCurrentPresentations` in the file `moor_rpc.fbs:1018`
         #[derive(
             Clone,
             Debug,
@@ -82866,7 +82926,7 @@ mod root {
         /// The table `DismissPresentation` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `DismissPresentation` in the file `moor_rpc.fbs:1021`
+        /// * Table `DismissPresentation` in the file `moor_rpc.fbs:1022`
         #[derive(
             Clone,
             Debug,
@@ -83176,7 +83236,7 @@ mod root {
         /// The table `SetClientAttribute` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `SetClientAttribute` in the file `moor_rpc.fbs:1026`
+        /// * Table `SetClientAttribute` in the file `moor_rpc.fbs:1027`
         #[derive(Clone, Debug, PartialEq, PartialOrd, ::serde::Serialize, ::serde::Deserialize)]
         pub struct SetClientAttribute {
             /// The field `client_token` in the table `SetClientAttribute`
@@ -83592,7 +83652,7 @@ mod root {
         /// The table `Detach` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `Detach` in the file `moor_rpc.fbs:1033`
+        /// * Table `Detach` in the file `moor_rpc.fbs:1034`
         #[derive(
             Clone,
             Debug,
@@ -83892,7 +83952,7 @@ mod root {
         /// The table `GetEventLogPublicKey` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `GetEventLogPublicKey` in the file `moor_rpc.fbs:1038`
+        /// * Table `GetEventLogPublicKey` in the file `moor_rpc.fbs:1039`
         #[derive(
             Clone,
             Debug,
@@ -84167,7 +84227,7 @@ mod root {
         /// The table `ValidateAuth` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `ValidateAuth` in the file `moor_rpc.fbs:1044`
+        /// * Table `ValidateAuth` in the file `moor_rpc.fbs:1045`
         #[derive(
             Clone,
             Debug,
@@ -84423,7 +84483,7 @@ mod root {
         /// The table `SetEventLogPublicKey` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `SetEventLogPublicKey` in the file `moor_rpc.fbs:1048`
+        /// * Table `SetEventLogPublicKey` in the file `moor_rpc.fbs:1049`
         #[derive(
             Clone,
             Debug,
@@ -84733,7 +84793,7 @@ mod root {
         /// The table `DeleteEventLogHistory` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `DeleteEventLogHistory` in the file `moor_rpc.fbs:1053`
+        /// * Table `DeleteEventLogHistory` in the file `moor_rpc.fbs:1054`
         #[derive(
             Clone,
             Debug,
@@ -85010,7 +85070,7 @@ mod root {
         /// The table `ListObjects` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `ListObjects` in the file `moor_rpc.fbs:1057`
+        /// * Table `ListObjects` in the file `moor_rpc.fbs:1058`
         #[derive(
             Clone,
             Debug,
@@ -85265,7 +85325,7 @@ mod root {
         /// The table `UpdateProperty` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `UpdateProperty` in the file `moor_rpc.fbs:1061`
+        /// * Table `UpdateProperty` in the file `moor_rpc.fbs:1062`
         #[derive(Clone, Debug, PartialEq, PartialOrd, ::serde::Serialize, ::serde::Deserialize)]
         pub struct UpdateProperty {
             /// The field `auth_token` in the table `UpdateProperty`
@@ -85608,7 +85668,7 @@ mod root {
         /// The table `InvokeSystemHandler` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `InvokeSystemHandler` in the file `moor_rpc.fbs:1068`
+        /// * Table `InvokeSystemHandler` in the file `moor_rpc.fbs:1069`
         #[derive(Clone, Debug, PartialEq, PartialOrd, ::serde::Serialize, ::serde::Deserialize)]
         pub struct InvokeSystemHandler {
             /// The field `host_id` in the table `InvokeSystemHandler`
@@ -86133,7 +86193,7 @@ mod root {
         /// The table `InvokeWelcomeMessage` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `InvokeWelcomeMessage` in the file `moor_rpc.fbs:1081`
+        /// * Table `InvokeWelcomeMessage` in the file `moor_rpc.fbs:1082`
         #[derive(
             Clone,
             Debug,
@@ -86363,7 +86423,7 @@ mod root {
         /// The table `HostClientToDaemonMessage` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `HostClientToDaemonMessage` in the file `moor_rpc.fbs:1084`
+        /// * Table `HostClientToDaemonMessage` in the file `moor_rpc.fbs:1085`
         #[derive(Clone, Debug, PartialEq, PartialOrd, ::serde::Serialize, ::serde::Deserialize)]
         pub struct HostClientToDaemonMessage {
             /// The field `message` in the table `HostClientToDaemonMessage`
@@ -86629,7 +86689,7 @@ mod root {
         /// The union `DaemonToClientReplyUnion` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Union `DaemonToClientReplyUnion` in the file `moor_rpc.fbs:1092`
+        /// * Union `DaemonToClientReplyUnion` in the file `moor_rpc.fbs:1093`
         #[derive(Clone, Debug, PartialEq, PartialOrd, ::serde::Serialize, ::serde::Deserialize)]
         pub enum DaemonToClientReplyUnion {
             /// The variant of type `NewConnection` in the union `DaemonToClientReplyUnion`
@@ -88353,7 +88413,7 @@ mod root {
         /// The table `NewConnection` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `NewConnection` in the file `moor_rpc.fbs:1121`
+        /// * Table `NewConnection` in the file `moor_rpc.fbs:1122`
         #[derive(
             Clone,
             Debug,
@@ -88635,7 +88695,7 @@ mod root {
         /// The table `LoginResult` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `LoginResult` in the file `moor_rpc.fbs:1126`
+        /// * Table `LoginResult` in the file `moor_rpc.fbs:1127`
         #[derive(
             Clone,
             Debug,
@@ -89173,7 +89233,7 @@ mod root {
         /// The table `AttachResult` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `AttachResult` in the file `moor_rpc.fbs:1136`
+        /// * Table `AttachResult` in the file `moor_rpc.fbs:1137`
         #[derive(
             Clone,
             Debug,
@@ -89615,7 +89675,7 @@ mod root {
         /// The table `SysPropValue` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `SysPropValue` in the file `moor_rpc.fbs:1143`
+        /// * Table `SysPropValue` in the file `moor_rpc.fbs:1144`
         #[derive(Clone, Debug, PartialEq, PartialOrd, ::serde::Serialize, ::serde::Deserialize)]
         pub struct SysPropValue {
             /// The field `value` in the table `SysPropValue`
@@ -89880,7 +89940,7 @@ mod root {
         /// The table `TaskSubmitted` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `TaskSubmitted` in the file `moor_rpc.fbs:1147`
+        /// * Table `TaskSubmitted` in the file `moor_rpc.fbs:1148`
         #[derive(
             Clone,
             Debug,
@@ -89895,12 +89955,18 @@ mod root {
         pub struct TaskSubmitted {
             /// The field `task_id` in the table `TaskSubmitted`
             pub task_id: u64,
+            /// The field `stream_id` in the table `TaskSubmitted`
+            pub stream_id:
+                ::core::option::Option<::planus::alloc::boxed::Box<super::moor_common::Uuid>>,
         }
 
         #[allow(clippy::derivable_impls)]
         impl ::core::default::Default for TaskSubmitted {
             fn default() -> Self {
-                Self { task_id: 0 }
+                Self {
+                    task_id: 0,
+                    stream_id: ::core::default::Default::default(),
+                }
             }
         }
 
@@ -89915,19 +89981,30 @@ mod root {
             pub fn create(
                 builder: &mut ::planus::Builder,
                 field_task_id: impl ::planus::WriteAsDefault<u64, u64>,
+                field_stream_id: impl ::planus::WriteAsOptional<
+                    ::planus::Offset<super::moor_common::Uuid>,
+                >,
             ) -> ::planus::Offset<Self> {
                 let prepared_task_id = field_task_id.prepare(builder, &0);
+                let prepared_stream_id = field_stream_id.prepare(builder);
 
-                let mut table_writer: ::planus::table_writer::TableWriter<6> =
+                let mut table_writer: ::planus::table_writer::TableWriter<8> =
                     ::core::default::Default::default();
                 if prepared_task_id.is_some() {
                     table_writer.write_entry::<u64>(0);
+                }
+                if prepared_stream_id.is_some() {
+                    table_writer.write_entry::<::planus::Offset<super::moor_common::Uuid>>(1);
                 }
 
                 unsafe {
                     table_writer.finish(builder, |object_writer| {
                         if let ::core::option::Option::Some(prepared_task_id) = prepared_task_id {
                             object_writer.write::<_, _, 8>(&prepared_task_id);
+                        }
+                        if let ::core::option::Option::Some(prepared_stream_id) = prepared_stream_id
+                        {
+                            object_writer.write::<_, _, 4>(&prepared_stream_id);
                         }
                     });
                 }
@@ -89959,7 +90036,7 @@ mod root {
         impl ::planus::WriteAsOffset<TaskSubmitted> for TaskSubmitted {
             #[inline]
             fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<TaskSubmitted> {
-                TaskSubmitted::create(builder, self.task_id)
+                TaskSubmitted::create(builder, self.task_id, &self.stream_id)
             }
         }
 
@@ -89990,6 +90067,26 @@ mod root {
         }
 
         impl<T0> TaskSubmittedBuilder<(T0,)> {
+            /// Setter for the [`stream_id` field](TaskSubmitted#structfield.stream_id).
+            #[inline]
+            #[allow(clippy::type_complexity)]
+            pub fn stream_id<T1>(self, value: T1) -> TaskSubmittedBuilder<(T0, T1)>
+            where
+                T1: ::planus::WriteAsOptional<::planus::Offset<super::moor_common::Uuid>>,
+            {
+                let (v0,) = self.0;
+                TaskSubmittedBuilder((v0, value))
+            }
+
+            /// Sets the [`stream_id` field](TaskSubmitted#structfield.stream_id) to null.
+            #[inline]
+            #[allow(clippy::type_complexity)]
+            pub fn stream_id_as_null(self) -> TaskSubmittedBuilder<(T0, ())> {
+                self.stream_id(())
+            }
+        }
+
+        impl<T0, T1> TaskSubmittedBuilder<(T0, T1)> {
             /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [TaskSubmitted].
             #[inline]
             pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<TaskSubmitted>
@@ -90000,8 +90097,10 @@ mod root {
             }
         }
 
-        impl<T0: ::planus::WriteAsDefault<u64, u64>>
-            ::planus::WriteAs<::planus::Offset<TaskSubmitted>> for TaskSubmittedBuilder<(T0,)>
+        impl<
+            T0: ::planus::WriteAsDefault<u64, u64>,
+            T1: ::planus::WriteAsOptional<::planus::Offset<super::moor_common::Uuid>>,
+        > ::planus::WriteAs<::planus::Offset<TaskSubmitted>> for TaskSubmittedBuilder<(T0, T1)>
         {
             type Prepared = ::planus::Offset<TaskSubmitted>;
 
@@ -90011,9 +90110,11 @@ mod root {
             }
         }
 
-        impl<T0: ::planus::WriteAsDefault<u64, u64>>
-            ::planus::WriteAsOptional<::planus::Offset<TaskSubmitted>>
-            for TaskSubmittedBuilder<(T0,)>
+        impl<
+            T0: ::planus::WriteAsDefault<u64, u64>,
+            T1: ::planus::WriteAsOptional<::planus::Offset<super::moor_common::Uuid>>,
+        > ::planus::WriteAsOptional<::planus::Offset<TaskSubmitted>>
+            for TaskSubmittedBuilder<(T0, T1)>
         {
             type Prepared = ::planus::Offset<TaskSubmitted>;
 
@@ -90026,13 +90127,15 @@ mod root {
             }
         }
 
-        impl<T0: ::planus::WriteAsDefault<u64, u64>> ::planus::WriteAsOffset<TaskSubmitted>
-            for TaskSubmittedBuilder<(T0,)>
+        impl<
+            T0: ::planus::WriteAsDefault<u64, u64>,
+            T1: ::planus::WriteAsOptional<::planus::Offset<super::moor_common::Uuid>>,
+        > ::planus::WriteAsOffset<TaskSubmitted> for TaskSubmittedBuilder<(T0, T1)>
         {
             #[inline]
             fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<TaskSubmitted> {
-                let (v0,) = &self.0;
-                TaskSubmitted::create(builder, v0)
+                let (v0, v1) = &self.0;
+                TaskSubmitted::create(builder, v0, v1)
             }
         }
 
@@ -90048,12 +90151,25 @@ mod root {
                     self.0.access(0, "TaskSubmitted", "task_id")?.unwrap_or(0),
                 )
             }
+
+            /// Getter for the [`stream_id` field](TaskSubmitted#structfield.stream_id).
+            #[inline]
+            pub fn stream_id(
+                &self,
+            ) -> ::planus::Result<::core::option::Option<super::moor_common::UuidRef<'a>>>
+            {
+                self.0.access(1, "TaskSubmitted", "stream_id")
+            }
         }
 
         impl<'a> ::core::fmt::Debug for TaskSubmittedRef<'a> {
             fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
                 let mut f = f.debug_struct("TaskSubmittedRef");
                 f.field("task_id", &self.task_id());
+                if let ::core::option::Option::Some(field_stream_id) = self.stream_id().transpose()
+                {
+                    f.field("stream_id", &field_stream_id);
+                }
                 f.finish()
             }
         }
@@ -90065,6 +90181,13 @@ mod root {
             fn try_from(value: TaskSubmittedRef<'a>) -> ::planus::Result<Self> {
                 ::core::result::Result::Ok(Self {
                     task_id: ::core::convert::TryInto::try_into(value.task_id()?)?,
+                    stream_id: if let ::core::option::Option::Some(stream_id) = value.stream_id()? {
+                        ::core::option::Option::Some(::planus::alloc::boxed::Box::new(
+                            ::core::convert::TryInto::try_into(stream_id)?,
+                        ))
+                    } else {
+                        ::core::option::Option::None
+                    },
                 })
             }
         }
@@ -90145,7 +90268,7 @@ mod root {
         /// The table `InputThanks` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `InputThanks` in the file `moor_rpc.fbs:1151`
+        /// * Table `InputThanks` in the file `moor_rpc.fbs:1153`
         #[derive(
             Clone,
             Debug,
@@ -90157,12 +90280,18 @@ mod root {
             ::serde::Serialize,
             ::serde::Deserialize,
         )]
-        pub struct InputThanks {}
+        pub struct InputThanks {
+            /// The field `stream_id` in the table `InputThanks`
+            pub stream_id:
+                ::core::option::Option<::planus::alloc::boxed::Box<super::moor_common::Uuid>>,
+        }
 
         #[allow(clippy::derivable_impls)]
         impl ::core::default::Default for InputThanks {
             fn default() -> Self {
-                Self {}
+                Self {
+                    stream_id: ::core::default::Default::default(),
+                }
             }
         }
 
@@ -90174,11 +90303,27 @@ mod root {
             }
 
             #[allow(clippy::too_many_arguments)]
-            pub fn create(builder: &mut ::planus::Builder) -> ::planus::Offset<Self> {
-                let table_writer: ::planus::table_writer::TableWriter<4> =
+            pub fn create(
+                builder: &mut ::planus::Builder,
+                field_stream_id: impl ::planus::WriteAsOptional<
+                    ::planus::Offset<super::moor_common::Uuid>,
+                >,
+            ) -> ::planus::Offset<Self> {
+                let prepared_stream_id = field_stream_id.prepare(builder);
+
+                let mut table_writer: ::planus::table_writer::TableWriter<6> =
                     ::core::default::Default::default();
+                if prepared_stream_id.is_some() {
+                    table_writer.write_entry::<::planus::Offset<super::moor_common::Uuid>>(0);
+                }
+
                 unsafe {
-                    table_writer.finish(builder, |_table_writer| {});
+                    table_writer.finish(builder, |object_writer| {
+                        if let ::core::option::Option::Some(prepared_stream_id) = prepared_stream_id
+                        {
+                            object_writer.write::<_, _, 4>(&prepared_stream_id);
+                        }
+                    });
                 }
                 builder.current_offset()
             }
@@ -90208,7 +90353,7 @@ mod root {
         impl ::planus::WriteAsOffset<InputThanks> for InputThanks {
             #[inline]
             fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<InputThanks> {
-                InputThanks::create(builder)
+                InputThanks::create(builder, &self.stream_id)
             }
         }
 
@@ -90220,6 +90365,25 @@ mod root {
         pub struct InputThanksBuilder<State>(State);
 
         impl InputThanksBuilder<()> {
+            /// Setter for the [`stream_id` field](InputThanks#structfield.stream_id).
+            #[inline]
+            #[allow(clippy::type_complexity)]
+            pub fn stream_id<T0>(self, value: T0) -> InputThanksBuilder<(T0,)>
+            where
+                T0: ::planus::WriteAsOptional<::planus::Offset<super::moor_common::Uuid>>,
+            {
+                InputThanksBuilder((value,))
+            }
+
+            /// Sets the [`stream_id` field](InputThanks#structfield.stream_id) to null.
+            #[inline]
+            #[allow(clippy::type_complexity)]
+            pub fn stream_id_as_null(self) -> InputThanksBuilder<((),)> {
+                self.stream_id(())
+            }
+        }
+
+        impl<T0> InputThanksBuilder<(T0,)> {
             /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [InputThanks].
             #[inline]
             pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<InputThanks>
@@ -90230,7 +90394,9 @@ mod root {
             }
         }
 
-        impl ::planus::WriteAs<::planus::Offset<InputThanks>> for InputThanksBuilder<()> {
+        impl<T0: ::planus::WriteAsOptional<::planus::Offset<super::moor_common::Uuid>>>
+            ::planus::WriteAs<::planus::Offset<InputThanks>> for InputThanksBuilder<(T0,)>
+        {
             type Prepared = ::planus::Offset<InputThanks>;
 
             #[inline]
@@ -90239,7 +90405,9 @@ mod root {
             }
         }
 
-        impl ::planus::WriteAsOptional<::planus::Offset<InputThanks>> for InputThanksBuilder<()> {
+        impl<T0: ::planus::WriteAsOptional<::planus::Offset<super::moor_common::Uuid>>>
+            ::planus::WriteAsOptional<::planus::Offset<InputThanks>> for InputThanksBuilder<(T0,)>
+        {
             type Prepared = ::planus::Offset<InputThanks>;
 
             #[inline]
@@ -90251,10 +90419,13 @@ mod root {
             }
         }
 
-        impl ::planus::WriteAsOffset<InputThanks> for InputThanksBuilder<()> {
+        impl<T0: ::planus::WriteAsOptional<::planus::Offset<super::moor_common::Uuid>>>
+            ::planus::WriteAsOffset<InputThanks> for InputThanksBuilder<(T0,)>
+        {
             #[inline]
             fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<InputThanks> {
-                InputThanks::create(builder)
+                let (v0,) = &self.0;
+                InputThanks::create(builder, v0)
             }
         }
 
@@ -90262,12 +90433,24 @@ mod root {
         #[derive(Copy, Clone)]
         pub struct InputThanksRef<'a>(#[allow(dead_code)] ::planus::table_reader::Table<'a>);
 
-        impl<'a> InputThanksRef<'a> {}
+        impl<'a> InputThanksRef<'a> {
+            /// Getter for the [`stream_id` field](InputThanks#structfield.stream_id).
+            #[inline]
+            pub fn stream_id(
+                &self,
+            ) -> ::planus::Result<::core::option::Option<super::moor_common::UuidRef<'a>>>
+            {
+                self.0.access(0, "InputThanks", "stream_id")
+            }
+        }
 
         impl<'a> ::core::fmt::Debug for InputThanksRef<'a> {
             fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
                 let mut f = f.debug_struct("InputThanksRef");
-
+                if let ::core::option::Option::Some(field_stream_id) = self.stream_id().transpose()
+                {
+                    f.field("stream_id", &field_stream_id);
+                }
                 f.finish()
             }
         }
@@ -90275,8 +90458,17 @@ mod root {
         impl<'a> ::core::convert::TryFrom<InputThanksRef<'a>> for InputThanks {
             type Error = ::planus::Error;
 
-            fn try_from(_value: InputThanksRef<'a>) -> ::planus::Result<Self> {
-                ::core::result::Result::Ok(Self {})
+            #[allow(unreachable_code)]
+            fn try_from(value: InputThanksRef<'a>) -> ::planus::Result<Self> {
+                ::core::result::Result::Ok(Self {
+                    stream_id: if let ::core::option::Option::Some(stream_id) = value.stream_id()? {
+                        ::core::option::Option::Some(::planus::alloc::boxed::Box::new(
+                            ::core::convert::TryInto::try_into(stream_id)?,
+                        ))
+                    } else {
+                        ::core::option::Option::None
+                    },
+                })
             }
         }
 
@@ -90356,7 +90548,7 @@ mod root {
         /// The table `ThanksPong` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `ThanksPong` in the file `moor_rpc.fbs:1154`
+        /// * Table `ThanksPong` in the file `moor_rpc.fbs:1157`
         #[derive(
             Clone,
             Debug,
@@ -90621,13 +90813,16 @@ mod root {
         /// The table `ClientEvents` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `ClientEvents` in the file `moor_rpc.fbs:1158`
+        /// * Table `ClientEvents` in the file `moor_rpc.fbs:1161`
         #[derive(Clone, Debug, PartialEq, PartialOrd, ::serde::Serialize, ::serde::Deserialize)]
         pub struct ClientEvents {
             /// The field `events` in the table `ClientEvents`
             pub events: ::planus::alloc::vec::Vec<self::ClientEvent>,
             /// The field `latest_sequence` in the table `ClientEvents`
             pub latest_sequence: u64,
+            /// The field `stream_id` in the table `ClientEvents`
+            pub stream_id:
+                ::core::option::Option<::planus::alloc::boxed::Box<super::moor_common::Uuid>>,
         }
 
         #[allow(clippy::derivable_impls)]
@@ -90636,6 +90831,7 @@ mod root {
                 Self {
                     events: ::core::default::Default::default(),
                     latest_sequence: 0,
+                    stream_id: ::core::default::Default::default(),
                 }
             }
         }
@@ -90654,17 +90850,24 @@ mod root {
                     ::planus::Offset<[::planus::Offset<self::ClientEvent>]>,
                 >,
                 field_latest_sequence: impl ::planus::WriteAsDefault<u64, u64>,
+                field_stream_id: impl ::planus::WriteAsOptional<
+                    ::planus::Offset<super::moor_common::Uuid>,
+                >,
             ) -> ::planus::Offset<Self> {
                 let prepared_events = field_events.prepare(builder);
                 let prepared_latest_sequence = field_latest_sequence.prepare(builder, &0);
+                let prepared_stream_id = field_stream_id.prepare(builder);
 
-                let mut table_writer: ::planus::table_writer::TableWriter<8> =
+                let mut table_writer: ::planus::table_writer::TableWriter<10> =
                     ::core::default::Default::default();
                 if prepared_latest_sequence.is_some() {
                     table_writer.write_entry::<u64>(1);
                 }
                 table_writer
                     .write_entry::<::planus::Offset<[::planus::Offset<self::ClientEvent>]>>(0);
+                if prepared_stream_id.is_some() {
+                    table_writer.write_entry::<::planus::Offset<super::moor_common::Uuid>>(2);
+                }
 
                 unsafe {
                     table_writer.finish(builder, |object_writer| {
@@ -90674,6 +90877,10 @@ mod root {
                             object_writer.write::<_, _, 8>(&prepared_latest_sequence);
                         }
                         object_writer.write::<_, _, 4>(&prepared_events);
+                        if let ::core::option::Option::Some(prepared_stream_id) = prepared_stream_id
+                        {
+                            object_writer.write::<_, _, 4>(&prepared_stream_id);
+                        }
                     });
                 }
                 builder.current_offset()
@@ -90704,7 +90911,7 @@ mod root {
         impl ::planus::WriteAsOffset<ClientEvents> for ClientEvents {
             #[inline]
             fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<ClientEvents> {
-                ClientEvents::create(builder, &self.events, self.latest_sequence)
+                ClientEvents::create(builder, &self.events, self.latest_sequence, &self.stream_id)
             }
         }
 
@@ -90750,6 +90957,26 @@ mod root {
         }
 
         impl<T0, T1> ClientEventsBuilder<(T0, T1)> {
+            /// Setter for the [`stream_id` field](ClientEvents#structfield.stream_id).
+            #[inline]
+            #[allow(clippy::type_complexity)]
+            pub fn stream_id<T2>(self, value: T2) -> ClientEventsBuilder<(T0, T1, T2)>
+            where
+                T2: ::planus::WriteAsOptional<::planus::Offset<super::moor_common::Uuid>>,
+            {
+                let (v0, v1) = self.0;
+                ClientEventsBuilder((v0, v1, value))
+            }
+
+            /// Sets the [`stream_id` field](ClientEvents#structfield.stream_id) to null.
+            #[inline]
+            #[allow(clippy::type_complexity)]
+            pub fn stream_id_as_null(self) -> ClientEventsBuilder<(T0, T1, ())> {
+                self.stream_id(())
+            }
+        }
+
+        impl<T0, T1, T2> ClientEventsBuilder<(T0, T1, T2)> {
             /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [ClientEvents].
             #[inline]
             pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<ClientEvents>
@@ -90763,7 +90990,8 @@ mod root {
         impl<
             T0: ::planus::WriteAs<::planus::Offset<[::planus::Offset<self::ClientEvent>]>>,
             T1: ::planus::WriteAsDefault<u64, u64>,
-        > ::planus::WriteAs<::planus::Offset<ClientEvents>> for ClientEventsBuilder<(T0, T1)>
+            T2: ::planus::WriteAsOptional<::planus::Offset<super::moor_common::Uuid>>,
+        > ::planus::WriteAs<::planus::Offset<ClientEvents>> for ClientEventsBuilder<(T0, T1, T2)>
         {
             type Prepared = ::planus::Offset<ClientEvents>;
 
@@ -90776,8 +91004,9 @@ mod root {
         impl<
             T0: ::planus::WriteAs<::planus::Offset<[::planus::Offset<self::ClientEvent>]>>,
             T1: ::planus::WriteAsDefault<u64, u64>,
+            T2: ::planus::WriteAsOptional<::planus::Offset<super::moor_common::Uuid>>,
         > ::planus::WriteAsOptional<::planus::Offset<ClientEvents>>
-            for ClientEventsBuilder<(T0, T1)>
+            for ClientEventsBuilder<(T0, T1, T2)>
         {
             type Prepared = ::planus::Offset<ClientEvents>;
 
@@ -90793,12 +91022,13 @@ mod root {
         impl<
             T0: ::planus::WriteAs<::planus::Offset<[::planus::Offset<self::ClientEvent>]>>,
             T1: ::planus::WriteAsDefault<u64, u64>,
-        > ::planus::WriteAsOffset<ClientEvents> for ClientEventsBuilder<(T0, T1)>
+            T2: ::planus::WriteAsOptional<::planus::Offset<super::moor_common::Uuid>>,
+        > ::planus::WriteAsOffset<ClientEvents> for ClientEventsBuilder<(T0, T1, T2)>
         {
             #[inline]
             fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<ClientEvents> {
-                let (v0, v1) = &self.0;
-                ClientEvents::create(builder, v0, v1)
+                let (v0, v1, v2) = &self.0;
+                ClientEvents::create(builder, v0, v1, v2)
             }
         }
 
@@ -90825,6 +91055,15 @@ mod root {
                         .unwrap_or(0),
                 )
             }
+
+            /// Getter for the [`stream_id` field](ClientEvents#structfield.stream_id).
+            #[inline]
+            pub fn stream_id(
+                &self,
+            ) -> ::planus::Result<::core::option::Option<super::moor_common::UuidRef<'a>>>
+            {
+                self.0.access(2, "ClientEvents", "stream_id")
+            }
         }
 
         impl<'a> ::core::fmt::Debug for ClientEventsRef<'a> {
@@ -90832,6 +91071,10 @@ mod root {
                 let mut f = f.debug_struct("ClientEventsRef");
                 f.field("events", &self.events());
                 f.field("latest_sequence", &self.latest_sequence());
+                if let ::core::option::Option::Some(field_stream_id) = self.stream_id().transpose()
+                {
+                    f.field("stream_id", &field_stream_id);
+                }
                 f.finish()
             }
         }
@@ -90844,6 +91087,13 @@ mod root {
                 ::core::result::Result::Ok(Self {
                     events: value.events()?.to_vec_result()?,
                     latest_sequence: ::core::convert::TryInto::try_into(value.latest_sequence()?)?,
+                    stream_id: if let ::core::option::Option::Some(stream_id) = value.stream_id()? {
+                        ::core::option::Option::Some(::planus::alloc::boxed::Box::new(
+                            ::core::convert::TryInto::try_into(stream_id)?,
+                        ))
+                    } else {
+                        ::core::option::Option::None
+                    },
                 })
             }
         }
@@ -90924,7 +91174,7 @@ mod root {
         /// The table `VerbsReply` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `VerbsReply` in the file `moor_rpc.fbs:1163`
+        /// * Table `VerbsReply` in the file `moor_rpc.fbs:1167`
         #[derive(
             Clone,
             Debug,
@@ -91188,7 +91438,7 @@ mod root {
         /// The table `PropertiesReply` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `PropertiesReply` in the file `moor_rpc.fbs:1167`
+        /// * Table `PropertiesReply` in the file `moor_rpc.fbs:1171`
         #[derive(
             Clone,
             Debug,
@@ -91468,7 +91718,7 @@ mod root {
         /// The table `VerbProgramResponseReply` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `VerbProgramResponseReply` in the file `moor_rpc.fbs:1171`
+        /// * Table `VerbProgramResponseReply` in the file `moor_rpc.fbs:1175`
         #[derive(
             Clone,
             Debug,
@@ -91743,7 +91993,7 @@ mod root {
         /// The table `PropertyValue` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `PropertyValue` in the file `moor_rpc.fbs:1175`
+        /// * Table `PropertyValue` in the file `moor_rpc.fbs:1179`
         #[derive(Clone, Debug, PartialEq, PartialOrd, ::serde::Serialize, ::serde::Deserialize)]
         pub struct PropertyValue {
             /// The field `prop_info` in the table `PropertyValue`
@@ -92015,7 +92265,7 @@ mod root {
         /// The table `VerbValue` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `VerbValue` in the file `moor_rpc.fbs:1180`
+        /// * Table `VerbValue` in the file `moor_rpc.fbs:1184`
         #[derive(
             Clone,
             Debug,
@@ -92297,7 +92547,7 @@ mod root {
         /// The table `ResolveResult` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `ResolveResult` in the file `moor_rpc.fbs:1185`
+        /// * Table `ResolveResult` in the file `moor_rpc.fbs:1189`
         #[derive(Clone, Debug, PartialEq, PartialOrd, ::serde::Serialize, ::serde::Deserialize)]
         pub struct ResolveResult {
             /// The field `result` in the table `ResolveResult`
@@ -92534,7 +92784,7 @@ mod root {
         /// The table `HistoryResponseReply` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `HistoryResponseReply` in the file `moor_rpc.fbs:1189`
+        /// * Table `HistoryResponseReply` in the file `moor_rpc.fbs:1193`
         #[derive(
             Clone,
             Debug,
@@ -92809,7 +93059,7 @@ mod root {
         /// The table `PresentationSnapshot` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `PresentationSnapshot` in the file `moor_rpc.fbs:1193`
+        /// * Table `PresentationSnapshot` in the file `moor_rpc.fbs:1197`
         #[derive(
             Clone,
             Debug,
@@ -93116,7 +93366,7 @@ mod root {
         /// The table `CurrentPresentations` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `CurrentPresentations` in the file `moor_rpc.fbs:1198`
+        /// * Table `CurrentPresentations` in the file `moor_rpc.fbs:1202`
         #[derive(
             Clone,
             Debug,
@@ -93400,7 +93650,7 @@ mod root {
         /// The table `PresentationDismissed` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `PresentationDismissed` in the file `moor_rpc.fbs:1202`
+        /// * Table `PresentationDismissed` in the file `moor_rpc.fbs:1206`
         #[derive(
             Clone,
             Debug,
@@ -93634,7 +93884,7 @@ mod root {
         /// The table `ClientAttributeSet` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `ClientAttributeSet` in the file `moor_rpc.fbs:1205`
+        /// * Table `ClientAttributeSet` in the file `moor_rpc.fbs:1209`
         #[derive(
             Clone,
             Debug,
@@ -93862,7 +94112,7 @@ mod root {
         /// The table `Disconnected` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `Disconnected` in the file `moor_rpc.fbs:1208`
+        /// * Table `Disconnected` in the file `moor_rpc.fbs:1212`
         #[derive(
             Clone,
             Debug,
@@ -94073,7 +94323,7 @@ mod root {
         /// The table `EventLogPublicKey` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `EventLogPublicKey` in the file `moor_rpc.fbs:1211`
+        /// * Table `EventLogPublicKey` in the file `moor_rpc.fbs:1215`
         #[derive(
             Clone,
             Debug,
@@ -94364,7 +94614,7 @@ mod root {
         /// The table `EventLogHistoryDeleted` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `EventLogHistoryDeleted` in the file `moor_rpc.fbs:1215`
+        /// * Table `EventLogHistoryDeleted` in the file `moor_rpc.fbs:1219`
         #[derive(
             Clone,
             Debug,
@@ -94656,7 +94906,7 @@ mod root {
         /// The table `ObjectInfo` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `ObjectInfo` in the file `moor_rpc.fbs:1219`
+        /// * Table `ObjectInfo` in the file `moor_rpc.fbs:1223`
         #[derive(
             Clone,
             Debug,
@@ -95313,7 +95563,7 @@ mod root {
         /// The table `ListObjectsReply` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `ListObjectsReply` in the file `moor_rpc.fbs:1231`
+        /// * Table `ListObjectsReply` in the file `moor_rpc.fbs:1235`
         #[derive(
             Clone,
             Debug,
@@ -95589,7 +95839,7 @@ mod root {
         /// The table `PropertyUpdated` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `PropertyUpdated` in the file `moor_rpc.fbs:1235`
+        /// * Table `PropertyUpdated` in the file `moor_rpc.fbs:1239`
         #[derive(
             Clone,
             Debug,
@@ -95815,7 +96065,7 @@ mod root {
         /// The table `InvocationResponse` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `InvocationResponse` in the file `moor_rpc.fbs:1239`
+        /// * Table `InvocationResponse` in the file `moor_rpc.fbs:1243`
         #[derive(Clone, Debug, PartialEq, PartialOrd, ::serde::Serialize, ::serde::Deserialize)]
         pub struct InvocationResponse {
             /// The field `outcome` in the table `InvocationResponse`
@@ -96117,7 +96367,7 @@ mod root {
         /// The table `DaemonToClientReply` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `DaemonToClientReply` in the file `moor_rpc.fbs:1246`
+        /// * Table `DaemonToClientReply` in the file `moor_rpc.fbs:1250`
         #[derive(Clone, Debug, PartialEq, PartialOrd, ::serde::Serialize, ::serde::Deserialize)]
         pub struct DaemonToClientReply {
             /// The field `reply` in the table `DaemonToClientReply`
@@ -96373,7 +96623,7 @@ mod root {
         /// The union `ClientEventUnion` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Union `ClientEventUnion` in the file `moor_rpc.fbs:1254`
+        /// * Union `ClientEventUnion` in the file `moor_rpc.fbs:1258`
         #[derive(Clone, Debug, PartialEq, PartialOrd, ::serde::Serialize, ::serde::Deserialize)]
         pub enum ClientEventUnion {
             /// The variant of type `NarrativeEventMessage` in the union `ClientEventUnion`
@@ -97028,7 +97278,7 @@ mod root {
         /// The table `NarrativeEventMessage` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `NarrativeEventMessage` in the file `moor_rpc.fbs:1266`
+        /// * Table `NarrativeEventMessage` in the file `moor_rpc.fbs:1270`
         #[derive(Clone, Debug, PartialEq, PartialOrd, ::serde::Serialize, ::serde::Deserialize)]
         pub struct NarrativeEventMessage {
             /// The field `player` in the table `NarrativeEventMessage`
@@ -97323,7 +97573,7 @@ mod root {
         /// The table `MetadataPair` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `MetadataPair` in the file `moor_rpc.fbs:1271`
+        /// * Table `MetadataPair` in the file `moor_rpc.fbs:1275`
         #[derive(Clone, Debug, PartialEq, PartialOrd, ::serde::Serialize, ::serde::Deserialize)]
         pub struct MetadataPair {
             /// The field `key` in the table `MetadataPair`
@@ -97595,7 +97845,7 @@ mod root {
         /// The table `RequestInputEvent` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `RequestInputEvent` in the file `moor_rpc.fbs:1276`
+        /// * Table `RequestInputEvent` in the file `moor_rpc.fbs:1280`
         #[derive(Clone, Debug, PartialEq, PartialOrd, ::serde::Serialize, ::serde::Deserialize)]
         pub struct RequestInputEvent {
             /// The field `request_id` in the table `RequestInputEvent`
@@ -97919,7 +98169,7 @@ mod root {
         /// The table `SystemMessageEvent` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `SystemMessageEvent` in the file `moor_rpc.fbs:1281`
+        /// * Table `SystemMessageEvent` in the file `moor_rpc.fbs:1285`
         #[derive(
             Clone,
             Debug,
@@ -98215,7 +98465,7 @@ mod root {
         /// The table `DisconnectEvent` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `DisconnectEvent` in the file `moor_rpc.fbs:1286`
+        /// * Table `DisconnectEvent` in the file `moor_rpc.fbs:1290`
         #[derive(
             Clone,
             Debug,
@@ -98441,7 +98691,7 @@ mod root {
         /// The table `TaskOutcomeEvent` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `TaskOutcomeEvent` in the file `moor_rpc.fbs:1292`
+        /// * Table `TaskOutcomeEvent` in the file `moor_rpc.fbs:1296`
         #[derive(Clone, Debug, PartialEq, PartialOrd, ::serde::Serialize, ::serde::Deserialize)]
         pub struct TaskOutcomeEvent {
             /// The field `task_id` in the table `TaskOutcomeEvent`
@@ -98808,7 +99058,7 @@ mod root {
         /// The table `PlayerSwitchedEvent` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `PlayerSwitchedEvent` in the file `moor_rpc.fbs:1299`
+        /// * Table `PlayerSwitchedEvent` in the file `moor_rpc.fbs:1303`
         #[derive(
             Clone,
             Debug,
@@ -99218,7 +99468,7 @@ mod root {
         /// The table `SetConnectionOptionEvent` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `SetConnectionOptionEvent` in the file `moor_rpc.fbs:1306`
+        /// * Table `SetConnectionOptionEvent` in the file `moor_rpc.fbs:1310`
         #[derive(Clone, Debug, PartialEq, PartialOrd, ::serde::Serialize, ::serde::Deserialize)]
         pub struct SetConnectionOptionEvent {
             /// The field `connection_obj` in the table `SetConnectionOptionEvent`
@@ -99557,7 +99807,7 @@ mod root {
         /// The table `CredentialsUpdatedEvent` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `CredentialsUpdatedEvent` in the file `moor_rpc.fbs:1314`
+        /// * Table `CredentialsUpdatedEvent` in the file `moor_rpc.fbs:1318`
         #[derive(
             Clone,
             Debug,
@@ -99878,13 +100128,16 @@ mod root {
         /// The table `ClientEvent` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `ClientEvent` in the file `moor_rpc.fbs:1319`
+        /// * Table `ClientEvent` in the file `moor_rpc.fbs:1323`
         #[derive(Clone, Debug, PartialEq, PartialOrd, ::serde::Serialize, ::serde::Deserialize)]
         pub struct ClientEvent {
             /// The field `event` in the table `ClientEvent`
             pub event: self::ClientEventUnion,
             /// The field `sequence` in the table `ClientEvent`
             pub sequence: u64,
+            /// The field `stream_id` in the table `ClientEvent`
+            pub stream_id:
+                ::core::option::Option<::planus::alloc::boxed::Box<super::moor_common::Uuid>>,
         }
 
         impl ClientEvent {
@@ -99899,16 +100152,23 @@ mod root {
                 builder: &mut ::planus::Builder,
                 field_event: impl ::planus::WriteAsUnion<self::ClientEventUnion>,
                 field_sequence: impl ::planus::WriteAsDefault<u64, u64>,
+                field_stream_id: impl ::planus::WriteAsOptional<
+                    ::planus::Offset<super::moor_common::Uuid>,
+                >,
             ) -> ::planus::Offset<Self> {
                 let prepared_event = field_event.prepare(builder);
                 let prepared_sequence = field_sequence.prepare(builder, &0);
+                let prepared_stream_id = field_stream_id.prepare(builder);
 
-                let mut table_writer: ::planus::table_writer::TableWriter<10> =
+                let mut table_writer: ::planus::table_writer::TableWriter<12> =
                     ::core::default::Default::default();
                 if prepared_sequence.is_some() {
                     table_writer.write_entry::<u64>(2);
                 }
                 table_writer.write_entry::<::planus::Offset<self::ClientEventUnion>>(1);
+                if prepared_stream_id.is_some() {
+                    table_writer.write_entry::<::planus::Offset<super::moor_common::Uuid>>(3);
+                }
                 table_writer.write_entry::<u8>(0);
 
                 unsafe {
@@ -99917,6 +100177,10 @@ mod root {
                             object_writer.write::<_, _, 8>(&prepared_sequence);
                         }
                         object_writer.write::<_, _, 4>(&prepared_event.offset());
+                        if let ::core::option::Option::Some(prepared_stream_id) = prepared_stream_id
+                        {
+                            object_writer.write::<_, _, 4>(&prepared_stream_id);
+                        }
                         object_writer.write::<_, _, 1>(&prepared_event.tag());
                     });
                 }
@@ -99948,7 +100212,7 @@ mod root {
         impl ::planus::WriteAsOffset<ClientEvent> for ClientEvent {
             #[inline]
             fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<ClientEvent> {
-                ClientEvent::create(builder, &self.event, self.sequence)
+                ClientEvent::create(builder, &self.event, self.sequence, &self.stream_id)
             }
         }
 
@@ -99992,6 +100256,26 @@ mod root {
         }
 
         impl<T0, T1> ClientEventBuilder<(T0, T1)> {
+            /// Setter for the [`stream_id` field](ClientEvent#structfield.stream_id).
+            #[inline]
+            #[allow(clippy::type_complexity)]
+            pub fn stream_id<T2>(self, value: T2) -> ClientEventBuilder<(T0, T1, T2)>
+            where
+                T2: ::planus::WriteAsOptional<::planus::Offset<super::moor_common::Uuid>>,
+            {
+                let (v0, v1) = self.0;
+                ClientEventBuilder((v0, v1, value))
+            }
+
+            /// Sets the [`stream_id` field](ClientEvent#structfield.stream_id) to null.
+            #[inline]
+            #[allow(clippy::type_complexity)]
+            pub fn stream_id_as_null(self) -> ClientEventBuilder<(T0, T1, ())> {
+                self.stream_id(())
+            }
+        }
+
+        impl<T0, T1, T2> ClientEventBuilder<(T0, T1, T2)> {
             /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [ClientEvent].
             #[inline]
             pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<ClientEvent>
@@ -100005,7 +100289,8 @@ mod root {
         impl<
             T0: ::planus::WriteAsUnion<self::ClientEventUnion>,
             T1: ::planus::WriteAsDefault<u64, u64>,
-        > ::planus::WriteAs<::planus::Offset<ClientEvent>> for ClientEventBuilder<(T0, T1)>
+            T2: ::planus::WriteAsOptional<::planus::Offset<super::moor_common::Uuid>>,
+        > ::planus::WriteAs<::planus::Offset<ClientEvent>> for ClientEventBuilder<(T0, T1, T2)>
         {
             type Prepared = ::planus::Offset<ClientEvent>;
 
@@ -100018,8 +100303,9 @@ mod root {
         impl<
             T0: ::planus::WriteAsUnion<self::ClientEventUnion>,
             T1: ::planus::WriteAsDefault<u64, u64>,
+            T2: ::planus::WriteAsOptional<::planus::Offset<super::moor_common::Uuid>>,
         > ::planus::WriteAsOptional<::planus::Offset<ClientEvent>>
-            for ClientEventBuilder<(T0, T1)>
+            for ClientEventBuilder<(T0, T1, T2)>
         {
             type Prepared = ::planus::Offset<ClientEvent>;
 
@@ -100035,12 +100321,13 @@ mod root {
         impl<
             T0: ::planus::WriteAsUnion<self::ClientEventUnion>,
             T1: ::planus::WriteAsDefault<u64, u64>,
-        > ::planus::WriteAsOffset<ClientEvent> for ClientEventBuilder<(T0, T1)>
+            T2: ::planus::WriteAsOptional<::planus::Offset<super::moor_common::Uuid>>,
+        > ::planus::WriteAsOffset<ClientEvent> for ClientEventBuilder<(T0, T1, T2)>
         {
             #[inline]
             fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<ClientEvent> {
-                let (v0, v1) = &self.0;
-                ClientEvent::create(builder, v0, v1)
+                let (v0, v1, v2) = &self.0;
+                ClientEvent::create(builder, v0, v1, v2)
             }
         }
 
@@ -100062,6 +100349,15 @@ mod root {
                     self.0.access(2, "ClientEvent", "sequence")?.unwrap_or(0),
                 )
             }
+
+            /// Getter for the [`stream_id` field](ClientEvent#structfield.stream_id).
+            #[inline]
+            pub fn stream_id(
+                &self,
+            ) -> ::planus::Result<::core::option::Option<super::moor_common::UuidRef<'a>>>
+            {
+                self.0.access(3, "ClientEvent", "stream_id")
+            }
         }
 
         impl<'a> ::core::fmt::Debug for ClientEventRef<'a> {
@@ -100069,6 +100365,10 @@ mod root {
                 let mut f = f.debug_struct("ClientEventRef");
                 f.field("event", &self.event());
                 f.field("sequence", &self.sequence());
+                if let ::core::option::Option::Some(field_stream_id) = self.stream_id().transpose()
+                {
+                    f.field("stream_id", &field_stream_id);
+                }
                 f.finish()
             }
         }
@@ -100081,6 +100381,13 @@ mod root {
                 ::core::result::Result::Ok(Self {
                     event: ::core::convert::TryInto::try_into(value.event()?)?,
                     sequence: ::core::convert::TryInto::try_into(value.sequence()?)?,
+                    stream_id: if let ::core::option::Option::Some(stream_id) = value.stream_id()? {
+                        ::core::option::Option::Some(::planus::alloc::boxed::Box::new(
+                            ::core::convert::TryInto::try_into(stream_id)?,
+                        ))
+                    } else {
+                        ::core::option::Option::None
+                    },
                 })
             }
         }
@@ -100161,7 +100468,7 @@ mod root {
         /// The union `ClientsBroadcastEventUnion` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Union `ClientsBroadcastEventUnion` in the file `moor_rpc.fbs:1328`
+        /// * Union `ClientsBroadcastEventUnion` in the file `moor_rpc.fbs:1333`
         #[derive(
             Clone,
             Debug,
@@ -100327,7 +100634,7 @@ mod root {
         /// The table `ClientsBroadcastPingPong` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `ClientsBroadcastPingPong` in the file `moor_rpc.fbs:1332`
+        /// * Table `ClientsBroadcastPingPong` in the file `moor_rpc.fbs:1337`
         #[derive(
             Clone,
             Debug,
@@ -100624,7 +100931,7 @@ mod root {
         /// The table `ClientsBroadcastEvent` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `ClientsBroadcastEvent` in the file `moor_rpc.fbs:1336`
+        /// * Table `ClientsBroadcastEvent` in the file `moor_rpc.fbs:1341`
         #[derive(
             Clone,
             Debug,
@@ -100892,7 +101199,7 @@ mod root {
         /// The union `DaemonToWorkerMessageUnion` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Union `DaemonToWorkerMessageUnion` in the file `moor_rpc.fbs:1344`
+        /// * Union `DaemonToWorkerMessageUnion` in the file `moor_rpc.fbs:1349`
         #[derive(Clone, Debug, PartialEq, PartialOrd, ::serde::Serialize, ::serde::Deserialize)]
         pub enum DaemonToWorkerMessageUnion {
             /// The variant of type `PingWorkers` in the union `DaemonToWorkerMessageUnion`
@@ -101170,7 +101477,7 @@ mod root {
         /// The table `PingWorkers` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `PingWorkers` in the file `moor_rpc.fbs:1350`
+        /// * Table `PingWorkers` in the file `moor_rpc.fbs:1355`
         #[derive(
             Clone,
             Debug,
@@ -101381,7 +101688,7 @@ mod root {
         /// The table `WorkerRequest` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `WorkerRequest` in the file `moor_rpc.fbs:1353`
+        /// * Table `WorkerRequest` in the file `moor_rpc.fbs:1358`
         #[derive(Clone, Debug, PartialEq, PartialOrd, ::serde::Serialize, ::serde::Deserialize)]
         pub struct WorkerRequest {
             /// The field `worker_id` in the table `WorkerRequest`
@@ -101778,7 +102085,7 @@ mod root {
         /// The table `PleaseDie` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `PleaseDie` in the file `moor_rpc.fbs:1361`
+        /// * Table `PleaseDie` in the file `moor_rpc.fbs:1366`
         #[derive(
             Clone,
             Debug,
@@ -102033,7 +102340,7 @@ mod root {
         /// The table `DaemonToWorkerMessage` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `DaemonToWorkerMessage` in the file `moor_rpc.fbs:1365`
+        /// * Table `DaemonToWorkerMessage` in the file `moor_rpc.fbs:1370`
         #[derive(Clone, Debug, PartialEq, PartialOrd, ::serde::Serialize, ::serde::Deserialize)]
         pub struct DaemonToWorkerMessage {
             /// The field `message` in the table `DaemonToWorkerMessage`
@@ -102291,7 +102598,7 @@ mod root {
         /// The union `WorkerToDaemonMessageUnion` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Union `WorkerToDaemonMessageUnion` in the file `moor_rpc.fbs:1369`
+        /// * Union `WorkerToDaemonMessageUnion` in the file `moor_rpc.fbs:1374`
         #[derive(Clone, Debug, PartialEq, PartialOrd, ::serde::Serialize, ::serde::Deserialize)]
         pub enum WorkerToDaemonMessageUnion {
             /// The variant of type `AttachWorker` in the union `WorkerToDaemonMessageUnion`
@@ -102693,7 +103000,7 @@ mod root {
         /// The table `AttachWorker` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `AttachWorker` in the file `moor_rpc.fbs:1377`
+        /// * Table `AttachWorker` in the file `moor_rpc.fbs:1382`
         #[derive(
             Clone,
             Debug,
@@ -102985,7 +103292,7 @@ mod root {
         /// The table `WorkerPong` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `WorkerPong` in the file `moor_rpc.fbs:1382`
+        /// * Table `WorkerPong` in the file `moor_rpc.fbs:1387`
         #[derive(
             Clone,
             Debug,
@@ -103276,7 +103583,7 @@ mod root {
         /// The table `DetachWorker` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `DetachWorker` in the file `moor_rpc.fbs:1387`
+        /// * Table `DetachWorker` in the file `moor_rpc.fbs:1392`
         #[derive(
             Clone,
             Debug,
@@ -103532,7 +103839,7 @@ mod root {
         /// The table `RequestResult` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `RequestResult` in the file `moor_rpc.fbs:1391`
+        /// * Table `RequestResult` in the file `moor_rpc.fbs:1396`
         #[derive(Clone, Debug, PartialEq, PartialOrd, ::serde::Serialize, ::serde::Deserialize)]
         pub struct RequestResult {
             /// The field `worker_id` in the table `RequestResult`
@@ -103837,7 +104144,7 @@ mod root {
         /// The table `RequestError` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `RequestError` in the file `moor_rpc.fbs:1397`
+        /// * Table `RequestError` in the file `moor_rpc.fbs:1402`
         #[derive(
             Clone,
             Debug,
@@ -104151,7 +104458,7 @@ mod root {
         /// The table `WorkerToDaemonMessage` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `WorkerToDaemonMessage` in the file `moor_rpc.fbs:1403`
+        /// * Table `WorkerToDaemonMessage` in the file `moor_rpc.fbs:1408`
         #[derive(Clone, Debug, PartialEq, PartialOrd, ::serde::Serialize, ::serde::Deserialize)]
         pub struct WorkerToDaemonMessage {
             /// The field `message` in the table `WorkerToDaemonMessage`
@@ -104409,7 +104716,7 @@ mod root {
         /// The union `DaemonToWorkerReplyUnion` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Union `DaemonToWorkerReplyUnion` in the file `moor_rpc.fbs:1407`
+        /// * Union `DaemonToWorkerReplyUnion` in the file `moor_rpc.fbs:1412`
         #[derive(
             Clone,
             Debug,
@@ -104951,7 +105258,7 @@ mod root {
         /// The table `WorkerAck` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `WorkerAck` in the file `moor_rpc.fbs:1417`
+        /// * Table `WorkerAck` in the file `moor_rpc.fbs:1422`
         #[derive(
             Clone,
             Debug,
@@ -105162,7 +105469,7 @@ mod root {
         /// The table `WorkerRejected` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `WorkerRejected` in the file `moor_rpc.fbs:1420`
+        /// * Table `WorkerRejected` in the file `moor_rpc.fbs:1425`
         #[derive(
             Clone,
             Debug,
@@ -105431,7 +105738,7 @@ mod root {
         /// The table `WorkerAttached` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `WorkerAttached` in the file `moor_rpc.fbs:1424`
+        /// * Table `WorkerAttached` in the file `moor_rpc.fbs:1429`
         #[derive(
             Clone,
             Debug,
@@ -105687,7 +105994,7 @@ mod root {
         /// The table `WorkerAuthFailed` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `WorkerAuthFailed` in the file `moor_rpc.fbs:1428`
+        /// * Table `WorkerAuthFailed` in the file `moor_rpc.fbs:1433`
         #[derive(
             Clone,
             Debug,
@@ -105957,7 +106264,7 @@ mod root {
         /// The table `WorkerInvalidPayload` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `WorkerInvalidPayload` in the file `moor_rpc.fbs:1432`
+        /// * Table `WorkerInvalidPayload` in the file `moor_rpc.fbs:1437`
         #[derive(
             Clone,
             Debug,
@@ -106229,7 +106536,7 @@ mod root {
         /// The table `WorkerUnknownRequest` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `WorkerUnknownRequest` in the file `moor_rpc.fbs:1436`
+        /// * Table `WorkerUnknownRequest` in the file `moor_rpc.fbs:1441`
         #[derive(
             Clone,
             Debug,
@@ -106504,7 +106811,7 @@ mod root {
         /// The table `WorkerNotRegistered` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `WorkerNotRegistered` in the file `moor_rpc.fbs:1440`
+        /// * Table `WorkerNotRegistered` in the file `moor_rpc.fbs:1445`
         #[derive(
             Clone,
             Debug,
@@ -106779,7 +107086,7 @@ mod root {
         /// The table `DaemonToWorkerReply` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `DaemonToWorkerReply` in the file `moor_rpc.fbs:1444`
+        /// * Table `DaemonToWorkerReply` in the file `moor_rpc.fbs:1449`
         #[derive(
             Clone,
             Debug,
@@ -107045,7 +107352,7 @@ mod root {
         /// The enum `RpcMessageErrorCode` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Enum `RpcMessageErrorCode` in the file `moor_rpc.fbs:1452`
+        /// * Enum `RpcMessageErrorCode` in the file `moor_rpc.fbs:1457`
         #[derive(
             Copy,
             Clone,
@@ -107269,7 +107576,7 @@ mod root {
         /// The table `RpcMessageError` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `RpcMessageError` in the file `moor_rpc.fbs:1467`
+        /// * Table `RpcMessageError` in the file `moor_rpc.fbs:1472`
         #[derive(
             Clone,
             Debug,
@@ -107677,7 +107984,7 @@ mod root {
         /// The union `MessageTypeUnion` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Union `MessageTypeUnion` in the file `moor_rpc.fbs:1473`
+        /// * Union `MessageTypeUnion` in the file `moor_rpc.fbs:1478`
         #[derive(Clone, Debug, PartialEq, PartialOrd, ::serde::Serialize, ::serde::Deserialize)]
         pub enum MessageTypeUnion {
             /// The variant of type `HostToDaemonMsg` in the union `MessageTypeUnion`
@@ -107891,7 +108198,7 @@ mod root {
         /// The table `HostToDaemonMsg` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `HostToDaemonMsg` in the file `moor_rpc.fbs:1478`
+        /// * Table `HostToDaemonMsg` in the file `moor_rpc.fbs:1483`
         #[derive(
             Clone,
             Debug,
@@ -108189,7 +108496,7 @@ mod root {
         /// The table `HostClientToDaemonMsg` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `HostClientToDaemonMsg` in the file `moor_rpc.fbs:1483`
+        /// * Table `HostClientToDaemonMsg` in the file `moor_rpc.fbs:1488`
         #[derive(Clone, Debug, PartialEq, PartialOrd, ::serde::Serialize, ::serde::Deserialize)]
         pub struct HostClientToDaemonMsg {
             /// The field `client_data` in the table `HostClientToDaemonMsg`
@@ -108482,7 +108789,7 @@ mod root {
         /// The table `MessageType` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `MessageType` in the file `moor_rpc.fbs:1488`
+        /// * Table `MessageType` in the file `moor_rpc.fbs:1493`
         #[derive(Clone, Debug, PartialEq, PartialOrd, ::serde::Serialize, ::serde::Deserialize)]
         pub struct MessageType {
             /// The field `message` in the table `MessageType`
@@ -108718,7 +109025,7 @@ mod root {
         /// The union `ReplyResultUnion` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Union `ReplyResultUnion` in the file `moor_rpc.fbs:1492`
+        /// * Union `ReplyResultUnion` in the file `moor_rpc.fbs:1497`
         #[derive(Clone, Debug, PartialEq, PartialOrd, ::serde::Serialize, ::serde::Deserialize)]
         pub enum ReplyResultUnion {
             /// The variant of type `HostSuccess` in the union `ReplyResultUnion`
@@ -108991,7 +109298,7 @@ mod root {
         /// The table `HostSuccess` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `HostSuccess` in the file `moor_rpc.fbs:1498`
+        /// * Table `HostSuccess` in the file `moor_rpc.fbs:1503`
         #[derive(Clone, Debug, PartialEq, PartialOrd, ::serde::Serialize, ::serde::Deserialize)]
         pub struct HostSuccess {
             /// The field `reply` in the table `HostSuccess`
@@ -109227,7 +109534,7 @@ mod root {
         /// The table `ClientSuccess` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `ClientSuccess` in the file `moor_rpc.fbs:1502`
+        /// * Table `ClientSuccess` in the file `moor_rpc.fbs:1507`
         #[derive(Clone, Debug, PartialEq, PartialOrd, ::serde::Serialize, ::serde::Deserialize)]
         pub struct ClientSuccess {
             /// The field `reply` in the table `ClientSuccess`
@@ -109464,7 +109771,7 @@ mod root {
         /// The table `Failure` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `Failure` in the file `moor_rpc.fbs:1506`
+        /// * Table `Failure` in the file `moor_rpc.fbs:1511`
         #[derive(
             Clone,
             Debug,
@@ -109715,7 +110022,7 @@ mod root {
         /// The table `ReplyResult` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `ReplyResult` in the file `moor_rpc.fbs:1510`
+        /// * Table `ReplyResult` in the file `moor_rpc.fbs:1515`
         #[derive(Clone, Debug, PartialEq, PartialOrd, ::serde::Serialize, ::serde::Deserialize)]
         pub struct ReplyResult {
             /// The field `result` in the table `ReplyResult`
@@ -109951,7 +110258,7 @@ mod root {
         /// The union `HistoryRecallUnion` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Union `HistoryRecallUnion` in the file `moor_rpc.fbs:1518`
+        /// * Union `HistoryRecallUnion` in the file `moor_rpc.fbs:1523`
         #[derive(
             Clone,
             Debug,
@@ -110303,7 +110610,7 @@ mod root {
         /// The table `HistoryRecallSinceEvent` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `HistoryRecallSinceEvent` in the file `moor_rpc.fbs:1525`
+        /// * Table `HistoryRecallSinceEvent` in the file `moor_rpc.fbs:1530`
         #[derive(
             Clone,
             Debug,
@@ -110638,7 +110945,7 @@ mod root {
         /// The table `HistoryRecallUntilEvent` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `HistoryRecallUntilEvent` in the file `moor_rpc.fbs:1530`
+        /// * Table `HistoryRecallUntilEvent` in the file `moor_rpc.fbs:1535`
         #[derive(
             Clone,
             Debug,
@@ -110973,7 +111280,7 @@ mod root {
         /// The table `HistoryRecallSinceSeconds` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `HistoryRecallSinceSeconds` in the file `moor_rpc.fbs:1535`
+        /// * Table `HistoryRecallSinceSeconds` in the file `moor_rpc.fbs:1540`
         #[derive(
             Clone,
             Debug,
@@ -111318,7 +111625,7 @@ mod root {
         /// The table `HistoryRecallNone` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `HistoryRecallNone` in the file `moor_rpc.fbs:1540`
+        /// * Table `HistoryRecallNone` in the file `moor_rpc.fbs:1545`
         #[derive(
             Clone,
             Debug,
@@ -111546,7 +111853,7 @@ mod root {
         /// The table `HistoryRecall` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `HistoryRecall` in the file `moor_rpc.fbs:1543`
+        /// * Table `HistoryRecall` in the file `moor_rpc.fbs:1548`
         #[derive(
             Clone,
             Debug,
@@ -111793,7 +112100,7 @@ mod root {
         /// The table `HistoricalNarrativeEvent` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `HistoricalNarrativeEvent` in the file `moor_rpc.fbs:1547`
+        /// * Table `HistoricalNarrativeEvent` in the file `moor_rpc.fbs:1552`
         #[derive(
             Clone,
             Debug,
@@ -112245,7 +112552,7 @@ mod root {
         /// The table `HistoryResponse` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `HistoryResponse` in the file `moor_rpc.fbs:1555`
+        /// * Table `HistoryResponse` in the file `moor_rpc.fbs:1560`
         #[derive(
             Clone,
             Debug,
@@ -112875,7 +113182,7 @@ mod root {
         /// The enum `EventStreamOperation` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Enum `EventStreamOperation` in the file `moor_rpc.fbs:1573`
+        /// * Enum `EventStreamOperation` in the file `moor_rpc.fbs:1578`
         #[derive(
             Copy,
             Clone,
@@ -113053,7 +113360,7 @@ mod root {
         /// The table `EventStreamRequest` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `EventStreamRequest` in the file `moor_rpc.fbs:1575`
+        /// * Table `EventStreamRequest` in the file `moor_rpc.fbs:1580`
         #[derive(
             Clone,
             Debug,
@@ -113544,7 +113851,7 @@ mod root {
         /// The table `EventStreamPayload` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `EventStreamPayload` in the file `moor_rpc.fbs:1583`
+        /// * Table `EventStreamPayload` in the file `moor_rpc.fbs:1588`
         #[derive(
             Clone,
             Debug,
@@ -113814,7 +114121,7 @@ mod root {
         /// The table `EventStreamState` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `EventStreamState` in the file `moor_rpc.fbs:1585`
+        /// * Table `EventStreamState` in the file `moor_rpc.fbs:1590`
         #[derive(
             Clone,
             Debug,
@@ -114292,7 +114599,7 @@ mod root {
         /// The table `EventsAvailableEvent` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `EventsAvailableEvent` in the file `moor_rpc.fbs:1593`
+        /// * Table `EventsAvailableEvent` in the file `moor_rpc.fbs:1598`
         #[derive(
             Clone,
             Debug,
@@ -114522,7 +114829,7 @@ mod root {
         /// The table `GetServerStatus` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `GetServerStatus` in the file `moor_rpc.fbs:1596`
+        /// * Table `GetServerStatus` in the file `moor_rpc.fbs:1601`
         #[derive(
             Clone,
             Debug,
@@ -114748,7 +115055,7 @@ mod root {
         /// The table `ServerStatus` in the namespace `MoorRpc`
         ///
         /// Generated from these locations:
-        /// * Table `ServerStatus` in the file `moor_rpc.fbs:1598`
+        /// * Table `ServerStatus` in the file `moor_rpc.fbs:1603`
         #[derive(
             Clone,
             Debug,

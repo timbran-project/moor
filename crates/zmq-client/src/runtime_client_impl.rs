@@ -185,12 +185,14 @@ fn encode_client_request(
             )),
         },
         ClientRequest::ReplayClientEvents {
+            stream_id,
             client_token,
             after_sequence,
             limit,
         } => moor_rpc::HostClientToDaemonMessage {
             message: moor_rpc::HostClientToDaemonMessageUnion::ReplayClientEvents(Box::new(
                 moor_rpc::ReplayClientEvents {
+                    stream_id: stream_id.map(uuid_fb),
                     client_token: moor_runtime_api::client_token_fb(&client_token),
                     after_sequence,
                     limit: u32::try_from(limit).unwrap_or(u32::MAX),
@@ -644,9 +646,24 @@ fn decode_client_reply_ref(
         }
         U::TaskSubmitted(ts) => {
             let task_id = ts.task_id().unwrap_or(0);
-            ClientReply::TaskSubmitted { task_id }
+            ClientReply::TaskSubmitted {
+                task_id,
+                stream_id: ts
+                    .stream_id()
+                    .map_err(|e| RpcError::CouldNotDecode(e.to_string()))?
+                    .map(convert::uuid_from_ref)
+                    .transpose()
+                    .map_err(RpcError::CouldNotDecode)?,
+            }
         }
-        U::InputThanks(_) => ClientReply::InputThanks,
+        U::InputThanks(ack) => ClientReply::InputThanks {
+            stream_id: ack
+                .stream_id()
+                .map_err(|e| RpcError::CouldNotDecode(e.to_string()))?
+                .map(convert::uuid_from_ref)
+                .transpose()
+                .map_err(RpcError::CouldNotDecode)?,
+        },
         U::ThanksPong(tp) => {
             let timestamp = tp.timestamp().unwrap_or(0);
             ClientReply::ThanksPong { timestamp }
@@ -691,6 +708,12 @@ fn decode_client_reply_ref(
                 RpcError::CouldNotDecode(format!("Missing latest client event sequence: {e}"))
             })?;
             ClientReply::ClientEvents {
+                stream_id: replay
+                    .stream_id()
+                    .map_err(|e| RpcError::CouldNotDecode(e.to_string()))?
+                    .map(convert::uuid_from_ref)
+                    .transpose()
+                    .map_err(RpcError::CouldNotDecode)?,
                 events,
                 latest_sequence,
             }
