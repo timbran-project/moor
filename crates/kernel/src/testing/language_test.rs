@@ -3534,4 +3534,21 @@ return 99;"#;
         );
         assert_eq!(result, Ok(v_list(&[v_int(0), v_list(&[v_str("c")])])));
     }
+
+    #[test_case("o.r = 1", moor_var::E_INVIND; "read flag")]
+    #[test_case("o.programmer = 0", moor_var::E_INVIND; "programmer flag")]
+    #[test_case("set_player_flag(o, 0)", E_INVARG; "player flag")]
+    #[test_case("verbs(o)", E_INVARG; "verbs")]
+    #[test_case("properties(o)", E_INVARG; "properties")]
+    fn invalid_object_operations(expression: &str, expected: moor_var::ErrorCode) {
+        for setup in ["o = #-1;", "o = create(#-1); recycle(o);"] {
+            let program =
+                format!("{setup} result = `{expression} ! ANY'; return {{result, valid(o)}};");
+            assert_eq!(
+                run_moo(&program),
+                Ok(v_list(&[v_err(expected), v_int(0)])),
+                "{program}"
+            );
+        }
+    }
 }

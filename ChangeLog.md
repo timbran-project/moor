@@ -17,6 +17,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Falling back from `#0:do_command` returning false to ordinary command parsing now restores the
   commanding player's permissions instead of retaining `#0:do_command`'s permissions during object
   matching and command lookup.
+- Changing flags on a recycled object or `#-1` now fails instead of making the object appear valid
+  again. `verbs()`, `properties()`, and `set_player_flag()` now raise `E_INVARG` for invalid
+  objects.
 - `load_object()` and `reload_object()` now reject a nonexistent location before changing any
   objects.
 - Concurrent moves and parent changes can no longer create cycles that hang lookups. If another task
