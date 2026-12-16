@@ -193,6 +193,18 @@ impl<'a> ObjectDefinitionLoader<'a> {
         self.mutation_started
     }
 
+    // Direct imports can report a bad destination before changing the world.
+    // Bulk imports resolve references after allocating all placeholders.
+    fn validate_location(&self, location: Obj, source: &str) -> Result<(), ObjdefLoaderError> {
+        let error = |e| ObjdefLoaderError::CouldNotSetObjectLocation(source.to_owned(), e);
+        if !location.is_nothing() && !self.loader.object_exists(&location).map_err(error)? {
+            return Err(error(WorldStateError::ObjectNotFound(
+                moor_common::model::ObjectRef::Id(location),
+            )));
+        }
+        Ok(())
+    }
+
     fn definition_counts(&self) -> (usize, usize, usize) {
         let verbs = self
             .object_definitions
@@ -638,6 +650,7 @@ impl<'a> ObjectDefinitionLoader<'a> {
         };
 
         validate_relocation(&compiled_def, expected_oid)?;
+        self.validate_location(compiled_def.location, &source_name)?;
 
         // Check if object already exists (only for specific Objid)
         let existing_obj = if let Some(obj_id) = expected_oid {
@@ -790,6 +803,7 @@ impl<'a> ObjectDefinitionLoader<'a> {
                 WorldStateError::ObjectNotFound(moor_common::model::ObjectRef::Id(target_oid)),
             ));
         }
+        self.validate_location(compiled_def.location, &source_name)?;
         self.mutation_started = true;
         self.loader
             .prepare_object_replacement(&target_oid, Symbol::mk(crate::review::BASE_KEY))
@@ -2240,6 +2254,69 @@ mod tests {
 
         // #999 should NOT exist
         assert!(!ws.valid(&Obj::mk_id(999)).unwrap());
+    }
+
+    #[test]
+    fn direct_import_rejects_missing_location_before_mutation() {
+        use moor_common::model::{CommitResult, ObjectRef, WorldStateError};
+
+        let tmpdir = tempfile::tempdir().unwrap();
+        let db = test_db(tmpdir.path());
+        let mut seed = db.loader_client().unwrap();
+        ObjectDefinitionLoader::new(seed.as_mut())
+            .load_single_object(
+                r#"object #42 name: "original" endobject"#,
+                CompileOptions::default(),
+                ObjDefLoaderOptions::default(),
+            )
+            .unwrap();
+        seed.commit().unwrap();
+
+        for overlap in [false, true] {
+            let mut loader = db.loader_client().unwrap();
+            if overlap {
+                let mut winner = db.loader_client().unwrap();
+                ObjectDefinitionLoader::new(winner.as_mut())
+                    .load_single_object(
+                        "object #100 endobject",
+                        CompileOptions::default(),
+                        ObjDefLoaderOptions::default(),
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    winner.commit().unwrap(),
+                    CommitResult::Success { .. }
+                ));
+            }
+            let mut parser = ObjectDefinitionLoader::new(loader.as_mut());
+            for (id, reload) in [(43, false), (42, false), (42, true)] {
+                let source = format!(r#"object #{id} name: "changed" location: #9999 endobject"#);
+                let result = if reload {
+                    parser.reload_single_object(&source, CompileOptions::default(), None, None)
+                } else {
+                    parser.load_single_object(
+                        &source,
+                        CompileOptions::default(),
+                        ObjDefLoaderOptions::default(),
+                    )
+                };
+                assert!(
+                    matches!(result, Err(ObjdefLoaderError::CouldNotSetObjectLocation(_, WorldStateError::ObjectNotFound(ObjectRef::Id(obj)))) if obj == Obj::mk_id(9999)),
+                    "{result:?}"
+                );
+                assert!(!parser.mutation_started());
+            }
+            assert!(!loader.object_exists(&Obj::mk_id(43)).unwrap());
+            assert_eq!(
+                loader
+                    .get_existing_object(&Obj::mk_id(42))
+                    .unwrap()
+                    .unwrap()
+                    .name()
+                    .as_deref(),
+                Some("original")
+            );
+        }
     }
 
     #[test]

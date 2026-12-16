@@ -77,6 +77,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `load_object()` and `reload_object()` now reject a nonexistent location before changing any
+  objects.
 - Concurrent moves and parent changes can no longer create cycles that hang lookups. If another task
   recycles the destination or parent, the conflicting operation retries instead of leaving a
   reference to a deleted object.
