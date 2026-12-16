@@ -256,3 +256,107 @@ fn test_listen_unlisten_and_listeners_name_kinds() {
         ]
     );
 }
+
+/// When a wizard-owned `#0:do_command` yields mid-execution and returns 0, command parsing must
+/// fall back under the commanding player's permissions rather than retaining wizard permissions
+/// from `#0:do_command`.
+#[test]
+fn do_command_fallback_uses_player_permissions_for_command_matching() {
+    let db = setup_database(&[]);
+    let mut tx = db.new_world_state().unwrap();
+    let room = tx
+        .create_object(
+            &system_permissions(),
+            &NOTHING,
+            &SYSTEM_OBJECT,
+            BitEnum::new(),
+            ObjectKind::NextObjid,
+        )
+        .unwrap();
+    let player = tx
+        .create_object(
+            &system_permissions(),
+            &NOTHING,
+            &SYSTEM_OBJECT,
+            BitEnum::new_with(ObjFlag::User) | ObjFlag::Programmer,
+            ObjectKind::NextObjid,
+        )
+        .unwrap();
+    tx.update_property(
+        &system_permissions(),
+        &player,
+        Symbol::mk("owner"),
+        &v_obj(player),
+    )
+    .unwrap();
+    let secret_box = tx
+        .create_object(
+            &system_permissions(),
+            &NOTHING,
+            &SYSTEM_OBJECT,
+            BitEnum::new(),
+            ObjectKind::NextObjid,
+        )
+        .unwrap();
+    tx.update_property(
+        &system_permissions(),
+        &secret_box,
+        Symbol::mk("name"),
+        &v_str("box"),
+    )
+    .unwrap();
+    // Unreadable aliases property owned by wizard #0: non-wizard player must not match "secret".
+    tx.define_property(
+        &system_permissions(),
+        &secret_box,
+        &secret_box,
+        Symbol::mk("aliases"),
+        &SYSTEM_OBJECT,
+        BitEnum::new(),
+        Some(moor_var::v_list(&[v_str("secret")])),
+    )
+    .unwrap();
+    tx.move_object(&system_permissions(), &player, &room)
+        .unwrap();
+    tx.move_object(&system_permissions(), &secret_box, &room)
+        .unwrap();
+
+    // Call a builtin before returning 0 so vm_dispatch syncs Task authority to #0 (wizard).
+    tx.add_verb(
+        &system_permissions(),
+        &SYSTEM_OBJECT,
+        vec![Symbol::mk("do_command")],
+        &SYSTEM_OBJECT,
+        VerbFlag::rxd(),
+        VerbArgsSpec::this_none_this(),
+        ProgramType::MooR(compile("tostr(1); return 0;", CompileOptions::default()).unwrap()),
+    )
+    .unwrap();
+    tx.add_verb(
+        &system_permissions(),
+        &player,
+        vec![Symbol::mk("poke")],
+        &player,
+        VerbFlag::rxd(),
+        VerbArgsSpec {
+            dobj: ArgSpec::Any,
+            prep: PrepSpec::None,
+            iobj: ArgSpec::None,
+        },
+        ProgramType::MooR(compile("return dobj;", CompileOptions::default()).unwrap()),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    let (client, _sched) = start_scheduler(Box::new(db));
+    let handle = client
+        .submit_command_task(
+            &SYSTEM_OBJECT,
+            &player,
+            "poke secret",
+            Arc::new(NoopClientSession::new()),
+        )
+        .unwrap();
+    let result = wait_result(&handle).unwrap();
+    assert_eq!(result, v_obj(moor_var::FAILED_MATCH));
+}
