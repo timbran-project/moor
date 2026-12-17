@@ -360,3 +360,85 @@ fn do_command_fallback_uses_player_permissions_for_command_matching() {
     let result = wait_result(&handle).unwrap();
     assert_eq!(result, v_obj(moor_var::FAILED_MATCH));
 }
+
+/// Calling `schedule_stop()` on a pending schedule created earlier in the same transaction checks
+/// schedule ownership instead of cancelling another owner's pending schedule.
+#[test]
+fn pending_schedule_stop_checks_owner_in_same_transaction() {
+    let db = setup_database(&[]);
+    let mut tx = db.new_world_state().unwrap();
+    let non_wiz = tx
+        .create_object(
+            &system_permissions(),
+            &NOTHING,
+            &SYSTEM_OBJECT,
+            BitEnum::new_with(ObjFlag::User) | ObjFlag::Programmer,
+            ObjectKind::NextObjid,
+        )
+        .unwrap();
+    tx.update_property(
+        &system_permissions(),
+        &non_wiz,
+        Symbol::mk("owner"),
+        &v_obj(non_wiz),
+    )
+    .unwrap();
+    tx.add_verb(
+        &system_permissions(),
+        &SYSTEM_OBJECT,
+        vec![Symbol::mk("noop")],
+        &SYSTEM_OBJECT,
+        VerbFlag::rxd(),
+        VerbArgsSpec::this_none_this(),
+        ProgramType::MooR(compile("return 1;", CompileOptions::default()).unwrap()),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    let (client, _sched) = start_scheduler(Box::new(db));
+    let code = format!(
+        r#"
+        sid = schedule_at(#0, "noop", time() + 3600);
+        set_task_perms({non_wiz});
+        stop_err = `schedule_stop(sid) ! ANY';
+        return {{sid, stop_err, schedule_valid(sid)}};
+        "#
+    );
+    let handle = client
+        .submit_eval_task(
+            &SYSTEM_OBJECT,
+            &SYSTEM_OBJECT,
+            code,
+            None,
+            Arc::new(NoopClientSession::new()),
+            Arc::new(FeaturesConfig::default()),
+        )
+        .unwrap();
+    let result = wait_result(&handle).unwrap();
+    let sid = result
+        .index(&v_int(1), moor_var::IndexMode::OneBased)
+        .unwrap()
+        .as_integer()
+        .unwrap();
+    let stop_err = result
+        .index(&v_int(2), moor_var::IndexMode::OneBased)
+        .unwrap();
+    let valid_before_commit = result
+        .index(&v_int(3), moor_var::IndexMode::OneBased)
+        .unwrap();
+    assert_eq!(stop_err, moor_var::v_err(moor_var::E_PERM));
+    assert_eq!(valid_before_commit, moor_var::v_bool(true));
+
+    // After the task commits, the wizard-owned schedule must still exist.
+    let check_handle = client
+        .submit_eval_task(
+            &SYSTEM_OBJECT,
+            &SYSTEM_OBJECT,
+            format!("return schedule_valid({sid});"),
+            None,
+            Arc::new(NoopClientSession::new()),
+            Arc::new(FeaturesConfig::default()),
+        )
+        .unwrap();
+    assert_eq!(wait_result(&check_handle).unwrap(), moor_var::v_bool(true));
+}
