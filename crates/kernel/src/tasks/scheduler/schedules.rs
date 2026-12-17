@@ -357,12 +357,18 @@ impl TaskLifecycle {
         schedule_id: ScheduleId,
         authority: &TaskPermissions,
     ) -> Result<bool, moor_var::Error> {
-        if self
+        if let Some(owner) = self
             .task_q
             .active
-            .get_mut(&task_id)
-            .is_some_and(|task| task.effects.cancel_created_schedule(schedule_id))
+            .get(&task_id)
+            .and_then(|task| task.effects.pending_schedule_owner(schedule_id))
         {
+            if !authority.controls(&owner) {
+                return Err(E_PERM.msg("schedule_stop: not the owner of this schedule"));
+            }
+            if let Some(task) = self.task_q.active.get_mut(&task_id) {
+                task.effects.cancel_created_schedule(schedule_id);
+            }
             return Ok(true);
         }
         let Some(entry) = self.schedule_q.info(schedule_id) else {
