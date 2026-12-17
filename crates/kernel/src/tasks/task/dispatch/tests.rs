@@ -23,7 +23,9 @@ use crate::{
     },
 };
 use moor_common::{
-    model::{ObjFlag, ObjectKind, TaskPermissions, VerbArgsSpec, VerbFlag, WorldStateSource},
+    model::{
+        ObjAttrs, ObjFlag, ObjectKind, TaskPermissions, VerbArgsSpec, VerbFlag, WorldStateSource,
+    },
     tasks::{
         AbortReason, CommandError, Kept, NoopClientSession, NoopSystemControl, TaskEnding, TaskId,
         TaskOutcome,
@@ -31,7 +33,7 @@ use moor_common::{
     util::{BitEnum, Instant},
 };
 use moor_compiler::{CompileOptions, compile};
-use moor_db::{DatabaseConfig, TxDB};
+use moor_db::{Database, DatabaseConfig, TxDB};
 use moor_var::{E_DIV, NOTHING, Symbol, program::ProgramType};
 use std::sync::{Arc, OnceLock};
 
@@ -49,16 +51,21 @@ struct DispatchTest {
 fn dispatch_test(unreadable_handler: bool) -> DispatchTest {
     let (db, _) = TxDB::try_open(None, DatabaseConfig::default()).unwrap();
     let permissions = TaskPermissions::new(SYSTEM_OBJECT, ObjFlag::all_flags());
-    let mut world = db.new_world_state().unwrap();
-    world
+    let mut loader = db.loader_client().unwrap();
+    loader
         .create_object(
-            &permissions,
-            &NOTHING,
-            &SYSTEM_OBJECT,
-            ObjFlag::all_flags(),
             ObjectKind::NextObjid,
+            &ObjAttrs::new(
+                SYSTEM_OBJECT,
+                NOTHING,
+                NOTHING,
+                ObjFlag::all_flags(),
+                "system",
+            ),
         )
         .unwrap();
+    loader.commit().unwrap();
+    let mut world = db.new_world_state().unwrap();
     let player = if unreadable_handler {
         let player = world
             .create_object(

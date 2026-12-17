@@ -901,7 +901,7 @@ mod tests {
     use super::*;
     use moor_common::model::{ObjFlag, ObjectKind, ObjectQuery, PropFlag, WorldStateSource};
     use moor_common::util::BitEnum;
-    use moor_db::{DatabaseConfig, TxDB};
+    use moor_db::{Database, DatabaseConfig, TxDB};
     use moor_var::{NOTHING, Obj, SYSTEM_OBJECT, Symbol, v_int, v_str};
 
     fn system_permissions() -> TaskPermissions {
@@ -910,17 +910,21 @@ mod tests {
 
     fn setup_test_db() -> (TxDB, Box<dyn WorldState>) {
         let (db, _) = TxDB::try_open(None, DatabaseConfig::default()).unwrap();
-        let mut tx = db.new_world_state().unwrap();
-
-        let sysobj = tx
+        let mut loader = db.loader_client().unwrap();
+        let sysobj = loader
             .create_object(
-                &system_permissions(),
-                &NOTHING,
-                &SYSTEM_OBJECT,
-                ObjFlag::all_flags(),
                 ObjectKind::NextObjid,
+                &moor_common::model::ObjAttrs::new(
+                    SYSTEM_OBJECT,
+                    NOTHING,
+                    NOTHING,
+                    ObjFlag::all_flags(),
+                    "system",
+                ),
             )
             .unwrap();
+        loader.commit().unwrap();
+        let mut tx = db.new_world_state().unwrap();
         tx.update_property(
             &system_permissions(),
             &sysobj,
