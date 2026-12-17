@@ -23,8 +23,8 @@ use moor_common::matching::{
 use moor_compiler::offset_for_builtin;
 use moor_var::{
     Associative, E_ARGS, E_INVARG, E_MAXREC, E_RANGE, E_TYPE, Error, FAILED_MATCH, IndexMode, List,
-    Sequence, Var, VarType, Variant, v_empty_list, v_int, v_list, v_list_iter, v_map, v_obj, v_str,
-    v_string,
+    Sequence, Str, Var, VarType, Variant, v_empty_list, v_int, v_list, v_list_iter, v_map, v_obj,
+    v_str, v_string,
 };
 use onig::{MatchParam, Region, SearchOptions, SyntaxBehavior, SyntaxOperator};
 use std::{
@@ -533,13 +533,88 @@ fn next_char_boundary(s: &str, byte_pos: usize) -> Option<usize> {
         .map(|ch| byte_pos + ch.len_utf8())
 }
 
-/// Perform a PCRE match using oniguruma.
-/// If `map_support` is true, the return value is a list of maps, where each map contains the
-/// matched text and the start and end positions of the match.
-/// If `map_support` is false, the return value is a list of assoc-lists, where each assoc-list
-/// contains the matched text and the start and end positions of the match.
-/// If `case_matters` is true, the match is case-sensitive.
-/// If `repeat` is true, the match is repeated until no more matches are found.
+/// Both PCRE builtins search the full subject so anchors and lookbehind keep their context.
+/// Each search reuses the region borrowed by the previous match.
+struct PcreMatches<'a> {
+    regex: Arc<onig::Regex>,
+    target: &'a str,
+    region: Region,
+    next_start: Option<usize>,
+    repeat: bool,
+}
+
+struct PcreMatch<'a> {
+    start: usize,
+    end: usize,
+    region: &'a Region,
+}
+
+impl<'a> PcreMatches<'a> {
+    fn new(
+        pattern: &str,
+        target: &'a str,
+        case_insensitive: bool,
+        repeat: bool,
+    ) -> Result<Self, Error> {
+        let key = (pattern.to_string(), case_insensitive);
+        let regex = {
+            let mut cache = PCRE_PATTERN_CACHE.lock().unwrap();
+            let entry = cache.entry(key).or_insert_with(|| {
+                let options = if case_insensitive {
+                    onig::RegexOptions::REGEX_OPTION_IGNORECASE
+                } else {
+                    onig::RegexOptions::REGEX_OPTION_NONE
+                };
+                onig::Regex::with_options(pattern, options, onig::Syntax::perl()).map(Arc::new)
+            });
+            entry
+                .as_ref()
+                .map(Arc::clone)
+                .map_err(|_| E_INVARG.msg("Invalid regex pattern"))?
+        };
+
+        Ok(Self {
+            regex,
+            target,
+            region: Region::new(),
+            next_start: Some(0),
+            repeat,
+        })
+    }
+
+    fn next_match(&mut self) -> Result<Option<PcreMatch<'_>>, Error> {
+        let Some(offset) = self.next_start.take() else {
+            return Ok(None);
+        };
+        let found = self
+            .regex
+            .search_with_param(
+                self.target,
+                offset,
+                self.target.len(),
+                SearchOptions::SEARCH_OPTION_NONE,
+                Some(&mut self.region),
+                MatchParam::default(),
+            )
+            .map_err(|err| E_MAXREC.msg(format!("Regex search error: {}", err.description())))?;
+        let Some((start, end)) = found.and_then(|_| self.region.pos(0)) else {
+            return Ok(None);
+        };
+        if self.repeat {
+            self.next_start = if end > start {
+                Some(end)
+            } else {
+                next_char_boundary(self.target, end)
+            };
+        }
+        Ok(Some(PcreMatch {
+            start,
+            end,
+            region: &self.region,
+        }))
+    }
+}
+
 fn perform_pcre_match(
     map_support: bool,
     case_matters: bool,
@@ -547,175 +622,91 @@ fn perform_pcre_match(
     target: &str,
     repeat: bool,
 ) -> Result<List, Error> {
-    let case_insensitive = !case_matters;
-    let cache_key = (re.to_string(), case_insensitive);
-    let regex = {
-        let mut cache_lock = PCRE_PATTERN_CACHE.lock().unwrap();
-        let regex = cache_lock.entry(cache_key).or_insert_with(|| {
-            let options = if !case_insensitive {
-                onig::RegexOptions::REGEX_OPTION_NONE
-            } else {
-                onig::RegexOptions::REGEX_OPTION_IGNORECASE
-            };
-
-            let syntax = onig::Syntax::perl();
-            onig::Regex::with_options(re, options, syntax).map(Arc::new)
-        });
-        match regex {
-            Ok(regex) => Arc::clone(regex),
-            Err(_) => {
-                return Err(E_INVARG.msg("Invalid regex pattern"));
-            }
-        }
+    let mut matches = PcreMatches::new(re, target, !case_matters, repeat)?;
+    // No index is needed for ASCII subjects or for a search with no matches.
+    let byte_starts =
+        std::cell::LazyCell::new(|| (!target.is_ascii()).then(|| build_char_index_lookup(target)));
+    let char_index = |byte| {
+        byte_starts
+            .as_ref()
+            .map_or(byte, |starts| byte_offset_to_char_index(starts, byte))
     };
 
-    let mut region = Region::new();
-    let mut matches = Vec::new();
-    let mut start = 0;
-    let end = target.len();
-    let byte_starts = build_char_index_lookup(target);
-    while match regex.search_with_param(
-        target,
-        start,
-        end,
-        SearchOptions::SEARCH_OPTION_NONE,
-        Some(&mut region),
-        MatchParam::default(),
-    ) {
-        Ok(result) => result,
-        Err(err) => {
-            return Err(E_MAXREC.msg(format!("Regex search error: {}", err.description())));
-        }
-    }
-    .is_some()
-    {
-        let capture = |index| {
-            let (start, end) = region.pos(index)?;
-            let matched = target.get(start..end)?;
-            Some((matched, start, end))
+    let mut next_row = || -> Result<Option<Var>, Error> {
+        let Some(matched) = matches.next_match()? else {
+            return Ok(None);
         };
-        let mut max_index = None;
-        for i in 0..region.len() {
-            if region.pos(i).is_some() {
-                max_index = Some(i);
-            }
-        }
-        let Some(max_index) = max_index else {
-            break;
+        let region = matched.region;
+        // Omit trailing unmatched groups, but keep gaps before a participating group.
+        let last = (1..region.len())
+            .rfind(|&i| region.pos(i).is_some())
+            .unwrap_or(0);
+        let capture = |i| {
+            let (text, start, end) = if let Some((start, end)) = region.pos(i)
+                && let Some(text) = target.get(start..end)
+            {
+                (text, (char_index(start) + 1) as i64, char_index(end) as i64)
+            } else {
+                ("", 0, -1)
+            };
+            (
+                v_string(i.to_string()),
+                v_str(text),
+                v_list(&[v_int(start), v_int(end)]),
+            )
         };
-
-        if map_support {
-            let mut map = vec![];
-            for i in 0..=max_index {
-                let (match_value, start_char, end_char) =
-                    if let Some((matched, start, end)) = capture(i) {
-                        (
-                            v_str(matched),
-                            (byte_offset_to_char_index(&byte_starts, start) + 1) as i64,
-                            byte_offset_to_char_index(&byte_starts, end) as i64,
-                        )
-                    } else {
-                        (v_str(""), 0, -1)
-                    };
-                let match_map = vec![
-                    (v_str("match"), match_value),
-                    (
-                        v_str("position"),
-                        v_list(&[v_int(start_char), v_int(end_char)]),
-                    ),
-                ];
-                map.push((v_string(i.to_string()), v_map(&match_map)));
+        let row = if map_support {
+            let mut map = Vec::with_capacity(last + 1);
+            for i in 0..=last {
+                let (key, text, position) = capture(i);
+                map.push((
+                    key,
+                    v_map(&[(v_str("match"), text), (v_str("position"), position)]),
+                ));
             }
-            let map = v_map(&map);
-            matches.push(map);
+            v_map(&map)
         } else {
-            let mut assoc_list = vec![];
-            for i in 0..=max_index {
-                let (match_value, start_char, end_char) =
-                    if let Some((matched, start, end)) = capture(i) {
-                        (
-                            v_str(matched),
-                            (byte_offset_to_char_index(&byte_starts, start) + 1) as i64,
-                            byte_offset_to_char_index(&byte_starts, end) as i64,
-                        )
-                    } else {
-                        (v_str(""), 0, -1)
-                    };
-                let match_list = vec![
-                    v_list(&[v_str("match"), match_value]),
-                    v_list(&[
-                        v_str("position"),
-                        v_list(&[v_int(start_char), v_int(end_char)]),
-                    ]),
-                ];
-                assoc_list.push(v_list(&[v_string(i.to_string()), v_list(&match_list)]));
-            }
-            matches.push(v_list(&assoc_list));
-        }
-        if !repeat {
-            break;
-        }
-        let Some((_, match_start, match_end)) = capture(0) else {
-            break;
+            v_list_iter((0..=last).map(|i| {
+                let (key, text, position) = capture(i);
+                let fields = v_list(&[
+                    v_list(&[v_str("match"), text]),
+                    v_list(&[v_str("position"), position]),
+                ]);
+                v_list(&[key, fields])
+            }))
         };
-        if match_end > match_start {
-            start = match_end;
-        } else if let Some(next) = next_char_boundary(target, match_end) {
-            start = next;
-        } else {
-            break;
-        }
-    }
-
-    Ok(List::mk_list(&matches))
+        Ok(Some(row))
+    };
+    std::iter::from_fn(|| next_row().transpose()).collect()
 }
 
-/// Substitutes capture group references ($0, $1, $2, etc.) in a replacement string with
-/// the corresponding captured text from the regex match.
-/// - $0 refers to the entire match
-/// - $1, $2, ... $9 refer to capture groups 1-9
-/// - $$ produces a literal $ character
-fn apply_capture_groups(replacement: &str, target: &str, captures: &[(usize, usize)]) -> String {
-    let mut result = String::new();
-    let mut chars = replacement.chars().peekable();
-
-    while let Some(c) = chars.next() {
-        if c != '$' {
-            result.push(c);
-            continue;
-        }
-
-        // We've seen a $, check what follows
-        match chars.peek() {
-            Some('$') => {
-                // $$ -> literal $
-                result.push('$');
-                chars.next();
+/// Expand $0 through $9 and $$ directly into the output while this match's region is live.
+fn append_replacement(output: &mut Str, mut template: &str, target: &str, region: &Region) {
+    while let Some((literal, rest)) = template.split_once('$') {
+        output.push_str(literal);
+        template = match rest.as_bytes().first() {
+            Some(b'$') => {
+                output.push_str("$");
+                &rest[1..]
             }
-            Some(d) if d.is_ascii_digit() => {
-                // $N -> capture group N
-                let digit = chars.next().unwrap();
-                let group_num = digit.to_digit(10).unwrap() as usize;
-
-                if group_num < captures.len() {
-                    let (start, end) = captures[group_num];
-                    if start <= end && end <= target.len() {
-                        result.push_str(&target[start..end]);
-                    }
+            Some(digit @ b'0'..=b'9') => {
+                if let Some((start, end)) = region.pos((digit - b'0') as usize)
+                    && let Some(text) = target.get(start..end)
+                {
+                    output.push_str(text);
                 }
-                // If group doesn't exist, we just skip it (no output)
+                &rest[1..]
             }
             _ => {
-                // $ followed by non-digit, non-$ -> literal $
-                result.push('$');
+                output.push_str("$");
+                rest
             }
-        }
+        };
     }
-
-    result
+    output.push_str(template);
 }
 
-fn perform_pcre_replace(target: &str, replace_str: &str) -> Result<String, Error> {
+fn perform_pcre_replace(target: &str, replace_str: &str) -> Result<Str, Error> {
     let separator = {
         let mut chars = replace_str.chars();
         // First character must be 's'
@@ -754,110 +745,16 @@ fn perform_pcre_replace(target: &str, replace_str: &str) -> Result<String, Error
         (false, false)
     };
 
-    let cache_key = (pattern.to_string(), case_insensitive);
-    let regex = {
-        let mut cache_lock = PCRE_PATTERN_CACHE.lock().unwrap();
-        let regex = cache_lock.entry(cache_key).or_insert_with(|| {
-            let options = if !case_insensitive {
-                onig::RegexOptions::REGEX_OPTION_NONE
-            } else {
-                onig::RegexOptions::REGEX_OPTION_IGNORECASE
-            };
-
-            let syntax = onig::Syntax::perl();
-            onig::Regex::with_options(pattern, options, syntax).map(Arc::new)
-        });
-        match regex {
-            Ok(regex) => Arc::clone(regex),
-            Err(_) => {
-                return Err(E_INVARG.msg("Invalid regex pattern"));
-            }
-        }
-    };
-    // If `global` we will replace all matches. Otherwise, just stop after the first
-    let mut start = 0;
-    let mut region = Region::new();
-    let end = target.len();
-    // Each match stores all capture groups: group 0 is the full match, groups 1+ are capture groups
-    let mut matches: Vec<Vec<(usize, usize)>> = vec![];
-    loop {
-        let match_num = match regex.search_with_param(
-            target,
-            start,
-            end,
-            SearchOptions::SEARCH_OPTION_NONE,
-            Some(&mut region),
-            MatchParam::default(),
-        ) {
-            Ok(result) => result,
-            Err(err) => {
-                return Err(E_MAXREC.msg(format!("Regex search error: {}", err.description())));
-            }
-        };
-
-        if match_num.is_none() {
-            break;
-        }
-        if region.is_empty() {
-            break;
-        }
-
-        // Collect all capture groups for this match
-        let mut captures = vec![];
-        for i in 0..region.len() {
-            if let Some((cap_start, cap_end)) = region.pos(i) {
-                captures.push((cap_start, cap_end));
-            } else {
-                // Non-participating group - push a sentinel value
-                captures.push((0, 0));
-            }
-        }
-
-        // Get the full match bounds (group 0)
-        let Some((match_start, match_end)) = region.pos(0) else {
-            break;
-        };
-
-        matches.push(captures);
-
-        if !global {
-            break;
-        }
-
-        // Move past this match for the next iteration.
-        // Handle zero-length matches by advancing to the next UTF-8 character boundary.
-        if match_end > match_start {
-            start = match_end;
-        } else if let Some(next) = next_char_boundary(target, match_end) {
-            start = next;
-        } else {
-            break;
-        }
-    }
-
-    // Now compose the string looking at the matches, replacing the `replacement` in every place
-    let mut result = String::new();
+    let mut matches = PcreMatches::new(pattern, target, case_insensitive, global)?;
+    let mut result = Str::with_capacity(0);
     let mut offset = 0;
-
-    // Iterate through all matches and compose the result string
-    for captures in &matches {
-        // Get the full match bounds (group 0)
-        let (match_start, match_end) = captures[0];
-
-        // Append the portion of the target string before the match
-        result.push_str(&target[offset..match_start]);
-
-        // Apply capture group substitution to the replacement string
-        let substituted = apply_capture_groups(replacement, target, captures);
-        result.push_str(&substituted);
-
-        // Update the offset to the end of the current match
-        offset = match_end;
+    while let Some(matched) = matches.next_match()? {
+        result.push_str(&target[offset..matched.start]);
+        append_replacement(&mut result, replacement, target, matched.region);
+        // An empty match advances the search, but its next character still belongs to the output.
+        offset = matched.end;
     }
-
-    // Append the remainder of the target string after the last match
     result.push_str(&target[offset..]);
-
     Ok(result)
 }
 
@@ -888,7 +785,7 @@ fn bf_pcre_replace(bf_args: &mut BfCallState<'_>) -> Result<BfRet, BfErr> {
     let (target, replace_str) = (target.as_str(), replace_str.as_str());
 
     match perform_pcre_replace(target, replace_str) {
-        Ok(result) => Ok(Ret(v_str(&result))),
+        Ok(result) => Ok(Ret(Var::from_str_type(result))),
         Err(err) => Err(BfErr::ErrValue(err)),
     }
 }
@@ -1830,23 +1727,33 @@ mod tests {
     #[test]
     fn test_pcre_replace() {
         assert_eq!(
-            perform_pcre_replace("cats and dogs", "s/cat/dog").unwrap(),
+            perform_pcre_replace("cats and dogs", "s/cat/dog")
+                .unwrap()
+                .as_str(),
             "dogs and dogs"
         );
         assert_eq!(
-            perform_pcre_replace("cats and dogs", "s/moose/dog").unwrap(),
+            perform_pcre_replace("cats and dogs", "s/moose/dog")
+                .unwrap()
+                .as_str(),
             "cats and dogs"
         );
         assert_eq!(
-            perform_pcre_replace("cats and dogs", "s/\\w+/moose").unwrap(),
+            perform_pcre_replace("cats and dogs", "s/\\w+/moose")
+                .unwrap()
+                .as_str(),
             "moose and dogs"
         );
         assert_eq!(
-            perform_pcre_replace("cats and dogs", r#"s/\w+/moose/g"#).unwrap(),
+            perform_pcre_replace("cats and dogs", r#"s/\w+/moose/g"#)
+                .unwrap()
+                .as_str(),
             "moose moose moose"
         );
         assert_eq!(
-            perform_pcre_replace("Cats and Dogs and cats", r#"s/cats/moose/ig"#).unwrap(),
+            perform_pcre_replace("Cats and Dogs and cats", r#"s/cats/moose/ig"#)
+                .unwrap()
+                .as_str(),
             "moose and Dogs and moose"
         );
     }
@@ -1855,43 +1762,57 @@ mod tests {
     fn test_pcre_replace_capture_groups() {
         // Basic capture group substitution from issue #606
         assert_eq!(
-            perform_pcre_replace("Foobar", "s/(bar)/t$1t/i").unwrap(),
+            perform_pcre_replace("Foobar", "s/(bar)/t$1t/i")
+                .unwrap()
+                .as_str(),
             "Footbart"
         );
 
         // $0 refers to the full match
         assert_eq!(
-            perform_pcre_replace("hello world", r#"s/\w+/[$0]/g"#).unwrap(),
+            perform_pcre_replace("hello world", r#"s/\w+/[$0]/g"#)
+                .unwrap()
+                .as_str(),
             "[hello] [world]"
         );
 
         // Multiple capture groups
         assert_eq!(
-            perform_pcre_replace("John Smith", r#"s/(\w+) (\w+)/$2, $1/"#).unwrap(),
+            perform_pcre_replace("John Smith", r#"s/(\w+) (\w+)/$2, $1/"#)
+                .unwrap()
+                .as_str(),
             "Smith, John"
         );
 
         // Capture groups with global flag
         assert_eq!(
-            perform_pcre_replace("cat bat rat", r#"s/(\w)at/$1ot/g"#).unwrap(),
+            perform_pcre_replace("cat bat rat", r#"s/(\w)at/$1ot/g"#)
+                .unwrap()
+                .as_str(),
             "cot bot rot"
         );
 
         // Case insensitive with capture groups
         assert_eq!(
-            perform_pcre_replace("CAT cat Cat", r#"s/(c)(at)/$1-$2/ig"#).unwrap(),
+            perform_pcre_replace("CAT cat Cat", r#"s/(c)(at)/$1-$2/ig"#)
+                .unwrap()
+                .as_str(),
             "C-AT c-at C-at"
         );
 
         // $$ for literal dollar sign
         assert_eq!(
-            perform_pcre_replace("price 100", r#"s/(\d+)/$$$$1/"#).unwrap(),
+            perform_pcre_replace("price 100", r#"s/(\d+)/$$$$1/"#)
+                .unwrap()
+                .as_str(),
             "price $$1"
         );
 
         // Non-existing capture group is ignored
         assert_eq!(
-            perform_pcre_replace("hello", r#"s/(hello)/$1 $2/"#).unwrap(),
+            perform_pcre_replace("hello", r#"s/(hello)/$1 $2/"#)
+                .unwrap()
+                .as_str(),
             "hello "
         );
 
@@ -1901,7 +1822,7 @@ mod tests {
                 "agenda",
                 r#"s/(agend|addend|millenni|dat|extrem|bacteri|desiderat|strat|candelabr|errat|ov|symposi|curricul|quor)a$/$1um/i"#
             )
-            .unwrap(),
+            .unwrap().as_str(),
             "agendum"
         );
     }
@@ -1929,31 +1850,41 @@ mod tests {
     fn test_pcre_replace_unicode() {
         // Basic UTF-8 replacement
         assert_eq!(
-            perform_pcre_replace("héllo wörld", "s/wörld/world/").unwrap(),
+            perform_pcre_replace("héllo wörld", "s/wörld/world/")
+                .unwrap()
+                .as_str(),
             "héllo world"
         );
 
         // Capture group with multi-byte characters
         assert_eq!(
-            perform_pcre_replace("日本語テスト", "s/(日本語)/[$1]/").unwrap(),
+            perform_pcre_replace("日本語テスト", "s/(日本語)/[$1]/")
+                .unwrap()
+                .as_str(),
             "[日本語]テスト"
         );
 
         // Multiple capture groups with mixed ASCII and Unicode
         assert_eq!(
-            perform_pcre_replace("café au lait", r#"s/(café) (au) (lait)/$3 $2 $1/"#).unwrap(),
+            perform_pcre_replace("café au lait", r#"s/(café) (au) (lait)/$3 $2 $1/"#)
+                .unwrap()
+                .as_str(),
             "lait au café"
         );
 
         // Global replacement with Unicode
         assert_eq!(
-            perform_pcre_replace("🐱 and 🐱 and 🐱", r#"s/(🐱)/[$1]/g"#).unwrap(),
+            perform_pcre_replace("🐱 and 🐱 and 🐱", r#"s/(🐱)/[$1]/g"#)
+                .unwrap()
+                .as_str(),
             "[🐱] and [🐱] and [🐱]"
         );
 
         // Unicode in replacement string
         assert_eq!(
-            perform_pcre_replace("hello", "s/hello/привет/").unwrap(),
+            perform_pcre_replace("hello", "s/hello/привет/")
+                .unwrap()
+                .as_str(),
             "привет"
         );
     }
@@ -1974,11 +1905,83 @@ mod tests {
         assert_eq!(empty_target.len(), 1);
 
         // Zero-length global replacements on multi-byte UTF-8 strings must advance by char.
-        assert_eq!(perform_pcre_replace("é", "s//X/g").unwrap(), "XéX");
-        assert_eq!(perform_pcre_replace("é", "s/a*/X/g").unwrap(), "XéX");
-        assert_eq!(perform_pcre_replace("🐱a", "s//-/g").unwrap(), "-🐱-a-");
-        assert_eq!(perform_pcre_replace("", "s//X/g").unwrap(), "X");
-        assert_eq!(perform_pcre_replace("abc", "s/^/X/g").unwrap(), "Xabc");
-        assert_eq!(perform_pcre_replace("abc", "s/$/X/g").unwrap(), "abcX");
+        assert_eq!(perform_pcre_replace("é", "s//X/g").unwrap().as_str(), "XéX");
+        assert_eq!(
+            perform_pcre_replace("é", "s/a*/X/g").unwrap().as_str(),
+            "XéX"
+        );
+        assert_eq!(
+            perform_pcre_replace("🐱a", "s//-/g").unwrap().as_str(),
+            "-🐱-a-"
+        );
+        assert_eq!(perform_pcre_replace("", "s//X/g").unwrap().as_str(), "X");
+        assert_eq!(
+            perform_pcre_replace("abc", "s/^/X/g").unwrap().as_str(),
+            "Xabc"
+        );
+        assert_eq!(
+            perform_pcre_replace("abc", "s/$/X/g").unwrap().as_str(),
+            "abcX"
+        );
+    }
+
+    #[test]
+    fn test_pcre_replace_agrees_with_literal_replacement() {
+        for subject in ["", "abc", "aaaa", "é🐱aé", "🐱🐱"] {
+            for pattern in ["", "a", "aa", "é", "🐱"] {
+                for replacement in ["", "X", "é🐱"] {
+                    let expr = format!("s/{pattern}/{replacement}/g");
+                    assert_eq!(
+                        perform_pcre_replace(subject, &expr).unwrap().as_str(),
+                        subject.replace(pattern, replacement),
+                        "{subject:?} {expr:?}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_pcre_match_keeps_capture_gaps_and_absolute_positions() {
+        let rows = perform_pcre_match(true, true, "(a)?(é)(z)?", "aéé", true).unwrap();
+        let field = |text, start, end| {
+            v_map(&[
+                (v_str("match"), v_str(text)),
+                (v_str("position"), v_list(&[v_int(start), v_int(end)])),
+            ])
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[1],
+            v_map(&[
+                (v_str("0"), field("é", 3, 3)),
+                (v_str("1"), field("", 0, -1)),
+                (v_str("2"), field("é", 3, 3)),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_pcre_replace_keeps_context_and_unmatched_text() {
+        // The second search needs the character consumed by the first search.
+        assert_eq!(
+            perform_pcre_replace("aaa", "s/(?<=a)a/X/g")
+                .unwrap()
+                .as_str(),
+            "aXX"
+        );
+        // Advancing past an empty match must not consume any of the output.
+        assert_eq!(
+            perform_pcre_replace("é🐱!", "s!(?=🐱)!X!g")
+                .unwrap()
+                .as_str(),
+            "éX🐱!"
+        );
+        assert_eq!(
+            perform_pcre_replace("ab b", "s/(a)?(b)/[$1$2]$$$é$/g")
+                .unwrap()
+                .as_str(),
+            "[ab]$$é$ [b]$$é$"
+        );
     }
 }
