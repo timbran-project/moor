@@ -13,27 +13,32 @@
 
 use crate::tasks::scheduler::*;
 use moor_common::{
-    model::{ObjFlag, ObjectKind, PropFlag, TaskPermissions, WorldStateSource},
+    model::{ObjAttrs, ObjFlag, ObjectKind, PropFlag, TaskPermissions, WorldStateSource},
     tasks::NoopSystemControl,
     util::BitEnum,
 };
-use moor_db::{DatabaseConfig, TxDB};
+use moor_db::{Database, DatabaseConfig, TxDB};
 use moor_var::{NOTHING, SYSTEM_OBJECT, Symbol, v_float, v_obj};
 
 #[test]
 fn commit_queue_policy_loads_from_server_options() {
     let (database, _) = TxDB::try_open(None, DatabaseConfig::default()).unwrap();
-    let mut tx = database.new_world_state().unwrap();
-    let system = tx
+    let mut loader = database.loader_client().unwrap();
+    let system = loader
         .create_object(
-            &TaskPermissions::new(SYSTEM_OBJECT, BitEnum::new()),
-            &NOTHING,
-            &SYSTEM_OBJECT,
-            ObjFlag::all_flags(),
             ObjectKind::NextObjid,
+            &ObjAttrs::new(
+                SYSTEM_OBJECT,
+                NOTHING,
+                NOTHING,
+                ObjFlag::all_flags(),
+                "system",
+            ),
         )
         .unwrap();
     assert_eq!(system, SYSTEM_OBJECT);
+    loader.commit().unwrap();
+    let mut tx = database.new_world_state().unwrap();
     let server_options = tx
         .create_object(
             &TaskPermissions::new(SYSTEM_OBJECT, BitEnum::new()),

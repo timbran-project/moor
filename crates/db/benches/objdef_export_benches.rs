@@ -41,17 +41,22 @@ struct PropertyChainExportContext {
 fn create_db() -> TxDB {
     let (db, _) = TxDB::try_open(None, DatabaseConfig::default()).unwrap();
     let permissions = TaskPermissions::new(SYSTEM_OBJECT, BitEnum::new());
-    let mut tx = db.new_world_state().unwrap();
-    let system = tx
+    let mut loader = db.loader_client().unwrap();
+    let system = loader
         .create_object(
-            &permissions,
-            &NOTHING,
-            &SYSTEM_OBJECT,
-            ObjFlag::all_flags(),
             ObjectKind::NextObjid,
+            &moor_common::model::ObjAttrs::new(
+                SYSTEM_OBJECT,
+                NOTHING,
+                NOTHING,
+                ObjFlag::all_flags(),
+                "system",
+            ),
         )
         .unwrap();
     assert_eq!(system, SYSTEM_OBJECT);
+    assert!(matches!(loader.commit(), Ok(CommitResult::Success { .. })));
+    let mut tx = db.new_world_state().unwrap();
     for index in 0..PROPERTIES {
         tx.define_property(
             &permissions,
@@ -112,15 +117,21 @@ fn create_property_chain_db() -> TxDB {
     let property = Symbol::mk("history");
     let entry_text = "x".repeat(PROPERTY_CHAIN_ENTRY_BYTES);
     let entry = v_str(&entry_text);
+    let mut loader = db.loader_client().unwrap();
+    loader
+        .create_object(
+            ObjectKind::NextObjid,
+            &moor_common::model::ObjAttrs::new(
+                SYSTEM_OBJECT,
+                NOTHING,
+                NOTHING,
+                ObjFlag::all_flags(),
+                "system",
+            ),
+        )
+        .unwrap();
+    assert!(matches!(loader.commit(), Ok(CommitResult::Success { .. })));
     let mut tx = db.new_world_state().unwrap();
-    tx.create_object(
-        &permissions,
-        &NOTHING,
-        &SYSTEM_OBJECT,
-        ObjFlag::all_flags(),
-        ObjectKind::NextObjid,
-    )
-    .unwrap();
     tx.define_property(
         &permissions,
         &SYSTEM_OBJECT,

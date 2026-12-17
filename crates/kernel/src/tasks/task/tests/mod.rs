@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 
 use moor_common::{
     model::{
-        ArgSpec, CommitResult, ObjFlag, ObjectKind, ObjectRef, PrepSpec, PropFlag, VerbArgsSpec,
-        VerbFlag, WorldState, WorldStateError, WorldStateSource,
+        ArgSpec, CommitResult, ObjAttrs, ObjFlag, ObjectKind, ObjectRef, PrepSpec, PropFlag,
+        VerbArgsSpec, VerbFlag, WorldState, WorldStateError, WorldStateSource,
         loader::{LoaderInterface, SnapshotInterface},
     },
     tasks::{
@@ -95,17 +95,21 @@ fn system_permissions() -> moor_common::model::TaskPermissions {
 /// optionally add verbs, and commit.
 fn setup_database(verbs: &[TestVerb]) -> TxDB {
     let (db, _) = TxDB::try_open(None, DatabaseConfig::default()).unwrap();
-    let mut tx = db.new_world_state().unwrap();
-
-    let sysobj = tx
+    let mut loader = db.loader_client().unwrap();
+    let sysobj = loader
         .create_object(
-            &system_permissions(),
-            &NOTHING,
-            &SYSTEM_OBJECT,
-            ObjFlag::all_flags(),
             ObjectKind::NextObjid,
+            &ObjAttrs::new(
+                SYSTEM_OBJECT,
+                NOTHING,
+                NOTHING,
+                ObjFlag::all_flags(),
+                "system",
+            ),
         )
         .unwrap();
+    loader.commit().unwrap();
+    let mut tx = db.new_world_state().unwrap();
     tx.update_property(
         &system_permissions(),
         &sysobj,
