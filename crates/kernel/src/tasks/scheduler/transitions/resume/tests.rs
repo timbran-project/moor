@@ -718,7 +718,7 @@ fn direct_wakes_cannot_dispatch_after_shutdown() {
 #[test]
 fn deferred_returns_and_errors_reach_the_vm() {
     use crate::tasks::scheduler::gc::GcPhase;
-    use moor_common::model::{ObjFlag, ObjectKind, TaskPermissions};
+    use moor_common::model::{ObjAttrs, ObjFlag, ObjectKind};
     use moor_var::{E_PERM, NOTHING, v_err};
     for (action, expected) in [
         (ResumeAction::Return(v_int(42)), v_int(42)),
@@ -728,17 +728,20 @@ fn deferred_returns_and_errors_reach_the_vm() {
         ),
     ] {
         let scheduler = crate::tasks::scheduler::test_support::scheduler();
-        let mut world = scheduler.database.new_world_state().unwrap();
-        world
+        let mut loader = scheduler.database.loader_client().unwrap();
+        loader
             .create_object(
-                &TaskPermissions::new(SYSTEM_OBJECT, ObjFlag::all_flags()),
-                &NOTHING,
-                &SYSTEM_OBJECT,
-                ObjFlag::all_flags(),
                 ObjectKind::NextObjid,
+                &ObjAttrs::new(
+                    SYSTEM_OBJECT,
+                    NOTHING,
+                    NOTHING,
+                    ObjFlag::all_flags(),
+                    "system",
+                ),
             )
             .unwrap();
-        world.commit().unwrap();
+        loader.commit().unwrap();
         scheduler.lifecycle.lock().state =
             crate::tasks::scheduler::lifecycle::SchedulerState::Running;
         let program = moor_compiler::compile(

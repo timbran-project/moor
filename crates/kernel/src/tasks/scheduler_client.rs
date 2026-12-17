@@ -898,14 +898,13 @@ mod tests {
     };
     use moor_common::{
         model::{
-            ObjFlag, ObjectKind, TaskPermissions, WorldState, WorldStateError, WorldStateSource,
+            ObjFlag, ObjectKind, WorldState, WorldStateError, WorldStateSource,
             loader::{LoaderInterface, SnapshotInterface},
         },
         tasks::{
             NoopClientSession, NoopSystemControl, SessionError, SessionFactory, TaskEnding,
             TaskOutcome,
         },
-        util::BitEnum,
     };
     use moor_db::{
         Database, DatabaseConfig, DatabaseRelation, GCInterface, RelationCompactionResult,
@@ -1018,19 +1017,21 @@ mod tests {
         tempfile::TempDir,
     ) {
         let (database, _) = TxDB::try_open(None, DatabaseConfig::default()).unwrap();
-        let mut world_state = database.new_world_state().unwrap();
-        let permissions = TaskPermissions::new(SYSTEM_OBJECT, BitEnum::new());
-        let system_object = world_state
+        let mut loader = database.loader_client().unwrap();
+        let system_object = loader
             .create_object(
-                &permissions,
-                &NOTHING,
-                &SYSTEM_OBJECT,
-                ObjFlag::all_flags(),
                 ObjectKind::NextObjid,
+                &moor_common::model::ObjAttrs::new(
+                    SYSTEM_OBJECT,
+                    NOTHING,
+                    NOTHING,
+                    ObjFlag::all_flags(),
+                    "system",
+                ),
             )
             .unwrap();
         assert_eq!(system_object, SYSTEM_OBJECT);
-        world_state.commit().unwrap();
+        loader.commit().unwrap();
         let (started_send, started_recv) = mpsc::channel();
         let (release_send, release_recv) = mpsc::channel();
         let database = GatedSnapshotDatabase {
@@ -1064,19 +1065,21 @@ mod tests {
         mpsc::Sender<()>,
     ) {
         let (database, _) = TxDB::try_open(None, DatabaseConfig::default()).unwrap();
-        let mut world_state = database.new_world_state().unwrap();
-        let permissions = TaskPermissions::new(SYSTEM_OBJECT, BitEnum::new());
-        let system_object = world_state
+        let mut loader = database.loader_client().unwrap();
+        let system_object = loader
             .create_object(
-                &permissions,
-                &NOTHING,
-                &SYSTEM_OBJECT,
-                ObjFlag::all_flags(),
                 ObjectKind::NextObjid,
+                &moor_common::model::ObjAttrs::new(
+                    SYSTEM_OBJECT,
+                    NOTHING,
+                    NOTHING,
+                    ObjFlag::all_flags(),
+                    "system",
+                ),
             )
             .unwrap();
         assert_eq!(system_object, SYSTEM_OBJECT);
-        world_state.commit().unwrap();
+        loader.commit().unwrap();
 
         let (started_send, started_recv) = mpsc::channel();
         let (release_send, release_recv) = mpsc::channel();

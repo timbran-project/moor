@@ -77,6 +77,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Writing flags or properties to `#-1` or a recycled object (including `.wizard`, `.programmer`,
+  `.r`, `.w`, `.f`, `set_player_flag()`, `add_property()`, and `create_at()` with a negative or
+  anonymous ID) now fails instead of resurrecting the invalid object or leaving orphan rows behind.
+  `verbs()` and `properties()` also now raise `E_INVARG` on invalid objects, and non-wizards can no
+  longer change wizard, programmer, or player flags through the world-state API.
 - Falling back from `#0:do_command` returning false to ordinary command parsing now restores the
   commanding player's permissions instead of retaining `#0:do_command`'s permissions during object
   matching and command lookup.

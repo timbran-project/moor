@@ -577,10 +577,10 @@ fn bf_create_at(bf_args: &mut BfCallState<'_>) -> Result<BfRet, BfErr> {
         ));
     };
 
-    // create_at only accepts numeric object IDs, not UUID-based ones
-    if obj_id.is_uuobjid() {
+    // create_at only accepts non-negative numeric object IDs
+    if obj_id.is_uuobjid() || obj_id.is_anonymous() || obj_id.id().0 < 0 {
         return Err(BfErr::ErrValue(
-            E_INVARG.msg("create_at() requires a numeric object ID"),
+            E_INVARG.msg("create_at() requires a non-negative numeric object ID"),
         ));
     }
 
@@ -1129,6 +1129,13 @@ fn bf_move(bf_args: &mut BfCallState<'_>) -> Result<BfRet, BfErr> {
     }
 }
 
+fn map_missing_object_to_invarg(err: WorldStateError) -> BfErr {
+    match err {
+        WorldStateError::ObjectNotFound(_) => BfErr::Code(E_INVARG),
+        other => world_state_bf_err(other),
+    }
+}
+
 /// Usage: `list verbs(obj object)`
 /// Returns a list of verb names defined directly on object (not inherited).
 /// Raises E_INVARG if object is not valid.
@@ -1144,7 +1151,7 @@ fn bf_verbs(bf_args: &mut BfCallState<'_>) -> Result<BfRet, BfErr> {
     let verbs = with_current_transaction(|world_state| {
         world_state.verbs(&bf_args.task_permissions(), &obj)
     })
-    .map_err(world_state_bf_err)?;
+    .map_err(map_missing_object_to_invarg)?;
     let verbs: Vec<_> = verbs
         .iter()
         .map(|v| v_symbol_str(*v.names().first().unwrap()))
@@ -1167,7 +1174,7 @@ fn bf_properties(bf_args: &mut BfCallState<'_>) -> Result<BfRet, BfErr> {
     let props = with_current_transaction(|world_state| {
         world_state.properties(&bf_args.task_permissions(), &obj)
     })
-    .map_err(world_state_bf_err)?;
+    .map_err(map_missing_object_to_invarg)?;
     let props: Vec<_> = if bf_args.config.use_symbols_in_builtins {
         props.iter().map(|p| v_sym(p.name())).collect()
     } else {
@@ -1212,7 +1219,7 @@ fn bf_set_player_flag(bf_args: &mut BfCallState<'_>) -> Result<BfRet, BfErr> {
     with_current_transaction_mut(|world_state| {
         world_state.set_flags_of(&bf_args.task_permissions(), &obj, flags)
     })
-    .map_err(world_state_bf_err)?;
+    .map_err(map_missing_object_to_invarg)?;
 
     // If the object is the current authority principal, refresh the VM's cached flags.
     if obj.eq(&bf_args

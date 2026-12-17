@@ -116,6 +116,52 @@ impl DbWorldState {
         Ok(AuthContext::new(*who, flags))
     }
 
+    const PRIVILEGED_OBJECT_FLAGS: [ObjFlag; 3] =
+        [ObjFlag::User, ObjFlag::Programmer, ObjFlag::Wizard];
+
+    fn require_valid(&self, obj: &Obj) -> Result<(), WorldStateError> {
+        if !self.valid(obj)? {
+            return Err(WorldStateError::ObjectNotFound(ObjectRef::Id(*obj)));
+        }
+        Ok(())
+    }
+
+    fn resolve_property_checked(
+        &self,
+        obj: &Obj,
+        pname: Symbol,
+    ) -> Result<(PropDef, Var, PropPerms, bool), WorldStateError> {
+        match self.get_tx().resolve_property(obj, pname) {
+            Ok(resolved) => Ok(resolved),
+            Err(WorldStateError::PropertyNotFound(_, _)) if !self.valid(obj)? => {
+                Err(WorldStateError::ObjectNotFound(ObjectRef::Id(*obj)))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn require_valid_on_verb_not_found(
+        &self,
+        obj: &Obj,
+        result: Result<VerbDef, WorldStateError>,
+    ) -> Result<VerbDef, WorldStateError> {
+        match result {
+            Ok(vh) => Ok(vh),
+            Err(WorldStateError::VerbNotFound(_, _)) if !self.valid(obj)? => {
+                Err(WorldStateError::ObjectNotFound(ObjectRef::Id(*obj)))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn find_verb_by_uuid_checked(&self, obj: &Obj, uuid: Uuid) -> Result<VerbDef, WorldStateError> {
+        if let Some(vh) = self.get_tx().get_verbs(obj)?.find(&uuid) {
+            return Ok(vh);
+        }
+        self.require_valid(obj)?;
+        Err(WorldStateError::VerbNotFound(*obj, uuid.to_string()))
+    }
+
     fn update_property_internal(
         &mut self,
         permissions: &TaskPermissions,
@@ -131,6 +177,7 @@ impl DbWorldState {
             || pname == *PARENT_SYM
             || pname == *CHILDREN_SYM
         {
+            self.require_valid(obj)?;
             return Err(WorldStateError::PropertyPermissionDenied);
         }
 
@@ -140,6 +187,7 @@ impl DbWorldState {
             || pname == *W_SYM
             || pname == *F_SYM
         {
+            self.require_valid(obj)?;
             let (mut flags, objowner) = (self.flags_of(obj)?, self.owner_of(obj)?);
 
             if pname == *NAME_SYM {
@@ -209,6 +257,7 @@ impl DbWorldState {
         }
 
         if pname == *PROGRAMMER_SYM || pname == *WIZARD_SYM {
+            self.require_valid(obj)?;
             // Caller *must* be a wizard for either of these.
             auth.require(AuthRule::property_wizard())?;
 
@@ -233,10 +282,11 @@ impl DbWorldState {
         }
 
         if value.is_none() {
+            self.require_valid(obj)?;
             return Err(WorldStateError::PropertyTypeMismatch);
         }
 
-        let (pdef, _, propperms, _) = self.get_tx().resolve_property(obj, pname)?;
+        let (pdef, _, propperms, _) = self.resolve_property_checked(obj, pname)?;
         auth.require(AuthRule::property_allows(
             obj,
             pname,
@@ -382,9 +432,19 @@ impl WorldState for DbWorldState {
         let _t = db_counters()
             .timers_hot
             .start(WorldStateTimerOp::SetFlagsOf);
+        self.require_valid(obj)?;
         let owner = self.owner_of(obj)?;
-        self.auth_context(permissions)?
-            .require(AuthRule::object_owner_or_wizard(&owner))?;
+        let auth = self.auth_context(permissions)?;
+        auth.require(AuthRule::object_owner_or_wizard(&owner))?;
+        if !auth.allows(AuthRule::object_wizard()) {
+            let current_flags = self.flags_of(obj)?;
+            if Self::PRIVILEGED_OBJECT_FLAGS
+                .iter()
+                .any(|flag| current_flags.contains(*flag) != new_flags.contains(*flag))
+            {
+                auth.require(AuthRule::object_wizard())?;
+            }
+        }
         self.get_tx_mut().set_object_flags(obj, new_flags)
     }
 
@@ -405,6 +465,7 @@ impl WorldState for DbWorldState {
         let _t = db_counters()
             .timers_hot
             .start(WorldStateTimerOp::ObjectBytes);
+        self.require_valid(obj)?;
         self.auth_context(permissions)?
             .require(AuthRule::object_wizard())?;
         self.get_tx().get_object_size_bytes(obj)
@@ -426,10 +487,19 @@ impl WorldState for DbWorldState {
             return Err(WorldStateError::ObjectPermissionDenied);
         }
         auth.require(AuthRule::object_owner_or_wizard(owner))?;
+        if Self::PRIVILEGED_OBJECT_FLAGS
+            .iter()
+            .any(|flag| flags.contains(*flag))
+        {
+            auth.require(AuthRule::object_wizard())?;
+        }
 
         // Handle different ID kinds - validate specific IDs exist check
         match &id_kind {
             ObjectKind::Objid(obj_id) => {
+                if obj_id.is_anonymous() || (!obj_id.is_uuobjid() && obj_id.id().0 < 0) {
+                    return Err(WorldStateError::ObjectPermissionDenied);
+                }
                 // If a specific ID is requested, check if it already exists
                 if self.valid(obj_id)? {
                     return Err(WorldStateError::ObjectAlreadyExists(*obj_id));
@@ -455,6 +525,7 @@ impl WorldState for DbWorldState {
         permissions: &TaskPermissions,
         obj: &Obj,
     ) -> Result<(), WorldStateError> {
+        self.require_valid(obj)?;
         let owner = self.owner_of(obj)?;
         self.auth_context(permissions)?
             .require(AuthRule::object_recycle(obj, &owner))
@@ -522,6 +593,7 @@ impl WorldState for DbWorldState {
 
     fn verbs(&self, permissions: &TaskPermissions, obj: &Obj) -> Result<VerbDefs, WorldStateError> {
         let _t = db_counters().timers_hot.start(WorldStateTimerOp::Verbs);
+        self.require_valid(obj)?;
         let (flags, owner) = (self.flags_of(obj)?, self.owner_of(obj)?);
         self.auth_context(permissions)?
             .require(AuthRule::object_allows(
@@ -539,6 +611,7 @@ impl WorldState for DbWorldState {
         permissions: &TaskPermissions,
         obj: &Obj,
     ) -> Result<PropDefs, WorldStateError> {
+        self.require_valid(obj)?;
         let (flags, owner) = (self.flags_of(obj)?, self.owner_of(obj)?);
         self.auth_context(permissions)?
             .require(AuthRule::object_allows(
@@ -634,7 +707,7 @@ impl WorldState for DbWorldState {
         let _t = db_counters()
             .timers_hot
             .start(WorldStateTimerOp::GetPropertyInfo);
-        let (pdef, _, propperms, _) = self.get_tx().resolve_property(obj, pname)?;
+        let (pdef, _, propperms, _) = self.resolve_property_checked(obj, pname)?;
         self.auth_context(permissions)?
             .require(AuthRule::property_allows(
                 obj,
@@ -678,7 +751,7 @@ impl WorldState for DbWorldState {
             .timers_hot
             .start(WorldStateTimerOp::SetPropertyInfo);
         let auth = self.auth_context(permissions)?;
-        let (pdef, _, propperms, _) = self.get_tx().resolve_property(obj, pname)?;
+        let (pdef, _, propperms, _) = self.resolve_property_checked(obj, pname)?;
         auth.require(AuthRule::property_allows(
             obj,
             pname,
@@ -893,7 +966,7 @@ impl WorldState for DbWorldState {
         obj: &Obj,
         pname: Symbol,
     ) -> Result<bool, WorldStateError> {
-        let (_, _, propperms, clear) = self.get_tx().resolve_property(obj, pname)?;
+        let (_, _, propperms, clear) = self.resolve_property_checked(obj, pname)?;
         self.auth_context(permissions)?
             .require(AuthRule::property_allows(
                 obj,
@@ -915,7 +988,7 @@ impl WorldState for DbWorldState {
             .start(WorldStateTimerOp::ClearProperty);
         // This is just deleting the local *value* portion of the property.
         // First seek the property handle.
-        let (pdef, _, propperms, _) = self.get_tx().resolve_property(obj, pname)?;
+        let (pdef, _, propperms, _) = self.resolve_property_checked(obj, pname)?;
         self.auth_context(permissions)?
             .require(AuthRule::property_allows(
                 obj,
@@ -946,6 +1019,10 @@ impl WorldState for DbWorldState {
         let _t = db_counters()
             .timers_hot
             .start(WorldStateTimerOp::DefineProperty);
+        self.require_valid(definer)?;
+        if location != definer {
+            self.require_valid(location)?;
+        }
 
         // Check if trying to define a builtin property name
         if pname == *NAME_SYM
@@ -998,9 +1075,10 @@ impl WorldState for DbWorldState {
             .timers_hot
             .start(WorldStateTimerOp::DeleteProperty);
         let properties = self.get_tx().get_properties(obj)?;
-        let pdef = properties
-            .find_first_named(pname)
-            .ok_or_else(|| WorldStateError::PropertyNotFound(*obj, pname.to_string()))?;
+        let Some(pdef) = properties.find_first_named(pname) else {
+            self.require_valid(obj)?;
+            return Err(WorldStateError::PropertyNotFound(*obj, pname.to_string()));
+        };
         let (objflags, objowner) = (self.flags_of(obj)?, self.owner_of(obj)?);
         self.auth_context(permissions)?
             .require(AuthRule::property_delete(obj, pname, &objowner, objflags))?;
@@ -1019,6 +1097,7 @@ impl WorldState for DbWorldState {
         program: ProgramType,
     ) -> Result<(), WorldStateError> {
         let _t = db_counters().timers_hot.start(WorldStateTimerOp::AddVerb);
+        self.require_valid(obj)?;
         let (objflags, obj_owner) = (self.flags_of(obj)?, self.owner_of(obj)?);
         let auth = self.auth_context(permissions)?;
         auth.require(AuthRule::verb_add(obj, &obj_owner, objflags))?;
@@ -1039,6 +1118,7 @@ impl WorldState for DbWorldState {
         let _t = db_counters()
             .timers_hot
             .start(WorldStateTimerOp::RemoveVerb);
+        self.require_valid(obj)?;
         let (objflags, objowner) = (self.flags_of(obj)?, self.owner_of(obj)?);
         self.auth_context(permissions)?
             .require(AuthRule::object_allows(
@@ -1078,7 +1158,8 @@ impl WorldState for DbWorldState {
         let _t = db_counters()
             .timers_hot
             .start(WorldStateTimerOp::UpdateVerb);
-        let vh = self.get_tx().get_verb_by_name(obj, vname)?;
+        let vh =
+            self.require_valid_on_verb_not_found(obj, self.get_tx().get_verb_by_name(obj, vname))?;
         self.do_update_verb(obj, permissions, &vh, verb_attrs)
     }
 
@@ -1092,7 +1173,8 @@ impl WorldState for DbWorldState {
         let _t = db_counters()
             .timers_hot
             .start(WorldStateTimerOp::UpdateVerbAtIndex);
-        let vh = self.get_tx().get_verb_by_index(obj, vidx)?;
+        let vh =
+            self.require_valid_on_verb_not_found(obj, self.get_tx().get_verb_by_index(obj, vidx))?;
         self.do_update_verb(obj, permissions, &vh, verb_attrs)
     }
 
@@ -1106,10 +1188,7 @@ impl WorldState for DbWorldState {
         let _t = db_counters()
             .timers_hot
             .start(WorldStateTimerOp::UpdateVerbWithId);
-        let verbs = self.get_tx().get_verbs(obj)?;
-        let vh = verbs
-            .find(&uuid)
-            .ok_or_else(|| WorldStateError::VerbNotFound(*obj, uuid.to_string()))?;
+        let vh = self.find_verb_by_uuid_checked(obj, uuid)?;
         self.do_update_verb(obj, permissions, &vh, verb_attrs)
     }
 
@@ -1142,11 +1221,7 @@ impl WorldState for DbWorldState {
         key: Symbol,
         value: Var,
     ) -> Result<(), WorldStateError> {
-        let vh = self
-            .get_tx()
-            .get_verbs(obj)?
-            .find(&uuid)
-            .ok_or_else(|| WorldStateError::VerbNotFound(*obj, uuid.to_string()))?;
+        let vh = self.find_verb_by_uuid_checked(obj, uuid)?;
         self.auth_context(permissions)?
             .require(AuthRule::verb_allows(
                 obj,
@@ -1165,11 +1240,7 @@ impl WorldState for DbWorldState {
         uuid: Uuid,
         key: Symbol,
     ) -> Result<(), WorldStateError> {
-        let vh = self
-            .get_tx()
-            .get_verbs(obj)?
-            .find(&uuid)
-            .ok_or_else(|| WorldStateError::VerbNotFound(*obj, uuid.to_string()))?;
+        let vh = self.find_verb_by_uuid_checked(obj, uuid)?;
         self.auth_context(permissions)?
             .require(AuthRule::verb_allows(
                 obj,
@@ -1214,7 +1285,8 @@ impl WorldState for DbWorldState {
         let _t = db_counters()
             .timers_hot
             .start(WorldStateTimerOp::GetVerbAtIndex);
-        let vh = self.get_tx().get_verb_by_index(obj, vidx)?;
+        let vh =
+            self.require_valid_on_verb_not_found(obj, self.get_tx().get_verb_by_index(obj, vidx))?;
         self.auth_context(permissions)?
             .require(AuthRule::verb_allows(
                 obj,
@@ -1241,7 +1313,10 @@ impl WorldState for DbWorldState {
             }
         }
 
-        let vh = vh.ok_or_else(|| WorldStateError::VerbNotFound(*obj, uuid.to_string()))?;
+        let Some(vh) = vh else {
+            self.require_valid(obj)?;
+            return Err(WorldStateError::VerbNotFound(*obj, uuid.to_string()));
+        };
         let auth = self.auth_context(permissions)?;
         if auth.allows(AuthRule::verb_allows(
             obj,
@@ -1265,10 +1340,7 @@ impl WorldState for DbWorldState {
         let _t = db_counters()
             .timers_hot
             .start(WorldStateTimerOp::RetrieveVerb);
-        let verbs = self.get_tx().get_verbs(obj)?;
-        let vh = verbs
-            .find(&uuid)
-            .ok_or_else(|| WorldStateError::VerbNotFound(*obj, uuid.to_string()))?;
+        let vh = self.find_verb_by_uuid_checked(obj, uuid)?;
         self.auth_context(permissions)?
             .require(AuthRule::verb_allows(
                 obj,
@@ -1288,10 +1360,7 @@ impl WorldState for DbWorldState {
         obj: &Obj,
         uuid: Uuid,
     ) -> Result<(ProgramType, VerbDef), WorldStateError> {
-        let verbs = self.get_tx().get_verbs(obj)?;
-        let vh = verbs
-            .find(&uuid)
-            .ok_or_else(|| WorldStateError::VerbNotFound(*obj, uuid.to_string()))?;
+        let vh = self.find_verb_by_uuid_checked(obj, uuid)?;
         self.auth_context(permissions)?
             .require(AuthRule::verb_allows(
                 authorization_obj,
@@ -1445,6 +1514,10 @@ impl WorldState for DbWorldState {
         let _t = db_counters()
             .timers_hot
             .start(WorldStateTimerOp::ChangeParent);
+        self.require_valid(obj)?;
+        if !new_parent.is_nothing() && new_parent != obj {
+            self.require_valid(new_parent)?;
+        }
         {
             let mut curr = *new_parent;
             while !curr.is_nothing() {
