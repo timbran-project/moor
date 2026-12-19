@@ -542,7 +542,6 @@ object PLANNER [
     $test_utils:assert_raises(E_PERM, $planner, "explain", {$actor}, "Only an NPC's owner asks why");
     npc:moveto(player.location);
     $planner:pursue(npc, $errands, 'go_to, ['place -> player.location]);
-    schedule_stop(npc.plan_schedule);
     const status = $planner:status(npc);
     $test_utils:assert_eq(status['status], 'running, "A plan has a status");
     $test_utils:assert_eq(status['frames][1]['goal], 'go_to, "And its goals");
@@ -560,7 +559,6 @@ object PLANNER [
     $test_utils:assert_eq($planner:sheet_section(npc), 0, "No plan, no section");
     npc:moveto(player.location);
     $planner:pursue(npc, $errands, 'go_to, ['place -> player.location]);
-    schedule_stop(npc.plan_schedule);
     const section = $planner:sheet_section(npc);
     $test_utils:assert_eq(section["kind"], "plan", "A plan section");
     $test_utils:assert_eq(section["playbook"]["id"], tostr($errands), "Naming its playbook");
