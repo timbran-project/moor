@@ -51,18 +51,20 @@ impl ConcurrentBenchContext for TxDbConcurrentContext {
 
 fn create_db() -> TxDB {
     let (ws_source, _) = TxDB::try_open(None, DatabaseConfig::default()).unwrap();
-    let mut tx = ws_source.new_world_state().unwrap();
-    let perms = TaskPermissions::new(SYSTEM_OBJECT, BitEnum::new());
-    let _sysobj = tx
+    let mut loader = moor_db::Database::loader_client(&ws_source).unwrap();
+    let _sysobj = loader
         .create_object(
-            &perms,
-            &NOTHING,
-            &SYSTEM_OBJECT,
-            ObjFlag::all_flags(),
             ObjectKind::NextObjid,
+            &moor_common::model::ObjAttrs::new(
+                SYSTEM_OBJECT,
+                NOTHING,
+                NOTHING,
+                ObjFlag::all_flags(),
+                "system",
+            ),
         )
         .unwrap();
-    assert!(matches!(tx.commit(), Ok(CommitResult::Success { .. })));
+    assert!(matches!(loader.commit(), Ok(CommitResult::Success { .. })));
     ws_source
 }
 

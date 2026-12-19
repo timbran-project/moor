@@ -339,3 +339,313 @@ fn property_snapshot_observes_only_its_transaction() {
         Some("local")
     );
 }
+
+#[test]
+fn set_flags_of_requires_wizard_for_privileged_flags() {
+    let db = test_db();
+    let mut tx = db.new_world_state().unwrap();
+
+    // Non-wizard owner cannot grant Wizard, Programmer, or User on an owned object.
+    for flag in [ObjFlag::Wizard, ObjFlag::Programmer, ObjFlag::User] {
+        assert_eq!(
+            tx.set_flags_of(&permissions(OWNER), &OWNER, BitEnum::new_with(flag)),
+            Err(WorldStateError::ObjectPermissionDenied)
+        );
+    }
+
+    // Wizard grants User and Programmer to OWNER.
+    let initial = BitEnum::new_with(ObjFlag::User) | ObjFlag::Programmer;
+    tx.set_flags_of(&permissions(WIZARD), &OWNER, initial)
+        .unwrap();
+
+    // Non-wizard owner can still toggle Read/Write/Fertile while preserving privileged flags.
+    let with_read = initial | ObjFlag::Read;
+    tx.set_flags_of(&permissions(OWNER), &OWNER, with_read)
+        .unwrap();
+    assert_eq!(tx.flags_of(&OWNER).unwrap(), with_read);
+
+    // Non-wizard owner cannot clear existing User or Programmer flags either.
+    assert_eq!(
+        tx.set_flags_of(
+            &permissions(OWNER),
+            &OWNER,
+            BitEnum::new_with(ObjFlag::Programmer) | ObjFlag::Read,
+        ),
+        Err(WorldStateError::ObjectPermissionDenied)
+    );
+    assert_eq!(
+        tx.set_flags_of(
+            &permissions(OWNER),
+            &OWNER,
+            BitEnum::new_with(ObjFlag::User) | ObjFlag::Read,
+        ),
+        Err(WorldStateError::ObjectPermissionDenied)
+    );
+
+    // Wizard can clear them.
+    tx.set_flags_of(
+        &permissions(WIZARD),
+        &OWNER,
+        BitEnum::new_with(ObjFlag::Read),
+    )
+    .unwrap();
+    assert_eq!(
+        tx.flags_of(&OWNER).unwrap(),
+        BitEnum::new_with(ObjFlag::Read)
+    );
+}
+
+#[test]
+fn create_object_requires_wizard_for_privileged_flags_and_rejects_invalid_ids() {
+    let db = test_db();
+    let mut tx = db.new_world_state().unwrap();
+
+    // Non-wizard cannot create an object with Wizard, Programmer, or User flags.
+    for flag in [ObjFlag::Wizard, ObjFlag::Programmer, ObjFlag::User] {
+        assert_eq!(
+            tx.create_object(
+                &permissions(OWNER),
+                &NOTHING,
+                &OWNER,
+                BitEnum::new_with(flag),
+                ObjectKind::NextObjid,
+            ),
+            Err(WorldStateError::ObjectPermissionDenied)
+        );
+    }
+
+    // Non-wizard can create an object with Read/Write/Fertile flags.
+    let created = tx
+        .create_object(
+            &permissions(OWNER),
+            &NOTHING,
+            &OWNER,
+            BitEnum::new_with(ObjFlag::Read) | ObjFlag::Fertile,
+            ObjectKind::NextObjid,
+        )
+        .unwrap();
+    assert!(tx.valid(&created).unwrap());
+
+    // Negative and anonymous explicit IDs are rejected even for wizards.
+    for bad_id in [NOTHING, Obj::mk_id(-5), Obj::mk_anonymous_generated()] {
+        assert_eq!(
+            tx.create_object(
+                &permissions(WIZARD),
+                &NOTHING,
+                &WIZARD,
+                BitEnum::new(),
+                ObjectKind::Objid(bad_id),
+            ),
+            Err(WorldStateError::ObjectPermissionDenied)
+        );
+        assert!(!tx.valid(&bad_id).unwrap());
+    }
+}
+
+#[test]
+fn invalid_objects_cannot_be_resurrected_or_mutated() {
+    use moor_common::model::{PropAttrs, PropFlag, VerbArgsSpec, VerbAttrs, VerbFlag};
+    use moor_var::{Symbol, program::ProgramType, v_int, v_str};
+    use uuid::Uuid;
+
+    let db = test_db();
+    let mut tx = db.new_world_state().unwrap();
+    let recycled = tx
+        .create_object(
+            &permissions(WIZARD),
+            &NOTHING,
+            &OWNER,
+            BitEnum::new(),
+            ObjectKind::NextObjid,
+        )
+        .unwrap();
+    tx.recycle_object(&permissions(WIZARD), &recycled).unwrap();
+    assert!(!tx.valid(&recycled).unwrap());
+    assert!(!tx.valid(&NOTHING).unwrap());
+
+    for invalid in [NOTHING, recycled] {
+        // Flag and built-in property writes must reject and never resurrect the object.
+        assert!(matches!(
+            tx.set_flags_of(
+                &permissions(WIZARD),
+                &invalid,
+                BitEnum::new_with(ObjFlag::Read)
+            ),
+            Err(WorldStateError::ObjectNotFound(_))
+        ));
+        for (prop, val) in [
+            ("r", v_int(1)),
+            ("w", v_int(1)),
+            ("f", v_int(1)),
+            ("programmer", v_int(1)),
+            ("wizard", v_int(1)),
+            ("name", v_str("ghost")),
+            ("owner", moor_var::v_obj(WIZARD)),
+            ("custom", v_int(1)),
+        ] {
+            assert!(
+                matches!(
+                    tx.update_property(&permissions(WIZARD), &invalid, Symbol::mk(prop), &val),
+                    Err(WorldStateError::ObjectNotFound(_))
+                ),
+                "update_property({invalid}, {prop}) should return ObjectNotFound"
+            );
+        }
+
+        // Structural, property, and verb operations must reject invalid targets.
+        assert!(matches!(
+            tx.check_recycle_object(&permissions(WIZARD), &invalid),
+            Err(WorldStateError::ObjectNotFound(_))
+        ));
+        assert!(matches!(
+            tx.recycle_object(&permissions(WIZARD), &invalid),
+            Err(WorldStateError::ObjectNotFound(_))
+        ));
+        assert!(matches!(
+            tx.change_parent(&permissions(WIZARD), &invalid, &SYSTEM_OBJECT),
+            Err(WorldStateError::ObjectNotFound(_))
+        ));
+        if invalid != NOTHING {
+            assert!(matches!(
+                tx.change_parent(&permissions(WIZARD), &OWNER, &invalid),
+                Err(WorldStateError::ObjectNotFound(_))
+            ));
+        }
+        assert!(matches!(
+            tx.define_property(
+                &permissions(WIZARD),
+                &invalid,
+                &invalid,
+                Symbol::mk("p"),
+                &WIZARD,
+                PropFlag::rw(),
+                Some(v_int(1)),
+            ),
+            Err(WorldStateError::ObjectNotFound(_))
+        ));
+        assert!(matches!(
+            tx.define_property(
+                &permissions(WIZARD),
+                &invalid,
+                &OWNER,
+                Symbol::mk("p"),
+                &WIZARD,
+                PropFlag::rw(),
+                Some(v_int(1)),
+            ),
+            Err(WorldStateError::ObjectNotFound(_))
+        ));
+        assert!(matches!(
+            tx.delete_property(&permissions(WIZARD), &invalid, Symbol::mk("p")),
+            Err(WorldStateError::ObjectNotFound(_))
+        ));
+        assert!(matches!(
+            tx.clear_property(&permissions(WIZARD), &invalid, Symbol::mk("p")),
+            Err(WorldStateError::ObjectNotFound(_))
+        ));
+        assert!(matches!(
+            tx.get_property_info(&permissions(WIZARD), &invalid, Symbol::mk("p")),
+            Err(WorldStateError::ObjectNotFound(_))
+        ));
+        assert!(matches!(
+            tx.set_property_info(
+                &permissions(WIZARD),
+                &invalid,
+                Symbol::mk("p"),
+                PropAttrs::default(),
+            ),
+            Err(WorldStateError::ObjectNotFound(_))
+        ));
+        assert!(matches!(
+            tx.is_property_clear(&permissions(WIZARD), &invalid, Symbol::mk("p")),
+            Err(WorldStateError::ObjectNotFound(_))
+        ));
+        assert!(matches!(
+            tx.add_verb(
+                &permissions(WIZARD),
+                &invalid,
+                vec![Symbol::mk("v")],
+                &WIZARD,
+                VerbFlag::rxd(),
+                VerbArgsSpec::this_none_this(),
+                ProgramType::MooR(Default::default()),
+            ),
+            Err(WorldStateError::ObjectNotFound(_))
+        ));
+        assert!(matches!(
+            tx.remove_verb(&permissions(WIZARD), &invalid, v_str("v")),
+            Err(WorldStateError::ObjectNotFound(_))
+        ));
+        let empty_verb_attrs = VerbAttrs {
+            definer: None,
+            owner: None,
+            names: None,
+            flags: None,
+            args_spec: None,
+            program: None,
+        };
+        assert!(matches!(
+            tx.update_verb(
+                &permissions(WIZARD),
+                &invalid,
+                Symbol::mk("v"),
+                empty_verb_attrs.clone(),
+            ),
+            Err(WorldStateError::ObjectNotFound(_))
+        ));
+        assert!(matches!(
+            tx.update_verb_at_index(&permissions(WIZARD), &invalid, 0, empty_verb_attrs.clone()),
+            Err(WorldStateError::ObjectNotFound(_))
+        ));
+        assert!(matches!(
+            tx.update_verb_with_id(
+                &permissions(WIZARD),
+                &invalid,
+                Uuid::new_v4(),
+                empty_verb_attrs,
+            ),
+            Err(WorldStateError::ObjectNotFound(_))
+        ));
+        assert!(matches!(
+            tx.set_verb_metadata(
+                &permissions(WIZARD),
+                &invalid,
+                Uuid::new_v4(),
+                Symbol::mk("k"),
+                v_int(1),
+            ),
+            Err(WorldStateError::ObjectNotFound(_))
+        ));
+        assert!(matches!(
+            tx.clear_verb_metadata(
+                &permissions(WIZARD),
+                &invalid,
+                Uuid::new_v4(),
+                Symbol::mk("k")
+            ),
+            Err(WorldStateError::ObjectNotFound(_))
+        ));
+        assert!(matches!(
+            tx.verbs(&permissions(WIZARD), &invalid),
+            Err(WorldStateError::ObjectNotFound(_))
+        ));
+        assert!(matches!(
+            tx.properties(&permissions(WIZARD), &invalid),
+            Err(WorldStateError::ObjectNotFound(_))
+        ));
+        assert!(matches!(
+            tx.object_bytes(&permissions(WIZARD), &invalid),
+            Err(WorldStateError::ObjectNotFound(_))
+        ));
+        assert!(!tx.valid(&invalid).unwrap());
+    }
+
+    // Existing valid objects remain intact after attempting to recycle #-1.
+    assert!(tx.valid(&SYSTEM_OBJECT).unwrap());
+    assert!(tx.valid(&OWNER).unwrap());
+    assert!(
+        tx.children_of(&permissions(WIZARD), &SYSTEM_OBJECT)
+            .unwrap()
+            .is_empty()
+    );
+}

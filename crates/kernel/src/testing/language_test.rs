@@ -20,7 +20,7 @@ mod tests {
 
     use moor_common::model::CompileError;
     use moor_common::model::{
-        HasUuid, ObjFlag, ObjectKind, PropFlag, TaskPermissions, VerbArgsSpec, VerbFlag,
+        HasUuid, ObjAttrs, ObjFlag, ObjectKind, PropFlag, TaskPermissions, VerbArgsSpec, VerbFlag,
         WorldState, WorldStateSource,
     };
     use moor_common::tasks::NoopClientSession;
@@ -45,16 +45,21 @@ mod tests {
     /// Create an in-memory db with a single object (#0) containing verbs.
     fn test_db_with_verbs(verbs: &[(&str, &Program)]) -> TxDB {
         let (state, _) = TxDB::try_open(None, DatabaseConfig::default()).unwrap();
-        let mut tx = state.new_world_state().unwrap();
-        let sysobj = tx
+        let mut loader = state.loader_client().unwrap();
+        let sysobj = loader
             .create_object(
-                &system_permissions(),
-                &NOTHING,
-                &SYSTEM_OBJECT,
-                ObjFlag::all_flags(),
                 ObjectKind::NextObjid,
+                &ObjAttrs::new(
+                    SYSTEM_OBJECT,
+                    NOTHING,
+                    NOTHING,
+                    ObjFlag::all_flags(),
+                    "system",
+                ),
             )
             .unwrap();
+        loader.commit().unwrap();
+        let mut tx = state.new_world_state().unwrap();
         tx.update_property(
             &system_permissions(),
             &sysobj,
@@ -144,16 +149,21 @@ mod tests {
     fn run_moo_non_debug(program: &str) -> ExecResult {
         let binary = compile(program, CompileOptions::default()).unwrap();
         let (state, _) = TxDB::try_open(None, DatabaseConfig::default()).unwrap();
-        let mut tx = state.new_world_state().unwrap();
-        let sysobj = tx
+        let mut loader = state.loader_client().unwrap();
+        let sysobj = loader
             .create_object(
-                &system_permissions(),
-                &NOTHING,
-                &SYSTEM_OBJECT,
-                ObjFlag::all_flags(),
                 ObjectKind::NextObjid,
+                &ObjAttrs::new(
+                    SYSTEM_OBJECT,
+                    NOTHING,
+                    NOTHING,
+                    ObjFlag::all_flags(),
+                    "system",
+                ),
             )
             .unwrap();
+        loader.commit().unwrap();
+        let mut tx = state.new_world_state().unwrap();
         tx.add_verb(
             &system_permissions(),
             &sysobj,
@@ -3244,23 +3254,20 @@ mod tests {
         let program = compile("return x;", CompileOptions::default()).unwrap();
         let (db, _) = TxDB::try_open(None, DatabaseConfig::default()).unwrap();
         {
-            let mut tx = db.new_world_state().unwrap();
-            tx.create_object(
-                &system_permissions(),
-                &NOTHING,
-                &SYSTEM_OBJECT,
-                ObjFlag::all_flags(),
-                ObjectKind::NextObjid,
-            )
-            .unwrap();
-            tx.update_property(
-                &system_permissions(),
-                &SYSTEM_OBJECT,
-                Symbol::mk("programmer"),
-                &v_int(1),
-            )
-            .unwrap();
-            tx.commit().unwrap();
+            let mut loader = db.loader_client().unwrap();
+            loader
+                .create_object(
+                    ObjectKind::NextObjid,
+                    &ObjAttrs::new(
+                        SYSTEM_OBJECT,
+                        NOTHING,
+                        NOTHING,
+                        ObjFlag::all_flags(),
+                        "system",
+                    ),
+                )
+                .unwrap();
+            loader.commit().unwrap();
         }
 
         let state = db.new_world_state().unwrap();
@@ -3285,23 +3292,20 @@ mod tests {
         let program = compile("return x + y;", CompileOptions::default()).unwrap();
         let (db, _) = TxDB::try_open(None, DatabaseConfig::default()).unwrap();
         {
-            let mut tx = db.new_world_state().unwrap();
-            tx.create_object(
-                &system_permissions(),
-                &NOTHING,
-                &SYSTEM_OBJECT,
-                ObjFlag::all_flags(),
-                ObjectKind::NextObjid,
-            )
-            .unwrap();
-            tx.update_property(
-                &system_permissions(),
-                &SYSTEM_OBJECT,
-                Symbol::mk("programmer"),
-                &v_int(1),
-            )
-            .unwrap();
-            tx.commit().unwrap();
+            let mut loader = db.loader_client().unwrap();
+            loader
+                .create_object(
+                    ObjectKind::NextObjid,
+                    &ObjAttrs::new(
+                        SYSTEM_OBJECT,
+                        NOTHING,
+                        NOTHING,
+                        ObjFlag::all_flags(),
+                        "system",
+                    ),
+                )
+                .unwrap();
+            loader.commit().unwrap();
         }
 
         let state = db.new_world_state().unwrap();
@@ -3327,23 +3331,20 @@ mod tests {
         let program = compile("return target;", CompileOptions::default()).unwrap();
         let (db, _) = TxDB::try_open(None, DatabaseConfig::default()).unwrap();
         {
-            let mut tx = db.new_world_state().unwrap();
-            tx.create_object(
-                &system_permissions(),
-                &NOTHING,
-                &SYSTEM_OBJECT,
-                ObjFlag::all_flags(),
-                ObjectKind::NextObjid,
-            )
-            .unwrap();
-            tx.update_property(
-                &system_permissions(),
-                &SYSTEM_OBJECT,
-                Symbol::mk("programmer"),
-                &v_int(1),
-            )
-            .unwrap();
-            tx.commit().unwrap();
+            let mut loader = db.loader_client().unwrap();
+            loader
+                .create_object(
+                    ObjectKind::NextObjid,
+                    &ObjAttrs::new(
+                        SYSTEM_OBJECT,
+                        NOTHING,
+                        NOTHING,
+                        ObjFlag::all_flags(),
+                        "system",
+                    ),
+                )
+                .unwrap();
+            loader.commit().unwrap();
         }
 
         let state = db.new_world_state().unwrap();
@@ -3368,23 +3369,20 @@ mod tests {
         let program = compile("return 42;", CompileOptions::default()).unwrap();
         let (db, _) = TxDB::try_open(None, DatabaseConfig::default()).unwrap();
         {
-            let mut tx = db.new_world_state().unwrap();
-            tx.create_object(
-                &system_permissions(),
-                &NOTHING,
-                &SYSTEM_OBJECT,
-                ObjFlag::all_flags(),
-                ObjectKind::NextObjid,
-            )
-            .unwrap();
-            tx.update_property(
-                &system_permissions(),
-                &SYSTEM_OBJECT,
-                Symbol::mk("programmer"),
-                &v_int(1),
-            )
-            .unwrap();
-            tx.commit().unwrap();
+            let mut loader = db.loader_client().unwrap();
+            loader
+                .create_object(
+                    ObjectKind::NextObjid,
+                    &ObjAttrs::new(
+                        SYSTEM_OBJECT,
+                        NOTHING,
+                        NOTHING,
+                        ObjFlag::all_flags(),
+                        "system",
+                    ),
+                )
+                .unwrap();
+            loader.commit().unwrap();
         }
 
         let state = db.new_world_state().unwrap();
@@ -3550,5 +3548,46 @@ return 99;"#;
                 "{program}"
             );
         }
+    }
+
+    #[test]
+    fn invalid_objects_rejected_by_flag_property_and_builtin_operations() {
+        let result = run_moo(
+            r##"
+            victim = create(#-1);
+            recycle(victim);
+            return {
+                `#-1.wizard = 1 ! ANY',
+                `#-1.r = 1 ! ANY',
+                `victim.r = 1 ! ANY',
+                `set_player_flag(#-1, 1) ! ANY',
+                `set_player_flag(victim, 1) ! ANY',
+                `create_at(#-1, #-1) ! ANY',
+                `add_property(#-1, "ghost", 1, {#0, "r"}) ! ANY',
+                `add_property(victim, "ghost", 1, {#0, "r"}) ! ANY',
+                `verbs(#-1) ! ANY',
+                `properties(#-1) ! ANY',
+                valid(#-1),
+                valid(victim)
+            };
+            "##,
+        );
+        assert_eq!(
+            result,
+            Ok(v_list(&[
+                v_err(moor_var::E_INVIND),
+                v_err(moor_var::E_INVIND),
+                v_err(moor_var::E_INVIND),
+                v_err(E_INVARG),
+                v_err(E_INVARG),
+                v_err(E_INVARG),
+                v_err(moor_var::E_INVIND),
+                v_err(moor_var::E_INVIND),
+                v_err(E_INVARG),
+                v_err(E_INVARG),
+                v_int(0),
+                v_int(0),
+            ]))
+        );
     }
 }

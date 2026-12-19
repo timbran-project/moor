@@ -577,10 +577,10 @@ fn bf_create_at(bf_args: &mut BfCallState<'_>) -> Result<BfRet, BfErr> {
         ));
     };
 
-    // create_at only accepts numeric object IDs, not UUID-based ones
-    if obj_id.is_uuobjid() {
+    // create_at only accepts non-negative numeric object IDs
+    if obj_id.is_uuobjid() || obj_id.is_anonymous() || obj_id.id().0 < 0 {
         return Err(BfErr::ErrValue(
-            E_INVARG.msg("create_at() requires a numeric object ID"),
+            E_INVARG.msg("create_at() requires a non-negative numeric object ID"),
         ));
     }
 
