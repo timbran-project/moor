@@ -77,6 +77,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `schedule_stop()` now checks schedule ownership when stopping a schedule created earlier in the
+  same uncommitted task, so a non-wizard verb or lowered `set_task_perms()` cannot cancel another
+  owner's pending schedule.
 - Falling back from `#0:do_command` returning false to ordinary command parsing now restores the
   commanding player's permissions instead of retaining `#0:do_command`'s permissions during object
   matching and command lookup.

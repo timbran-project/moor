@@ -152,3 +152,26 @@ fn finalizing_dispatch_cannot_change_pending_schedules() {
         assert!(!effects.contains_schedule(abandoned));
     }
 }
+
+#[test]
+fn non_owner_cannot_stop_pending_same_transaction_schedule() {
+    use moor_common::{model::ObjFlag, util::BitEnum};
+    use moor_var::{E_PERM, Obj};
+
+    let scheduler = scheduler();
+    let (_, current) = clients(&scheduler);
+    let id = create(&current, INTERVAL).unwrap();
+
+    let non_owner = TaskPermissions::new(Obj::mk_id(2), BitEnum::new());
+    let err = current
+        .schedule_stop(id, &non_owner)
+        .expect_err("non-owner must not stop another owner's pending schedule");
+    assert_eq!(err.err_type(), E_PERM);
+    assert!(current.schedule_valid(id));
+
+    // Owner or wizard can still stop the pending schedule cleanly.
+    let wizard = TaskPermissions::new(Obj::mk_id(3), BitEnum::new_with(ObjFlag::Wizard));
+    assert!(current.schedule_stop(id, &wizard).unwrap());
+    assert!(!current.schedule_valid(id));
+    assert!(!current.schedule_stop(id, &wizard).unwrap());
+}
