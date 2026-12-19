@@ -21,7 +21,7 @@ mod tests {
 
     use moor_common::{
         model::{
-            ObjFlag, ObjectKind, PropFlag, TaskPermissions, VerbArgsSpec, VerbFlag,
+            ObjAttrs, ObjFlag, ObjectKind, PropFlag, TaskPermissions, VerbArgsSpec, VerbFlag,
             WorldStateSource,
         },
         util::BitEnum,
@@ -33,7 +33,7 @@ mod tests {
     use crate::{testing::vm_test_utils::call_verb, vm::builtins::BuiltinRegistry};
     use moor_common::tasks::NoopClientSession;
     use moor_compiler::{Names, Op, Op::*, Program};
-    use moor_db::{DatabaseConfig, TxDB};
+    use moor_db::{Database, DatabaseConfig, TxDB};
     use moor_var::program::{ProgramType, program::PrgInner};
 
     fn system_permissions() -> TaskPermissions {
@@ -168,16 +168,21 @@ mod tests {
 
     fn test_db_with_verbs(verbs: &[(&str, &Program)]) -> TxDB {
         let (state, _) = TxDB::try_open(None, DatabaseConfig::default()).unwrap();
-        let mut tx = state.new_world_state().unwrap();
-        let sysobj = tx
+        let mut loader = state.loader_client().unwrap();
+        let sysobj = loader
             .create_object(
-                &system_permissions(),
-                &NOTHING,
-                &SYSTEM_OBJECT,
-                ObjFlag::all_flags(),
                 ObjectKind::NextObjid,
+                &ObjAttrs::new(
+                    SYSTEM_OBJECT,
+                    NOTHING,
+                    NOTHING,
+                    ObjFlag::all_flags(),
+                    "system",
+                ),
             )
             .unwrap();
+        loader.commit().unwrap();
+        let mut tx = state.new_world_state().unwrap();
         tx.update_property(
             &system_permissions(),
             &sysobj,

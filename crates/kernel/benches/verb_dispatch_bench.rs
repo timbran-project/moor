@@ -48,17 +48,21 @@ fn system_permissions() -> TaskPermissions {
 
 fn create_db_with_verbs(inner_verb_code: &str, outer_verb_code: &str) -> TxDB {
     let (ws_source, _) = TxDB::try_open(None, DatabaseConfig::default()).unwrap();
-    let mut tx = ws_source.new_world_state().unwrap();
-
-    let _sysobj = tx
+    let mut loader = moor_db::Database::loader_client(&ws_source).unwrap();
+    let _sysobj = loader
         .create_object(
-            &system_permissions(),
-            &NOTHING,
-            &SYSTEM_OBJECT,
-            ObjFlag::all_flags(),
             ObjectKind::NextObjid,
+            &moor_common::model::ObjAttrs::new(
+                SYSTEM_OBJECT,
+                NOTHING,
+                NOTHING,
+                ObjFlag::all_flags(),
+                "system",
+            ),
         )
         .unwrap();
+    assert!(matches!(loader.commit(), Ok(CommitResult::Success { .. })));
+    let mut tx = ws_source.new_world_state().unwrap();
 
     let inner_program = compile(inner_verb_code, CompileOptions::default()).unwrap();
     tx.add_verb(
